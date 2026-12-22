@@ -14,6 +14,7 @@ $sources = @(
     (Join-Path $scriptDir 'AppConfig.cs'),
     (Join-Path $scriptDir 'DisplayManager.cs'),
     (Join-Path $scriptDir 'HyperKeyEngine.cs'),
+    (Join-Path $scriptDir 'KeepAwakeEngine.cs'),
     (Join-Path $scriptDir 'PresetEditorForm.cs'),
     (Join-Path $scriptDir 'AppShortcutEditorForm.cs'),
     (Join-Path $scriptDir 'ExclusionPickerForm.cs'),

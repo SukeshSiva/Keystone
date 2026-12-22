@@ -11,6 +11,7 @@ namespace MonitorToggle
         private const string SingleInstanceMutexName = @"Local\Keystone_SingleInstance_v1";
         private const string ShowSettingsMessageName = "Keystone_ShowSettings_v1";
         private const string HyperToggleMessageName = "Keystone_HyperToggle_v1";
+        private const string AwakeToggleMessageName = "Keystone_AwakeToggle_v1";
         private static readonly IntPtr HWND_BROADCAST = new IntPtr(0xFFFF);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -40,6 +41,9 @@ namespace MonitorToggle
             bool cliHyperOn = false;
             bool cliHyperOff = false;
             bool cliHyperToggle = false;
+            bool cliAwakeOn = false;
+            bool cliAwakeOff = false;
+            bool cliAwakeToggle = false;
             string cliPreset = null;
             string cliLaunch = null;
 
@@ -59,6 +63,9 @@ namespace MonitorToggle
                     else if (a == "--hyper-on") cliHyperOn = true;
                     else if (a == "--hyper-off") cliHyperOff = true;
                     else if (a == "--hyper-toggle") cliHyperToggle = true;
+                    else if (a == "--awake" || a == "--awake-on") cliAwakeOn = true;
+                    else if (a == "--awake-off") cliAwakeOff = true;
+                    else if (a == "--awake-toggle") cliAwakeToggle = true;
                     else if (a == "--preset" && i + 1 < args.Length)
                     {
                         cliPreset = args[++i];
@@ -169,6 +176,22 @@ namespace MonitorToggle
 
             uint showMsg = RegisterWindowMessage(ShowSettingsMessageName);
             uint hyperMsg = RegisterWindowMessage(HyperToggleMessageName);
+            uint awakeMsg = RegisterWindowMessage(AwakeToggleMessageName);
+
+            if (cliAwakeOn || cliAwakeOff || cliAwakeToggle)
+            {
+                AttachConsole(-1);
+                if (cliAwakeOn) config.KeepAwakeAlwaysOn = true;
+                else if (cliAwakeOff) config.KeepAwakeAlwaysOn = false;
+                else config.KeepAwakeAlwaysOn = !config.KeepAwakeAlwaysOn;
+                try { config.Save(); } catch { }
+                if (awakeMsg != 0)
+                {
+                    PostMessage(HWND_BROADCAST, awakeMsg, new IntPtr(config.KeepAwakeAlwaysOn ? 1 : 0), IntPtr.Zero);
+                }
+                Console.WriteLine("Keep Awake: " + (config.KeepAwakeAlwaysOn ? "Always Awake" : "Off"));
+                return;
+            }
 
             if (cliHyperOn || cliHyperOff || cliHyperToggle)
             {
@@ -201,7 +224,7 @@ namespace MonitorToggle
                 Application.SetCompatibleTextRenderingDefault(false);
 
                 bool minimize = startTray && !isFirstRun;
-                Application.Run(new MainForm(config, minimize, showMsg, hyperMsg));
+                Application.Run(new MainForm(config, minimize, showMsg, hyperMsg, awakeMsg));
             }
         }
     }

@@ -235,6 +235,10 @@ namespace MonitorToggle
         // App Launcher shortcuts
         public List<AppShortcut> AppShortcuts { get; set; }
 
+        // Keep Awake / Caffeinate
+        public bool KeepAwakeAlwaysOn { get; set; }
+        public bool KeepAwakeKeepScreenOn { get; set; }
+
         public AppConfig()
         {
             HotkeyModifiers = 0;
@@ -261,6 +265,8 @@ namespace MonitorToggle
             HyperKeyExcludedApps = new List<string>();
             WindowWidth = 980;
             WindowHeight = 680;
+            KeepAwakeAlwaysOn = false;
+            KeepAwakeKeepScreenOn = true;
         }
 
         public string FormatHyperChord()

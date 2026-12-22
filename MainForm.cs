@@ -69,7 +69,9 @@ namespace MonitorToggle
         private readonly bool _startMinimized;
         private readonly uint _showSettingsMessage;
         private readonly uint _hyperToggleMessage;
+        private readonly uint _awakeToggleMessage;
         private HyperKeyEngine _hyperEngine;
+        private KeepAwakeEngine _awakeEngine;
 
         private NotifyIcon _trayIcon;
         private ContextMenuStrip _trayMenu;
@@ -82,6 +84,7 @@ namespace MonitorToggle
         private SidebarNavButton _navApps;
         private SidebarNavButton _navSettings;
         private PillBadge _sideHyperPill;
+        private PillBadge _sideAwakePill;
         private Panel _pageHost;
         private Panel _pageHyper;
         private Panel _pageDisplays;
@@ -134,6 +137,14 @@ namespace MonitorToggle
         private CheckBox _chkStartWithWindows;
         private ComboBox _cmbStartupPreset;
         private CheckBox _chkNotifications;
+        private CheckBox _chkAwakeScreenOn;
+        private PillBadge _pillAwakeStatus;
+        private Button _btnAwakeOff;
+        private Button _btnAwakeAlways;
+        private Button _btnAwake30;
+        private Button _btnAwake60;
+        private Button _btnAwake120;
+        private Button _btnAwake240;
 
         // Status bar
         private Label _lblStatus;
@@ -156,13 +167,15 @@ namespace MonitorToggle
         private int S(int px) { return (int)Math.Round(px * _dpi); }
         private Padding P(int l, int t, int r, int b) { return new Padding(S(l), S(t), S(r), S(b)); }
 
-        public MainForm(AppConfig config, bool startMinimized, uint showSettingsMessage, uint hyperToggleMessage)
+        public MainForm(AppConfig config, bool startMinimized, uint showSettingsMessage, uint hyperToggleMessage, uint awakeToggleMessage)
         {
             _config = config;
             _startMinimized = startMinimized;
             _showSettingsMessage = showSettingsMessage;
             _hyperToggleMessage = hyperToggleMessage;
+            _awakeToggleMessage = awakeToggleMessage;
             _hyperEngine = new HyperKeyEngine(_config);
+            _awakeEngine = new KeepAwakeEngine(_config);
 
             InitializeIcons();
             InitializeUi();
@@ -174,10 +187,22 @@ namespace MonitorToggle
             _startupActionTimer = new Timer { Interval = 2200 };
             _startupActionTimer.Tick += delegate { _startupActionTimer.Stop(); RunStartupActionIfConfigured(); };
 
-            // Gentle status refresh ONLY when the settings window is visible (0% CPU when hidden)
+            // Gentle status refresh (updates Hyper status when visible, and checks Keep Awake timer expiry)
             _liveStatusTimer = new Timer { Interval = 1200 };
             _liveStatusTimer.Tick += delegate
             {
+                if (_awakeEngine != null && _awakeEngine.CheckExpiry())
+                {
+                    UpdateAwakeUi();
+                    RebuildTrayMenu();
+                    UpdateStatus("Keep Awake timer finished — normal sleep restored.");
+                    if (_config.ShowNotifications) ShowBalloon(ToolTipIcon.Info, "Keystone", "Keep Awake timer ended.");
+                }
+                else if (_awakeEngine != null && _awakeEngine.Mode == KeepAwakeMode.Timed && Visible && WindowState != FormWindowState.Minimized)
+                {
+                    UpdateAwakeUi();
+                }
+
                 if (Visible && WindowState != FormWindowState.Minimized)
                 {
                     UpdateHyperStatusUi();
@@ -344,7 +369,7 @@ namespace MonitorToggle
             // Bottom area (fully docked TableLayoutPanel — zero edge clipping!)
             Panel foot = new Panel();
             foot.Dock = DockStyle.Bottom;
-            foot.Height = S(116);
+            foot.Height = S(150);
             foot.Paint += delegate(object s, PaintEventArgs e)
             {
                 using (Pen p = new Pen(Theme.Border))
@@ -353,11 +378,23 @@ namespace MonitorToggle
 
             TableLayoutPanel footGrid = new TableLayoutPanel();
             footGrid.Dock = DockStyle.Fill;
-            footGrid.Padding = P(14, 16, 14, 14);
+            footGrid.Padding = P(14, 14, 14, 14);
             footGrid.ColumnCount = 1;
-            footGrid.RowCount = 2;
+            footGrid.RowCount = 3;
+            footGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, S(34)));
             footGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, S(36)));
             footGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, S(44)));
+
+            _sideAwakePill = new PillBadge();
+            _sideAwakePill.Text = "Awake: Off";
+            _sideAwakePill.FillColor = Theme.CardBg;
+            _sideAwakePill.StrokeColor = Theme.BorderStrong;
+            _sideAwakePill.ForeColor = Theme.TextSecondary;
+            _sideAwakePill.Dock = DockStyle.Fill;
+            _sideAwakePill.Margin = P(0, 0, 0, 6);
+            _sideAwakePill.Cursor = Cursors.Hand;
+            _sideAwakePill.Click += delegate { ToggleAlwaysAwake(); };
+            footGrid.Controls.Add(_sideAwakePill, 0, 0);
 
             _sideHyperPill = new PillBadge();
             _sideHyperPill.Text = "Hyper Active";
@@ -365,7 +402,7 @@ namespace MonitorToggle
             _sideHyperPill.ForeColor = Theme.Green;
             _sideHyperPill.Dock = DockStyle.Fill;
             _sideHyperPill.Margin = P(0, 0, 0, 8);
-            footGrid.Controls.Add(_sideHyperPill, 0, 0);
+            footGrid.Controls.Add(_sideHyperPill, 0, 1);
 
             TableLayoutPanel footBtns = new TableLayoutPanel();
             footBtns.Dock = DockStyle.Fill;
@@ -388,7 +425,7 @@ namespace MonitorToggle
             btnQuit.Click += delegate { QuitApp(); };
             footBtns.Controls.Add(btnQuit, 1, 0);
 
-            footGrid.Controls.Add(footBtns, 0, 1);
+            footGrid.Controls.Add(footBtns, 0, 2);
             foot.Controls.Add(footGrid);
 
             side.Controls.Add(navWrap);
@@ -1356,12 +1393,55 @@ namespace MonitorToggle
         private Panel BuildSettingsPage()
         {
             TableLayoutPanel body;
-            Panel page = CreatePageShell("Settings", "Startup behavior, notifications, config location, and CLI automation.", out body);
-            body.RowCount = 2;
+            Panel page = CreatePageShell("Settings", "Keep Awake (Caffeinate), startup behavior, notifications, and automation.", out body);
+            body.RowCount = 3;
+            body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-            RoundedCardPanel cardStart = new RoundedCardPanel { Dock = DockStyle.Top, Height = S(186), Padding = P(20, 18, 20, 16), Margin = P(0, 0, 0, 14) };
+            // Card 1: Keep Awake / Caffeinate
+            RoundedCardPanel cardAwake = new RoundedCardPanel { Dock = DockStyle.Top, Height = S(142), Padding = P(20, 16, 20, 14), Margin = P(0, 0, 0, 14) };
+            TableLayoutPanel ag = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 3 };
+            ag.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            ag.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            ag.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            ag.RowStyles.Add(new RowStyle(SizeType.Absolute, S(46)));
+            ag.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            ag.Controls.Add(Theme.CreateLabel("Keep Awake (Caffeinate)", Theme.FontCardTitle, Theme.TextPrimary), 0, 0);
+            _pillAwakeStatus = new PillBadge { Size = new Size(S(160), S(26)), Anchor = AnchorStyles.Right };
+            ag.Controls.Add(_pillAwakeStatus, 1, 0);
+
+            FlowLayoutPanel aBtns = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Padding = P(0, 8, 0, 0), Margin = Padding.Empty };
+            _btnAwakeOff = MakeAwakeBtn("Off", delegate { SetAwakeOff(); });
+            _btnAwakeAlways = MakeAwakeBtn("Always Awake", delegate { SetAwakeAlways(); });
+            _btnAwake30 = MakeAwakeBtn("30m", delegate { SetAwakeTimed(30); });
+            _btnAwake60 = MakeAwakeBtn("1h", delegate { SetAwakeTimed(60); });
+            _btnAwake120 = MakeAwakeBtn("2h", delegate { SetAwakeTimed(120); });
+            _btnAwake240 = MakeAwakeBtn("4h", delegate { SetAwakeTimed(240); });
+            aBtns.Controls.AddRange(new Control[] { _btnAwakeOff, _btnAwakeAlways, _btnAwake30, _btnAwake60, _btnAwake120, _btnAwake240 });
+            ag.SetColumnSpan(aBtns, 2);
+            ag.Controls.Add(aBtns, 0, 1);
+
+            _chkAwakeScreenOn = Theme.CreateCheck("Keep screen turned on too (uncheck to let monitor sleep while PC stays awake)");
+            _chkAwakeScreenOn.ForeColor = Theme.TextSecondary;
+            _chkAwakeScreenOn.Anchor = AnchorStyles.Left;
+            _chkAwakeScreenOn.Checked = _config.KeepAwakeKeepScreenOn;
+            _chkAwakeScreenOn.CheckedChanged += delegate
+            {
+                _config.KeepAwakeKeepScreenOn = _chkAwakeScreenOn.Checked;
+                SaveConfigQuietly();
+                if (_awakeEngine != null) _awakeEngine.Reapply();
+                UpdateAwakeUi();
+                RebuildTrayMenu();
+            };
+            ag.SetColumnSpan(_chkAwakeScreenOn, 2);
+            ag.Controls.Add(_chkAwakeScreenOn, 0, 2);
+
+            cardAwake.Controls.Add(ag);
+            body.Controls.Add(cardAwake, 0, 0);
+
+            RoundedCardPanel cardStart = new RoundedCardPanel { Dock = DockStyle.Top, Height = S(178), Padding = P(20, 16, 20, 14), Margin = P(0, 0, 0, 14) };
             TableLayoutPanel sg = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 4 };
             sg.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(160)));
             sg.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
@@ -1397,16 +1477,16 @@ namespace MonitorToggle
             sg.Controls.Add(_chkNotifications, 0, 3);
 
             cardStart.Controls.Add(sg);
-            body.Controls.Add(cardStart, 0, 0);
+            body.Controls.Add(cardStart, 0, 1);
 
-            RoundedCardPanel cardInfo = new RoundedCardPanel { Dock = DockStyle.Top, Height = S(172), Padding = P(20, 18, 20, 16) };
+            RoundedCardPanel cardInfo = new RoundedCardPanel { Dock = DockStyle.Top, Height = S(156), Padding = P(20, 16, 20, 14) };
             TableLayoutPanel ig = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
             ig.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             ig.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             ig.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             ig.Controls.Add(Theme.CreateLabel("Config && Automation", Theme.FontCardTitle, Theme.TextPrimary), 0, 0);
-            Label lblPath = Theme.CreateLabel("Config:  " + AppConfig.GetConfigPath() + "\nCLI flags:  --tray  --preset \"Name\"  --cycle  --toggle  --launch \"App\"  --hyper-toggle", Theme.FontSmall, Theme.TextSecondary);
+            Label lblPath = Theme.CreateLabel("Config:  " + AppConfig.GetConfigPath() + "\nCLI flags:  --tray  --preset \"Name\"  --cycle  --toggle  --launch \"App\"  --awake  --awake-off  --hyper-toggle", Theme.FontSmall, Theme.TextSecondary);
             lblPath.Margin = new Padding(0, 10, 0, 14);
             ig.Controls.Add(lblPath, 0, 1);
 
@@ -1421,8 +1501,87 @@ namespace MonitorToggle
             ig.Controls.Add(iflow, 0, 2);
 
             cardInfo.Controls.Add(ig);
-            body.Controls.Add(cardInfo, 0, 1);
+            body.Controls.Add(cardInfo, 0, 2);
+            UpdateAwakeUi();
             return page;
+        }
+
+        private Button MakeAwakeBtn(string text, EventHandler onClick)
+        {
+            Button b = Theme.CreateButton(text, false);
+            b.Height = S(31);
+            b.Margin = P(0, 0, 8, 0);
+            b.Click += onClick;
+            return b;
+        }
+
+        private void ToggleAlwaysAwake()
+        {
+            if (_awakeEngine == null) return;
+            if (_awakeEngine.IsActive) SetAwakeOff();
+            else SetAwakeAlways();
+        }
+
+        private void SetAwakeOff()
+        {
+            if (_awakeEngine == null) return;
+            _awakeEngine.SetOff(true);
+            UpdateAwakeUi();
+            RebuildTrayMenu();
+            UpdateStatus("Keep Awake turned off — normal sleep restored.");
+        }
+
+        private void SetAwakeAlways()
+        {
+            if (_awakeEngine == null) return;
+            _awakeEngine.SetIndefinite(true);
+            UpdateAwakeUi();
+            RebuildTrayMenu();
+            UpdateStatus(_config.KeepAwakeKeepScreenOn ? "Always Awake ON (PC + screen)." : "Always Awake ON (PC only; screen may sleep).");
+        }
+
+        private void SetAwakeTimed(int minutes)
+        {
+            if (_awakeEngine == null) return;
+            _awakeEngine.SetTimed(TimeSpan.FromMinutes(minutes));
+            UpdateAwakeUi();
+            RebuildTrayMenu();
+            UpdateStatus("Keep Awake enabled for " + (minutes >= 60 ? (minutes / 60 + "h") : (minutes + "m")) + ".");
+        }
+
+        private void UpdateAwakeUi()
+        {
+            if (_awakeEngine == null) return;
+            bool on = _awakeEngine.IsActive;
+            string text = _awakeEngine.GetStatusText();
+            Color fg = on ? Theme.Cyan : Theme.TextSecondary;
+            Color bg = on ? Theme.AccentSoft : Theme.CardBg;
+            Color border = on ? Theme.Accent : Theme.BorderStrong;
+
+            if (_sideAwakePill != null)
+            {
+                _sideAwakePill.Text = on ? ("\u2615 " + text) : "Awake: Off";
+                _sideAwakePill.ForeColor = fg;
+                _sideAwakePill.FillColor = bg;
+                _sideAwakePill.StrokeColor = border;
+                _sideAwakePill.Invalidate();
+            }
+            if (_pillAwakeStatus != null)
+            {
+                _pillAwakeStatus.Text = text;
+                _pillAwakeStatus.ForeColor = fg;
+                _pillAwakeStatus.FillColor = bg;
+                _pillAwakeStatus.StrokeColor = border;
+                _pillAwakeStatus.Width = Math.Min(240, Math.Max(110, TextRenderer.MeasureText(text, Theme.FontPill).Width + 24));
+                _pillAwakeStatus.Invalidate();
+            }
+            if (_btnAwakeOff != null && _btnAwakeAlways != null)
+            {
+                _btnAwakeOff.BackColor = (_awakeEngine.Mode == KeepAwakeMode.Off) ? Theme.Accent : Theme.CardHover;
+                _btnAwakeOff.ForeColor = (_awakeEngine.Mode == KeepAwakeMode.Off) ? Color.White : Theme.TextPrimary;
+                _btnAwakeAlways.BackColor = (_awakeEngine.Mode == KeepAwakeMode.Indefinite) ? Theme.Accent : Theme.CardHover;
+                _btnAwakeAlways.ForeColor = (_awakeEngine.Mode == KeepAwakeMode.Indefinite) ? Color.White : Theme.TextPrimary;
+            }
         }
 
         private ListView CreateDarkListView()
@@ -1573,6 +1732,31 @@ namespace MonitorToggle
 
             _trayMenu.Items.Add(new ToolStripSeparator());
 
+            ToolStripMenuItem awakeRoot = MakeTrayItem(_awakeEngine != null && _awakeEngine.IsActive ? _awakeEngine.GetStatusText() : "Keep Awake", null);
+            awakeRoot.Font = Theme.FontBodyBold;
+            ToolStripMenuItem aOff = MakeTrayItem("Off", delegate { SetAwakeOff(); });
+            aOff.Checked = (_awakeEngine == null || _awakeEngine.Mode == KeepAwakeMode.Off);
+            ToolStripMenuItem aAlways = MakeTrayItem("Always Awake", delegate { SetAwakeAlways(); });
+            aAlways.Checked = (_awakeEngine != null && _awakeEngine.Mode == KeepAwakeMode.Indefinite);
+            ToolStripMenuItem a30 = MakeTrayItem("30 minutes", delegate { SetAwakeTimed(30); });
+            ToolStripMenuItem a60 = MakeTrayItem("1 hour", delegate { SetAwakeTimed(60); });
+            ToolStripMenuItem a120 = MakeTrayItem("2 hours", delegate { SetAwakeTimed(120); });
+            ToolStripMenuItem a240 = MakeTrayItem("4 hours", delegate { SetAwakeTimed(240); });
+            ToolStripMenuItem aScreen = MakeTrayItem("Keep screen on too", delegate
+            {
+                _config.KeepAwakeKeepScreenOn = !_config.KeepAwakeKeepScreenOn;
+                if (_chkAwakeScreenOn != null) _chkAwakeScreenOn.Checked = _config.KeepAwakeKeepScreenOn;
+                SaveConfigQuietly();
+                if (_awakeEngine != null) _awakeEngine.Reapply();
+                UpdateAwakeUi();
+                RebuildTrayMenu();
+            });
+            aScreen.Checked = _config.KeepAwakeKeepScreenOn;
+            awakeRoot.DropDownItems.AddRange(new ToolStripItem[] { aOff, aAlways, new ToolStripSeparator(), a30, a60, a120, a240, new ToolStripSeparator(), aScreen });
+            _trayMenu.Items.Add(awakeRoot);
+
+            _trayMenu.Items.Add(new ToolStripSeparator());
+
             if (_config.Presets != null && _config.Presets.Count > 0)
             {
                 List<DisplayPreset> cycle = _config.GetCyclePresets();
@@ -1648,6 +1832,7 @@ namespace MonitorToggle
             RegisterAllHotkeys(false);
             if (_hyperEngine != null) _hyperEngine.SyncWithConfig();
             UpdateHyperStatusUi();
+            UpdateAwakeUi();
             _liveStatusTimer.Start();
 
             if (_startMinimized)
@@ -1684,6 +1869,7 @@ namespace MonitorToggle
             if (_displayRefreshTimer != null) { _displayRefreshTimer.Stop(); _displayRefreshTimer.Dispose(); _displayRefreshTimer = null; }
             if (_startupActionTimer != null) { _startupActionTimer.Stop(); _startupActionTimer.Dispose(); _startupActionTimer = null; }
             if (_hyperEngine != null) { _hyperEngine.Dispose(); _hyperEngine = null; }
+            if (_awakeEngine != null) { _awakeEngine.Dispose(); _awakeEngine = null; }
             UnregisterAllHotkeys();
             if (_trayIcon != null) { _trayIcon.Visible = false; _trayIcon.Dispose(); _trayIcon = null; }
             if (_iconActive != null) { _iconActive.Dispose(); _iconActive = null; }
@@ -2136,6 +2322,12 @@ namespace MonitorToggle
                 if (_hyperEngine != null) _hyperEngine.SyncWithConfig();
                 UpdateHyperStatusUi();
                 RebuildTrayMenu();
+                return;
+            }
+            if (_awakeToggleMessage != 0 && m.Msg == (int)_awakeToggleMessage)
+            {
+                if (m.WParam.ToInt32() != 0) SetAwakeAlways();
+                else SetAwakeOff();
                 return;
             }
             base.WndProc(ref m);
