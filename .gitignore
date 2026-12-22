@@ -1,7 +1,6 @@
-*.exe
-*.pdb
 *.tmp
+*.bak
 *.user
+*.suo
 bin/
 obj/
-.vs/

@@ -156,7 +156,7 @@ namespace MonitorToggle
     public class AppConfig
     {
         public const string RunRegistryPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
-        public const string RunRegistryValueName = "MonitorToggle";
+        public const string RunRegistryValueName = "Keystone";
 
         [DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int vKey);
@@ -180,6 +180,21 @@ namespace MonitorToggle
         public bool ShowNotifications { get; set; }
         public bool HasShownTrayHint { get; set; }
 
+        // Hyper Key (CapsLock: tap = Caps Lock / Esc / None, hold = customizable chord)
+        public bool HyperKeyEnabled { get; set; }
+        public int HyperKeyTapTimeoutMs { get; set; }
+        public bool HyperKeyPauseInFullscreen { get; set; }
+        public bool HyperKeyModCtrl { get; set; }
+        public bool HyperKeyModAlt { get; set; }
+        public bool HyperKeyModShift { get; set; }
+        public bool HyperKeyModWin { get; set; }
+        public string HyperKeyTapAction { get; set; }
+        public List<string> HyperKeyExcludedApps { get; set; }
+
+        // Window geometry persistence
+        public int WindowWidth { get; set; }
+        public int WindowHeight { get; set; }
+
         public AppConfig()
         {
             HotkeyModifiers = 0;
@@ -194,6 +209,27 @@ namespace MonitorToggle
             DisconnectSelectedOnLaunch = false;
             ShowNotifications = true;
             HasShownTrayHint = false;
+            HyperKeyEnabled = true;
+            HyperKeyTapTimeoutMs = 200;
+            HyperKeyPauseInFullscreen = true;
+            HyperKeyModCtrl = true;
+            HyperKeyModAlt = true;
+            HyperKeyModShift = true;
+            HyperKeyModWin = true;
+            HyperKeyTapAction = "CapsLock";
+            HyperKeyExcludedApps = new List<string>();
+            WindowWidth = 980;
+            WindowHeight = 680;
+        }
+
+        public string FormatHyperChord()
+        {
+            List<string> parts = new List<string>();
+            if (HyperKeyModCtrl) parts.Add("Ctrl");
+            if (HyperKeyModAlt) parts.Add("Alt");
+            if (HyperKeyModShift) parts.Add("Shift");
+            if (HyperKeyModWin) parts.Add("Win");
+            return parts.Count == 0 ? "None" : string.Join(" + ", parts.ToArray());
         }
 
         public static string GetConfigDirectory()
@@ -209,9 +245,17 @@ namespace MonitorToggle
             }
             if (!string.IsNullOrEmpty(appData))
             {
-                return Path.Combine(appData, "MonitorToggle");
+                return Path.Combine(appData, "Keystone");
             }
             return Path.GetDirectoryName(Application.ExecutablePath);
+        }
+
+        public static string GetLegacyConfigPath()
+        {
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            if (string.IsNullOrEmpty(appData)) appData = Environment.GetEnvironmentVariable("APPDATA");
+            if (string.IsNullOrEmpty(appData)) return "";
+            return Path.Combine(Path.Combine(appData, "MonitorToggle"), "config.xml");
         }
 
         public static string GetConfigPath()
@@ -222,10 +266,23 @@ namespace MonitorToggle
         public static AppConfig Load(out bool isFirstRun)
         {
             string path = GetConfigPath();
+            bool migrated = false;
+            if (!File.Exists(path))
+            {
+                string legacy = GetLegacyConfigPath();
+                if (!string.IsNullOrEmpty(legacy) && File.Exists(legacy))
+                {
+                    path = legacy;
+                    migrated = true;
+                }
+            }
+
             isFirstRun = !File.Exists(path);
             if (isFirstRun)
             {
-                return new AppConfig();
+                AppConfig fresh = new AppConfig();
+                fresh.HyperKeyExcludedApps.Add("VALORANT-Win64-Shipping.exe");
+                return fresh;
             }
 
             try
@@ -239,6 +296,47 @@ namespace MonitorToggle
                     if (cfg.Presets == null) cfg.Presets = new List<DisplayPreset>();
                     if (cfg.StartupPresetId == null) cfg.StartupPresetId = "";
                     if (cfg.LastAppliedPresetId == null) cfg.LastAppliedPresetId = "";
+                    if (cfg.HyperKeyTapTimeoutMs < 80 || cfg.HyperKeyTapTimeoutMs > 800) cfg.HyperKeyTapTimeoutMs = 200;
+                    if (string.IsNullOrEmpty(cfg.HyperKeyTapAction)) cfg.HyperKeyTapAction = "CapsLock";
+                    if (!cfg.HyperKeyModCtrl && !cfg.HyperKeyModAlt && !cfg.HyperKeyModShift && !cfg.HyperKeyModWin)
+                    {
+                        cfg.HyperKeyModCtrl = true;
+                        cfg.HyperKeyModAlt = true;
+                        cfg.HyperKeyModShift = true;
+                        cfg.HyperKeyModWin = true;
+                    }
+                    if (cfg.WindowWidth < 760) cfg.WindowWidth = 900;
+                    if (cfg.WindowHeight < 560) cfg.WindowHeight = 620;
+                    if (cfg.HyperKeyExcludedApps == null)
+                    {
+                        cfg.HyperKeyExcludedApps = new List<string>();
+                    }
+                    else
+                    {
+                        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        List<string> dedup = new List<string>();
+                        for (int i = 0; i < cfg.HyperKeyExcludedApps.Count; i++)
+                        {
+                            string item = (cfg.HyperKeyExcludedApps[i] ?? "").Trim();
+                            if (item.Length > 0 && seen.Add(item)) dedup.Add(item);
+                        }
+                        cfg.HyperKeyExcludedApps = dedup;
+                    }
+                    if (migrated)
+                    {
+                        cfg.HyperKeyEnabled = true;
+                        cfg.HyperKeyPauseInFullscreen = true;
+                        cfg.HyperKeyModCtrl = true;
+                        cfg.HyperKeyModAlt = true;
+                        cfg.HyperKeyModShift = true;
+                        cfg.HyperKeyModWin = true;
+                        cfg.HyperKeyTapAction = "CapsLock";
+                        if (cfg.HyperKeyExcludedApps.Count == 0)
+                        {
+                            cfg.HyperKeyExcludedApps.Add("VALORANT-Win64-Shipping.exe");
+                        }
+                        try { cfg.Save(); } catch { }
+                    }
                     return cfg;
                 }
             }

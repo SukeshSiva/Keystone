@@ -8,8 +8,9 @@ namespace MonitorToggle
 {
     static class Program
     {
-        private const string SingleInstanceMutexName = @"Local\MonitorToggle_SingleInstance_v1";
-        private const string ShowSettingsMessageName = "MonitorToggle_ShowSettings_v1";
+        private const string SingleInstanceMutexName = @"Local\Keystone_SingleInstance_v1";
+        private const string ShowSettingsMessageName = "Keystone_ShowSettings_v1";
+        private const string HyperToggleMessageName = "Keystone_HyperToggle_v1";
         private static readonly IntPtr HWND_BROADCAST = new IntPtr(0xFFFF);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -36,6 +37,9 @@ namespace MonitorToggle
             bool cliList = false;
             bool cliListPresets = false;
             bool cliCycle = false;
+            bool cliHyperOn = false;
+            bool cliHyperOff = false;
+            bool cliHyperToggle = false;
             string cliPreset = null;
 
             if (args != null)
@@ -51,6 +55,9 @@ namespace MonitorToggle
                     else if (a == "--list") cliList = true;
                     else if (a == "--list-presets") cliListPresets = true;
                     else if (a == "--cycle") cliCycle = true;
+                    else if (a == "--hyper-on") cliHyperOn = true;
+                    else if (a == "--hyper-off") cliHyperOff = true;
+                    else if (a == "--hyper-toggle") cliHyperToggle = true;
                     else if (a == "--preset" && i + 1 < args.Length)
                     {
                         cliPreset = args[++i];
@@ -69,7 +76,7 @@ namespace MonitorToggle
             {
                 AttachConsole(-1);
                 List<MonitorInfo> mons = DisplayManager.GetMonitors(config, false);
-                Console.WriteLine("MonitorToggle - Detected Displays:");
+                Console.WriteLine("Keystone - Detected Displays:");
                 for (int i = 0; i < mons.Count; i++)
                 {
                     string check = config.IsSelected(mons[i].StableId) ? "[x]" : "[ ]";
@@ -82,7 +89,7 @@ namespace MonitorToggle
             if (cliListPresets)
             {
                 AttachConsole(-1);
-                Console.WriteLine("MonitorToggle - Saved Presets:");
+                Console.WriteLine("Keystone - Saved Presets:");
                 if (config.Presets == null || config.Presets.Count == 0)
                 {
                     Console.WriteLine("  (none)");
@@ -135,6 +142,23 @@ namespace MonitorToggle
             }
 
             uint showMsg = RegisterWindowMessage(ShowSettingsMessageName);
+            uint hyperMsg = RegisterWindowMessage(HyperToggleMessageName);
+
+            if (cliHyperOn || cliHyperOff || cliHyperToggle)
+            {
+                AttachConsole(-1);
+                if (cliHyperOn) config.HyperKeyEnabled = true;
+                else if (cliHyperOff) config.HyperKeyEnabled = false;
+                else config.HyperKeyEnabled = !config.HyperKeyEnabled;
+                try { config.Save(); } catch { }
+                if (hyperMsg != 0)
+                {
+                    PostMessage(HWND_BROADCAST, hyperMsg, new IntPtr(config.HyperKeyEnabled ? 1 : 0), IntPtr.Zero);
+                }
+                Console.WriteLine("Hyper Key: " + (config.HyperKeyEnabled ? "Enabled" : "Disabled"));
+                return;
+            }
+
             bool createdNew;
             using (Mutex mutex = new Mutex(true, SingleInstanceMutexName, out createdNew))
             {
@@ -151,7 +175,7 @@ namespace MonitorToggle
                 Application.SetCompatibleTextRenderingDefault(false);
 
                 bool minimize = startTray && !isFirstRun;
-                Application.Run(new MainForm(config, minimize, showMsg));
+                Application.Run(new MainForm(config, minimize, showMsg, hyperMsg));
             }
         }
     }

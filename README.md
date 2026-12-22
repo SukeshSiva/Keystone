@@ -1,32 +1,37 @@
-# MonitorToggle
+# Keystone
 
-Tiny standalone Windows tray app (zero external dependencies) for managing display presets, labeling monitors (e.g., marking which display is your TV), and switching multi-monitor setups with a single key or automation commands.
+![Keystone Logo](assets/keystone.png)
+
+A tiny (**156 KB**), zero-dependency, modern dark Windows tray utility hub combining **display presets**, **quick monitor toggles**, and a **customizable CapsLock Hyper Key with game exclusions** — inspired by sleek macOS tray apps like Vorssaint.
 
 ## Features
-- **Custom Presets (`Presets` tab)**
-  - Create presets like **Monitor Mode** (2 monitors ON, TV OFF) and **TV Mode** (monitors OFF, TV ON), or click **Save Current** to snapshot your active setup in one click.
-  - Choose which display should be **Primary** inside each preset.
-  - Assign a single **Cycle** key (e.g. `Pause`, `ScrollLock`, `F9`–`F24`) to cycle between presets marked *Include in Cycle*, and/or give each preset its own dedicated shortcut key.
-  - Atomic switching: changes multiple monitors ON and OFF in one Windows CCD call, and refuses safely if a preset's target display(s) are offline (prevents blacking out your desk monitors if the TV is powered off).
-- **Displays & Quick Toggle (`Displays & Quick Toggle` tab)**
-  - Rename any display with a custom label (e.g. `Gaming TV`, `Main Monitor`).
-  - Check one or more displays to toggle together with an independent **Quick Toggle** shortcut.
-  - Remembers offline displays by their stable device path; remove old ones with **Forget Offline**.
-- **Startup & Automation**
-  - **Start with Windows (minimized to system tray)** via `HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\MonitorToggle`.
-  - **Apply on launch**: automatically apply a preset (e.g. *Monitor Mode*) or disconnect checked displays on login.
-  - Script / Stream Deck / AutoHotkey / Task Scheduler CLI flags:
-    - `MonitorToggle.exe --preset "Monitor Mode"`
-    - `MonitorToggle.exe --preset "TV Mode"`
-    - `MonitorToggle.exe --cycle`
-    - `MonitorToggle.exe --toggle` / `--on` / `--off`
-    - `MonitorToggle.exe --list` / `--list-presets`
-    - `MonitorToggle.exe --tray`
+- **Hyper Key (`CapsLock` Dual-Role Engine)**
+  - **Hold `CapsLock`** (or chord with any other key) → sends your custom modifier chord (**toggle `Ctrl`, `Alt`, `Shift`, and `Win` independently!**).
+  - **Quick Tap `CapsLock`** → choose **Toggle Caps Lock**, **Send Escape**, or **Do nothing (hold only)**, with adjustable tap timeout (`80–800 ms`, default `200 ms`).
+  - **Game & App Exclusions** — passes `CapsLock` straight through untouched (zero synthetic `SendInput` keys, clean with anti-cheats like Riot Vanguard):
+    - **Pick Process...** searchable multi-select dialog with real app icons and a **"Show all processes"** toggle to find background/launcher/borderless processes easily.
+    - Inline `.exe` quick-add (`Enter` to add) and **Common Games ▾** preset menu.
+  - **Auto-pause in fullscreen apps & games** (enabled by default).
+  - Zero idle CPU polling (foreground checks run only when `CapsLock` is pressed) and automatic modifier release on exit/focus change.
+- **Display Presets**
+  - Save multi-monitor layouts (e.g. *Monitor Mode*, *TV Mode*), **Save Current**, choose **Primary**, and bind a **Cycle** key or per-preset shortcuts.
+  - Atomic Windows CCD switching with offline-display safety checks.
+- **Displays & Quick Toggle**
+  - Give monitors friendly labels (e.g. `Gaming TV`), toggle checked displays together, and forget offline monitors.
+- **Modern Resizable Dark UI & Single Tray Icon**
+  - Custom multi-size geometric logo (`assets/keystone.ico`), Windows 11 dark titlebar & rounded corners, DPI-aware sidebar layout, dark tray context menu, and remembered window size.
+- **CLI & Automation**
+  - `--tray`, `--preset "Name"`, `--cycle`, `--toggle`, `--on`, `--off`, `--list`, `--list-presets`, `--hyper-on`, `--hyper-off`, `--hyper-toggle`
 
-## Settings Location
-`%APPDATA%\MonitorToggle\config.xml`
+## Setup Note
+If you previously used Raycast's built-in Hyper Key, turn **off** Raycast's Hyper Key toggle so both don't fight over `CapsLock` (all your `Hyper + <key>` shortcuts inside Raycast keep working identically).
 
-## Rebuild
+## Settings & Migration
+- Config: `%APPDATA%\Keystone\config.xml`
+- Automatically migrates existing presets, display labels, and hotkeys from `%APPDATA%\MonitorToggle\config.xml` on first launch.
+
+## Build
 ```powershell
 .\build.ps1
 ```
+*(Uses Windows' built-in `csc.exe` — zero NuGet packages or external runtimes required.)*

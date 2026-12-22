@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
@@ -22,15 +23,8 @@ namespace MonitorToggle
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
-        [DllImport("user32.dll")]
-        private static extern bool DestroyIcon(IntPtr handle);
-
-        private enum RecordTarget
-        {
-            None,
-            Cycle,
-            QuickToggle
-        }
+        private enum RecordTarget { None, Cycle, QuickToggle }
+        private enum PageId { HyperKey, Presets, Displays, Settings }
 
         private class StartupPresetItem
         {
@@ -40,722 +34,1339 @@ namespace MonitorToggle
             public override string ToString() { return Label; }
         }
 
+        private class TapActionItem
+        {
+            public string Value;
+            public string Label;
+            public TapActionItem(string value, string label) { Value = value; Label = label; }
+            public override string ToString() { return Label; }
+        }
+
         private readonly AppConfig _config;
         private readonly bool _startMinimized;
         private readonly uint _showSettingsMessage;
+        private readonly uint _hyperToggleMessage;
+        private HyperKeyEngine _hyperEngine;
 
         private NotifyIcon _trayIcon;
         private ContextMenuStrip _trayMenu;
-        private Icon _iconOn;
-        private Icon _iconOff;
+        private Icon _iconActive;
+        private Icon _iconPaused;
 
-        private TabControl _tabs;
+        // Navigation & pages
+        private SidebarNavButton _navHyper;
+        private SidebarNavButton _navPresets;
+        private SidebarNavButton _navDisplays;
+        private SidebarNavButton _navSettings;
+        private PillBadge _sideHyperPill;
+        private Panel _pageHost;
+        private Panel _pageHyper;
+        private Panel _pagePresets;
+        private Panel _pageDisplays;
+        private Panel _pageSettings;
+        private PageId _activePage = PageId.HyperKey;
 
-        // Tab 1: Presets
+        // Hyper Key controls
+        private CheckBox _chkHyperEnabled;
+        private CheckBox _chkHyperFullscreen;
+        private CheckBox _chkModCtrl;
+        private CheckBox _chkModAlt;
+        private CheckBox _chkModShift;
+        private CheckBox _chkModWin;
+        private PillBadge _pillChordPreview;
+        private PillBadge _pillHyperStatus;
+        private ComboBox _cmbTapAction;
+        private NumericUpDown _numHyperTimeout;
+        private TextBox _txtManualExe;
+        private ListBox _lstHyperExclusions;
+        private Button _btnHyperRemove;
+        private ContextMenuStrip _commonGamesMenu;
+
+        // Presets controls
         private ListView _presetList;
         private Button _btnApplyPreset;
-        private Button _btnNewPreset;
         private Button _btnEditPreset;
-        private Button _btnSaveCurrentPreset;
         private Button _btnDeletePreset;
         private Label _lblCycleHotkeyValue;
         private Button _btnSetCycleHotkey;
-        private Button _btnClearCycleHotkey;
 
-        // Tab 2: Displays & Quick Toggle
+        // Displays controls
         private ListView _monitorList;
         private Button _btnToggleSelected;
         private Button _btnTurnOn;
         private Button _btnTurnOff;
         private Button _btnRename;
-        private Button _btnRefresh;
         private Button _btnForget;
         private Label _lblQuickHotkeyValue;
         private Button _btnSetQuickHotkey;
-        private Button _btnClearQuickHotkey;
 
-        // Shared Startup & Automation Card
+        // Settings controls
         private CheckBox _chkStartWithWindows;
         private ComboBox _cmbStartupPreset;
         private CheckBox _chkNotifications;
 
+        // Status bar
         private Label _lblStatus;
-        private ToolTip _statusTip;
 
         private RecordTarget _recordTarget = RecordTarget.None;
         private readonly List<int> _registeredHotkeyIds = new List<int>();
         private readonly Dictionary<int, string> _hotkeyIdToPresetId = new Dictionary<int, string>();
         private bool _suppressChecks;
         private bool _suppressStartupCombo;
+        private bool _suppressHyperUi;
         private bool _allowClose;
         private bool _didStartupAction;
 
         private Timer _displayRefreshTimer;
         private Timer _startupActionTimer;
+        private Timer _liveStatusTimer;
         private List<MonitorInfo> _currentMonitors = new List<MonitorInfo>();
+        private float _dpi = 1f;
 
-        private readonly Color _bgColor = Color.FromArgb(246, 248, 251);
-        private readonly Color _cardColor = Color.White;
-        private readonly Color _borderColor = Color.FromArgb(222, 228, 236);
-        private readonly Color _accentColor = Color.FromArgb(37, 99, 235);
-        private readonly Color _textPrimary = Color.FromArgb(15, 23, 42);
-        private readonly Color _textMuted = Color.FromArgb(100, 116, 139);
-        private readonly Color _greenText = Color.FromArgb(21, 128, 61);
-        private readonly Color _amberText = Color.FromArgb(180, 83, 9);
+        private int S(int px) { return (int)Math.Round(px * _dpi); }
+        private Padding P(int l, int t, int r, int b) { return new Padding(S(l), S(t), S(r), S(b)); }
 
-        public MainForm(AppConfig config, bool startMinimized, uint showSettingsMessage)
+        public MainForm(AppConfig config, bool startMinimized, uint showSettingsMessage, uint hyperToggleMessage)
         {
             _config = config;
             _startMinimized = startMinimized;
             _showSettingsMessage = showSettingsMessage;
+            _hyperToggleMessage = hyperToggleMessage;
+            _hyperEngine = new HyperKeyEngine(_config);
 
             InitializeIcons();
             InitializeUi();
             InitializeTray();
 
-            _displayRefreshTimer = new Timer();
-            _displayRefreshTimer.Interval = 450;
-            _displayRefreshTimer.Tick += delegate
-            {
-                _displayRefreshTimer.Stop();
-                RefreshMonitors(true);
-            };
+            _displayRefreshTimer = new Timer { Interval = 450 };
+            _displayRefreshTimer.Tick += delegate { _displayRefreshTimer.Stop(); RefreshMonitors(true); };
 
-            _startupActionTimer = new Timer();
-            _startupActionTimer.Interval = 2200;
-            _startupActionTimer.Tick += delegate
+            _startupActionTimer = new Timer { Interval = 2200 };
+            _startupActionTimer.Tick += delegate { _startupActionTimer.Stop(); RunStartupActionIfConfigured(); };
+
+            // Gentle status refresh ONLY when the settings window is visible (0% CPU when hidden)
+            _liveStatusTimer = new Timer { Interval = 1200 };
+            _liveStatusTimer.Tick += delegate
             {
-                _startupActionTimer.Stop();
-                RunStartupActionIfConfigured();
+                if (Visible && WindowState != FormWindowState.Minimized)
+                {
+                    UpdateHyperStatusUi();
+                }
             };
 
             Load += MainForm_Load;
             FormClosing += MainForm_FormClosing;
+            ResizeEnd += MainForm_ResizeEnd;
             KeyUp += MainForm_KeyUp;
-            Deactivate += delegate
-            {
-                if (_recordTarget != RecordTarget.None)
-                {
-                    StopRecording(false);
-                }
-            };
+            Deactivate += delegate { if (_recordTarget != RecordTarget.None) StopRecording(false); };
         }
 
         private void InitializeIcons()
         {
-            _iconOn = CreateDualMonitorIcon(true);
-            _iconOff = CreateDualMonitorIcon(false);
-        }
-
-        private static Icon CreateDualMonitorIcon(bool secondaryLit)
-        {
-            Bitmap bmp = new Bitmap(32, 32);
-            using (Graphics g = Graphics.FromImage(bmp))
-            {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.Clear(Color.Transparent);
-
-                Rectangle primaryScreen = new Rectangle(2, 6, 17, 13);
-                using (SolidBrush fill = new SolidBrush(Color.FromArgb(37, 99, 235)))
-                using (Pen border = new Pen(Color.FromArgb(30, 64, 175), 1.6f))
-                {
-                    FillRoundRect(g, fill, primaryScreen, 2.5f);
-                    DrawRoundRect(g, border, primaryScreen, 2.5f);
-                }
-                using (SolidBrush stand = new SolidBrush(Color.FromArgb(71, 85, 105)))
-                {
-                    g.FillRectangle(stand, 9, 19, 3, 4);
-                    g.FillRectangle(stand, 6, 23, 9, 2);
-                }
-
-                Rectangle secondaryScreen = new Rectangle(16, 12, 14, 11);
-                if (secondaryLit)
-                {
-                    using (SolidBrush fill = new SolidBrush(Color.FromArgb(22, 163, 74)))
-                    using (Pen border = new Pen(Color.FromArgb(21, 128, 61), 1.6f))
-                    {
-                        FillRoundRect(g, fill, secondaryScreen, 2.2f);
-                        DrawRoundRect(g, border, secondaryScreen, 2.2f);
-                    }
-                }
-                else
-                {
-                    using (SolidBrush fill = new SolidBrush(Color.FromArgb(226, 232, 240)))
-                    using (Pen border = new Pen(Color.FromArgb(100, 116, 139), 1.6f))
-                    {
-                        FillRoundRect(g, fill, secondaryScreen, 2.2f);
-                        DrawRoundRect(g, border, secondaryScreen, 2.2f);
-                    }
-                    using (Pen slash = new Pen(Color.FromArgb(100, 116, 139), 1.8f))
-                    {
-                        g.DrawLine(slash, 19, 20, 27, 15);
-                    }
-                }
-                using (SolidBrush stand = new SolidBrush(Color.FromArgb(100, 116, 139)))
-                {
-                    g.FillRectangle(stand, 22, 23, 2, 3);
-                    g.FillRectangle(stand, 19, 26, 8, 2);
-                }
-            }
-
-            IntPtr hIcon = bmp.GetHicon();
-            try
-            {
-                return (Icon)Icon.FromHandle(hIcon).Clone();
-            }
-            finally
-            {
-                DestroyIcon(hIcon);
-                bmp.Dispose();
-            }
-        }
-
-        private static GraphicsPath RoundRectPath(Rectangle rect, float radius)
-        {
-            GraphicsPath path = new GraphicsPath();
-            float d = radius * 2f;
-            path.AddArc(rect.X, rect.Y, d, d, 180, 90);
-            path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
-            path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
-            path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
-            path.CloseFigure();
-            return path;
-        }
-
-        private static void FillRoundRect(Graphics g, Brush brush, Rectangle rect, float radius)
-        {
-            using (GraphicsPath p = RoundRectPath(rect, radius)) { g.FillPath(brush, p); }
-        }
-
-        private static void DrawRoundRect(Graphics g, Pen pen, Rectangle rect, float radius)
-        {
-            using (GraphicsPath p = RoundRectPath(rect, radius)) { g.DrawPath(pen, p); }
+            _iconActive = Theme.CreateKeystoneIcon(32, false);
+            _iconPaused = Theme.CreateKeystoneIcon(32, true);
         }
 
         private void InitializeUi()
         {
-            Text = "MonitorToggle";
-            Icon = _iconOn;
-            Font = new Font("Segoe UI", 9.2f, FontStyle.Regular);
-            BackColor = _bgColor;
-            ForeColor = _textPrimary;
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
+            using (Graphics g = CreateGraphics()) { _dpi = Math.Max(1f, g.DpiX / 96f); }
+
+            Text = "Keystone";
+            Icon = Theme.CreateKeystoneIcon(64, false);
+            Font = Theme.FontBody;
+            BackColor = Theme.WindowBg;
+            ForeColor = Theme.TextPrimary;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
+            MinimizeBox = true;
             StartPosition = FormStartPosition.CenterScreen;
-            AutoScaleMode = AutoScaleMode.Dpi;
-            AutoScaleDimensions = new SizeF(96f, 96f);
-            ClientSize = new Size(540, 526);
+            AutoScaleMode = AutoScaleMode.None;
+            MinimumSize = new Size(S(880), S(620));
+            int defW = Math.Max(S(980), _config.WindowWidth);
+            int defH = Math.Max(S(680), _config.WindowHeight);
+            Size = new Size(defW, defH);
             KeyPreview = true;
+            DoubleBuffered = true;
 
-            int pad = 16;
-            int contentW = ClientSize.Width - pad * 2;
-            int y = 12;
+            // Root split: Sidebar | Content
+            TableLayoutPanel shell = new TableLayoutPanel();
+            shell.Dock = DockStyle.Fill;
+            shell.ColumnCount = 2;
+            shell.RowCount = 1;
+            shell.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(224)));
+            shell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            shell.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            shell.Margin = Padding.Empty;
+            shell.Padding = Padding.Empty;
+            Controls.Add(shell);
 
-            Label lblTitle = new Label();
-            lblTitle.Text = "MonitorToggle";
-            lblTitle.Font = new Font("Segoe UI", 14f, FontStyle.Bold);
-            lblTitle.ForeColor = _textPrimary;
-            lblTitle.Location = new Point(pad, y);
-            lblTitle.AutoSize = true;
-            Controls.Add(lblTitle);
+            shell.Controls.Add(BuildSidebar(), 0, 0);
 
-            Label lblSub = new Label();
-            lblSub.Text = "Save display presets, label your TV, and switch setups with a single key.";
-            lblSub.Font = new Font("Segoe UI", 8.8f, FontStyle.Regular);
-            lblSub.ForeColor = _textMuted;
-            lblSub.Location = new Point(pad + 1, y + 27);
-            lblSub.AutoSize = true;
-            Controls.Add(lblSub);
+            // Right area: PageHost + slim status bar
+            TableLayoutPanel right = new TableLayoutPanel();
+            right.Dock = DockStyle.Fill;
+            right.ColumnCount = 1;
+            right.RowCount = 2;
+            right.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            right.RowStyles.Add(new RowStyle(SizeType.Absolute, S(34)));
+            right.Margin = Padding.Empty;
+            right.Padding = Padding.Empty;
+            right.BackColor = Theme.WindowBg;
+            shell.Controls.Add(right, 1, 0);
 
-            y += 52;
+            _pageHost = new Panel();
+            _pageHost.Dock = DockStyle.Fill;
+            _pageHost.BackColor = Theme.WindowBg;
+            _pageHost.Padding = new Padding(0);
+            right.Controls.Add(_pageHost, 0, 0);
 
-            _tabs = new TabControl();
-            _tabs.Location = new Point(pad, y);
-            _tabs.Size = new Size(contentW, 314);
-            _tabs.Font = new Font("Segoe UI", 9.2f, FontStyle.Regular);
-            Controls.Add(_tabs);
+            _pageHyper = BuildHyperKeyPage();
+            _pagePresets = BuildPresetsPage();
+            _pageDisplays = BuildDisplaysPage();
+            _pageSettings = BuildSettingsPage();
 
-            BuildPresetsTab();
-            BuildDisplaysTab();
+            _pageHost.Controls.Add(_pageHyper);
+            _pageHost.Controls.Add(_pagePresets);
+            _pageHost.Controls.Add(_pageDisplays);
+            _pageHost.Controls.Add(_pageSettings);
 
-            y += 326;
-
-            // Shared Startup & Automation Card
-            Panel cardOptions = CreateCard(pad, y, contentW, 92);
-            Controls.Add(cardOptions);
-
-            _chkStartWithWindows = new CheckBox();
-            _chkStartWithWindows.Text = "Start with Windows (minimized to system tray)";
-            _chkStartWithWindows.Location = new Point(14, 10);
-            _chkStartWithWindows.AutoSize = true;
-            _chkStartWithWindows.Checked = AppConfig.IsStartWithWindowsEnabled();
-            _chkStartWithWindows.CheckedChanged += ChkStartWithWindows_CheckedChanged;
-            cardOptions.Controls.Add(_chkStartWithWindows);
-
-            Label lblLaunch = new Label();
-            lblLaunch.Text = "Apply on launch:";
-            lblLaunch.Location = new Point(14, 38);
-            lblLaunch.AutoSize = true;
-            cardOptions.Controls.Add(lblLaunch);
-
-            _cmbStartupPreset = new ComboBox();
-            _cmbStartupPreset.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbStartupPreset.Location = new Point(122, 34);
-            _cmbStartupPreset.Size = new Size(contentW - 136, 25);
-            _cmbStartupPreset.SelectedIndexChanged += CmbStartupPreset_SelectedIndexChanged;
-            cardOptions.Controls.Add(_cmbStartupPreset);
-
-            _chkNotifications = new CheckBox();
-            _chkNotifications.Text = "Show tray notifications when switching";
-            _chkNotifications.Location = new Point(14, 64);
-            _chkNotifications.AutoSize = true;
-            _chkNotifications.Checked = _config.ShowNotifications;
-            _chkNotifications.CheckedChanged += delegate
+            Panel statusBar = new Panel();
+            statusBar.Dock = DockStyle.Fill;
+            statusBar.BackColor = Theme.SidebarBg;
+            statusBar.Paint += delegate(object s, PaintEventArgs e)
             {
-                _config.ShowNotifications = _chkNotifications.Checked;
+                using (Pen p = new Pen(Theme.Border))
+                    e.Graphics.DrawLine(p, 0, 0, statusBar.Width, 0);
+            };
+            _lblStatus = new Label();
+            _lblStatus.Dock = DockStyle.Fill;
+            _lblStatus.Padding = new Padding(20, 0, 16, 0);
+            _lblStatus.TextAlign = ContentAlignment.MiddleLeft;
+            _lblStatus.Font = Theme.FontSmall;
+            _lblStatus.ForeColor = Theme.TextSecondary;
+            _lblStatus.AutoEllipsis = true;
+            statusBar.Controls.Add(_lblStatus);
+            right.Controls.Add(statusBar, 0, 1);
+
+            SwitchPage(PageId.HyperKey);
+        }
+
+        private Panel BuildSidebar()
+        {
+            Panel side = new Panel();
+            side.Dock = DockStyle.Fill;
+            side.BackColor = Theme.SidebarBg;
+            side.Margin = Padding.Empty;
+            side.Paint += delegate(object s, PaintEventArgs e)
+            {
+                using (Pen p = new Pen(Theme.Border))
+                    e.Graphics.DrawLine(p, side.Width - 1, 0, side.Width - 1, side.Height);
+            };
+
+            // Brand header (DPI-safe flow layout, zero overlap)
+            TableLayoutPanel brand = new TableLayoutPanel();
+            brand.Dock = DockStyle.Top;
+            brand.Height = S(84);
+            brand.Padding = P(18, 18, 12, 12);
+            brand.ColumnCount = 2;
+            brand.RowCount = 1;
+            brand.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(48)));
+            brand.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+
+            PictureBox logo = new PictureBox();
+            logo.Image = Theme.DrawLogoBitmap(64, false);
+            logo.Size = new Size(S(40), S(40));
+            logo.SizeMode = PictureBoxSizeMode.Zoom;
+            logo.Anchor = AnchorStyles.Left;
+            logo.Margin = Padding.Empty;
+            brand.Controls.Add(logo, 0, 0);
+
+            FlowLayoutPanel brandText = new FlowLayoutPanel();
+            brandText.FlowDirection = FlowDirection.TopDown;
+            brandText.WrapContents = false;
+            brandText.AutoSize = true;
+            brandText.Anchor = AnchorStyles.Left;
+            brandText.Margin = P(4, 0, 0, 0);
+
+            Label lblBrand = Theme.CreateLabel("Keystone", Theme.FontBrand, Theme.TextPrimary);
+            lblBrand.Margin = new Padding(0);
+            Label lblVer = Theme.CreateLabel("DESKTOP HUB  \u00B7  v2.0", new Font("Segoe UI Semibold", 6.8f), Theme.TextMuted);
+            lblVer.Margin = P(1, 2, 0, 0);
+            brandText.Controls.Add(lblBrand);
+            brandText.Controls.Add(lblVer);
+            brand.Controls.Add(brandText, 1, 0);
+
+            // Nav container
+            Panel navWrap = new Panel();
+            navWrap.Dock = DockStyle.Fill;
+            navWrap.Padding = P(0, 6, 0, 0);
+
+            _navHyper = CreateNavButton("Hyper Key", "\u2328", PageId.HyperKey, S(0));
+            _navPresets = CreateNavButton("Presets", "\u2726", PageId.Presets, S(44));
+            _navDisplays = CreateNavButton("Displays", "\u25A3", PageId.Displays, S(88));
+            _navSettings = CreateNavButton("Settings", "\u2699", PageId.Settings, S(132));
+
+            navWrap.Controls.Add(_navHyper);
+            navWrap.Controls.Add(_navPresets);
+            navWrap.Controls.Add(_navDisplays);
+            navWrap.Controls.Add(_navSettings);
+
+            // Bottom area (fully docked TableLayoutPanel — zero edge clipping!)
+            Panel foot = new Panel();
+            foot.Dock = DockStyle.Bottom;
+            foot.Height = S(116);
+            foot.Paint += delegate(object s, PaintEventArgs e)
+            {
+                using (Pen p = new Pen(Theme.Border))
+                    e.Graphics.DrawLine(p, S(14), 0, foot.Width - S(14), 0);
+            };
+
+            TableLayoutPanel footGrid = new TableLayoutPanel();
+            footGrid.Dock = DockStyle.Fill;
+            footGrid.Padding = P(14, 16, 14, 14);
+            footGrid.ColumnCount = 1;
+            footGrid.RowCount = 2;
+            footGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, S(36)));
+            footGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, S(44)));
+
+            _sideHyperPill = new PillBadge();
+            _sideHyperPill.Text = "Hyper Active";
+            _sideHyperPill.FillColor = Theme.GreenSoft;
+            _sideHyperPill.ForeColor = Theme.Green;
+            _sideHyperPill.Dock = DockStyle.Fill;
+            _sideHyperPill.Margin = P(0, 0, 0, 8);
+            footGrid.Controls.Add(_sideHyperPill, 0, 0);
+
+            TableLayoutPanel footBtns = new TableLayoutPanel();
+            footBtns.Dock = DockStyle.Fill;
+            footBtns.Margin = Padding.Empty;
+            footBtns.ColumnCount = 2;
+            footBtns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55f));
+            footBtns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45f));
+
+            Button btnHide = Theme.CreateButton("Hide", false);
+            btnHide.Dock = DockStyle.Fill;
+            btnHide.AutoSize = false;
+            btnHide.Margin = P(0, 2, 5, 2);
+            btnHide.Click += delegate { HideToTray(); };
+            footBtns.Controls.Add(btnHide, 0, 0);
+
+            Button btnQuit = Theme.CreateButton("Quit", false, true);
+            btnQuit.Dock = DockStyle.Fill;
+            btnQuit.AutoSize = false;
+            btnQuit.Margin = P(5, 2, 0, 2);
+            btnQuit.Click += delegate { QuitApp(); };
+            footBtns.Controls.Add(btnQuit, 1, 0);
+
+            footGrid.Controls.Add(footBtns, 0, 1);
+            foot.Controls.Add(footGrid);
+
+            side.Controls.Add(navWrap);
+            side.Controls.Add(foot);
+            side.Controls.Add(brand);
+            return side;
+        }
+
+        private SidebarNavButton CreateNavButton(string text, string glyph, PageId page, int y)
+        {
+            SidebarNavButton btn = new SidebarNavButton();
+            btn.Text = text;
+            btn.Glyph = glyph;
+            // Prevent WinForms mnemonic stripping on nav/sidebar buttons too
+            btn.Location = new Point(0, y);
+            btn.Size = new Size(S(224), S(40));
+            btn.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            btn.Click += delegate { SwitchPage(page); };
+            return btn;
+        }
+
+        private void SwitchPage(PageId page)
+        {
+            _activePage = page;
+            _pageHyper.Visible = (page == PageId.HyperKey);
+            _pagePresets.Visible = (page == PageId.Presets);
+            _pageDisplays.Visible = (page == PageId.Displays);
+            _pageSettings.Visible = (page == PageId.Settings);
+
+            _navHyper.Active = (page == PageId.HyperKey);
+            _navPresets.Active = (page == PageId.Presets);
+            _navDisplays.Active = (page == PageId.Displays);
+            _navSettings.Active = (page == PageId.Settings);
+
+            if (page == PageId.HyperKey) UpdateHyperStatusUi();
+            if (page == PageId.Presets) ResizePresetColumns();
+            if (page == PageId.Displays) ResizeMonitorColumns();
+        }
+
+        private Panel CreatePageShell(string title, string subtitle, out TableLayoutPanel body)
+        {
+            Panel page = new Panel();
+            page.Dock = DockStyle.Fill;
+            page.BackColor = Theme.WindowBg;
+            page.Padding = P(28, 22, 28, 18);
+
+            TableLayoutPanel grid = new TableLayoutPanel();
+            grid.Dock = DockStyle.Fill;
+            grid.ColumnCount = 1;
+            grid.RowCount = 2;
+            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            page.Controls.Add(grid);
+
+            FlowLayoutPanel hdr = new FlowLayoutPanel();
+            hdr.FlowDirection = FlowDirection.TopDown;
+            hdr.WrapContents = false;
+            hdr.AutoSize = true;
+            hdr.Dock = DockStyle.Top;
+            hdr.Margin = P(0, 0, 0, 14);
+
+            Label lblT = Theme.CreateLabel(title, Theme.FontTitle, Theme.TextPrimary);
+            lblT.Margin = Padding.Empty;
+            hdr.Controls.Add(lblT);
+
+            Label lblS = Theme.CreateLabel(subtitle, Theme.FontBody, Theme.TextSecondary);
+            lblS.Margin = P(2, 4, 0, 0);
+            hdr.Controls.Add(lblS);
+            grid.Controls.Add(hdr, 0, 0);
+
+            body = new TableLayoutPanel();
+            body.Dock = DockStyle.Fill;
+            body.ColumnCount = 1;
+            grid.Controls.Add(body, 0, 1);
+
+            return page;
+        }
+
+        // ==================== PAGE 1: HYPER KEY ====================
+        private Panel BuildHyperKeyPage()
+        {
+            TableLayoutPanel body;
+            Panel page = CreatePageShell("Hyper Key", "Turn CapsLock into a customizable dual-role modifier with smart game exclusions.", out body);
+            body.RowCount = 3;
+            body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            body.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            // Card 1: Core Toggle & Live Status
+            RoundedCardPanel cardTop = new RoundedCardPanel { Dock = DockStyle.Top, Height = S(98), Padding = P(20, 14, 20, 14), Margin = P(0, 0, 0, 14) };
+            TableLayoutPanel topGrid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2 };
+            topGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            topGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            topGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
+            topGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
+
+            _chkHyperEnabled = Theme.CreateCheck("Enable CapsLock Hyper Key", true);
+            _chkHyperEnabled.Anchor = AnchorStyles.Left;
+            _chkHyperEnabled.Checked = _config.HyperKeyEnabled;
+            _chkHyperEnabled.CheckedChanged += delegate
+            {
+                if (_suppressHyperUi) return;
+                _config.HyperKeyEnabled = _chkHyperEnabled.Checked;
+                SaveConfigQuietly();
+                if (_hyperEngine != null) _hyperEngine.SyncWithConfig();
+                UpdateHyperStatusUi();
+                RebuildTrayMenu();
+                UpdateStatus(_config.HyperKeyEnabled ? "Hyper Key enabled." : "Hyper Key paused.");
+            };
+            topGrid.Controls.Add(_chkHyperEnabled, 0, 0);
+
+            _pillHyperStatus = new PillBadge { Size = new Size(S(210), S(28)), Anchor = AnchorStyles.Right };
+            topGrid.Controls.Add(_pillHyperStatus, 1, 0);
+
+            _chkHyperFullscreen = Theme.CreateCheck("Auto-pause in fullscreen apps && games");
+            _chkHyperFullscreen.ForeColor = Theme.TextSecondary;
+            _chkHyperFullscreen.Anchor = AnchorStyles.Left;
+            _chkHyperFullscreen.Checked = _config.HyperKeyPauseInFullscreen;
+            _chkHyperFullscreen.CheckedChanged += delegate
+            {
+                if (_suppressHyperUi) return;
+                _config.HyperKeyPauseInFullscreen = _chkHyperFullscreen.Checked;
+                SaveConfigQuietly();
+                UpdateHyperStatusUi();
+                RebuildTrayMenu();
+            };
+            topGrid.Controls.Add(_chkHyperFullscreen, 0, 1);
+
+            Label lblRayTip = Theme.CreateLabel("Tip: turn off Raycast's Hyper Key toggle", Theme.FontSmall, Theme.TextMuted);
+            lblRayTip.Anchor = AnchorStyles.Right;
+            topGrid.Controls.Add(lblRayTip, 1, 1);
+
+            cardTop.Controls.Add(topGrid);
+            body.Controls.Add(cardTop, 0, 0);
+
+            // Card 2: Modifier Chord + Tap Behavior (side-by-side responsive!)
+            TableLayoutPanel midRow = new TableLayoutPanel { Dock = DockStyle.Top, Height = S(142), ColumnCount = 2, Margin = P(0, 0, 0, 14) };
+            midRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54f));
+            midRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46f));
+
+            // Left: Hold Chord (toggle Shift ON/OFF!)
+            RoundedCardPanel cardChord = new RoundedCardPanel { Dock = DockStyle.Fill, Padding = P(20, 14, 20, 14), Margin = P(0, 0, 7, 0) };
+            TableLayoutPanel chordGrid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
+            chordGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            chordGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            chordGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            chordGrid.Controls.Add(Theme.CreateLabel("Hold Modifier Chord", Theme.FontCardTitle, Theme.TextPrimary), 0, 0);
+
+            FlowLayoutPanel modsFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = true, Padding = P(0, 12, 0, 4) };
+            _chkModCtrl = MakeModCheck("Ctrl", _config.HyperKeyModCtrl);
+            _chkModAlt = MakeModCheck("Alt", _config.HyperKeyModAlt);
+            _chkModShift = MakeModCheck("Shift", _config.HyperKeyModShift);
+            _chkModWin = MakeModCheck("Win", _config.HyperKeyModWin);
+            modsFlow.Controls.AddRange(new Control[] { _chkModCtrl, _chkModAlt, _chkModShift, _chkModWin });
+            chordGrid.Controls.Add(modsFlow, 0, 1);
+
+            FlowLayoutPanel previewFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
+            Label lblSends = Theme.CreateLabel("Sends:", Theme.FontSmall, Theme.TextMuted);
+            lblSends.Margin = P(0, 6, 8, 0);
+            _pillChordPreview = new PillBadge { FillColor = Theme.AccentSoft, StrokeColor = Theme.Accent, ForeColor = Theme.Cyan, Size = new Size(S(210), S(26)) };
+            previewFlow.Controls.Add(lblSends);
+            previewFlow.Controls.Add(_pillChordPreview);
+            chordGrid.Controls.Add(previewFlow, 0, 2);
+
+            cardChord.Controls.Add(chordGrid);
+            midRow.Controls.Add(cardChord, 0, 0);
+
+            // Right: Tap Action & Timeout
+            RoundedCardPanel cardTap = new RoundedCardPanel { Dock = DockStyle.Fill, Padding = P(20, 14, 20, 14), Margin = P(7, 0, 0, 0) };
+            TableLayoutPanel tapGrid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 3 };
+            tapGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 44f));
+            tapGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 56f));
+            tapGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            tapGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
+            tapGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50f));
+
+            Label lblTapHdr = Theme.CreateLabel("Tap Behavior", Theme.FontCardTitle, Theme.TextPrimary);
+            tapGrid.SetColumnSpan(lblTapHdr, 2);
+            tapGrid.Controls.Add(lblTapHdr, 0, 0);
+
+            Label lblOnTap = Theme.CreateLabel("Quick tap:", Theme.FontBody, Theme.TextSecondary);
+            lblOnTap.Anchor = AnchorStyles.Left;
+            tapGrid.Controls.Add(lblOnTap, 0, 1);
+
+            _cmbTapAction = new ComboBox();
+            _cmbTapAction.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbTapAction.FlatStyle = FlatStyle.Flat;
+            _cmbTapAction.BackColor = Theme.InputBg;
+            _cmbTapAction.ForeColor = Theme.TextPrimary;
+            _cmbTapAction.Font = Theme.FontBody;
+            _cmbTapAction.Dock = DockStyle.Fill;
+            _cmbTapAction.Margin = P(0, 8, 0, 0);
+            _cmbTapAction.Items.Add(new TapActionItem("CapsLock", "Toggle Caps Lock"));
+            _cmbTapAction.Items.Add(new TapActionItem("Escape", "Send Escape"));
+            _cmbTapAction.Items.Add(new TapActionItem("None", "Do nothing (hold only)"));
+            SelectTapAction(_config.HyperKeyTapAction);
+            _cmbTapAction.SelectedIndexChanged += delegate
+            {
+                if (_suppressHyperUi) return;
+                TapActionItem it = _cmbTapAction.SelectedItem as TapActionItem;
+                if (it != null) { _config.HyperKeyTapAction = it.Value; SaveConfigQuietly(); }
+            };
+            tapGrid.Controls.Add(_cmbTapAction, 1, 1);
+
+            Label lblMs = Theme.CreateLabel("Timeout (ms):", Theme.FontBody, Theme.TextSecondary);
+            lblMs.Anchor = AnchorStyles.Left;
+            tapGrid.Controls.Add(lblMs, 0, 2);
+
+            _numHyperTimeout = new NumericUpDown();
+            _numHyperTimeout.Minimum = 80;
+            _numHyperTimeout.Maximum = 800;
+            _numHyperTimeout.Increment = 10;
+            _numHyperTimeout.Value = Math.Max(80, Math.Min(800, _config.HyperKeyTapTimeoutMs));
+            _numHyperTimeout.BackColor = Theme.InputBg;
+            _numHyperTimeout.ForeColor = Theme.TextPrimary;
+            _numHyperTimeout.BorderStyle = BorderStyle.FixedSingle;
+            _numHyperTimeout.Font = Theme.FontBody;
+            _numHyperTimeout.Dock = DockStyle.Fill;
+            _numHyperTimeout.Margin = P(0, 8, 0, 0);
+            _numHyperTimeout.ValueChanged += delegate
+            {
+                if (_suppressHyperUi) return;
+                _config.HyperKeyTapTimeoutMs = (int)_numHyperTimeout.Value;
                 SaveConfigQuietly();
             };
-            cardOptions.Controls.Add(_chkNotifications);
+            tapGrid.Controls.Add(_numHyperTimeout, 1, 2);
 
-            y += 102;
+            cardTap.Controls.Add(tapGrid);
+            midRow.Controls.Add(cardTap, 1, 0);
+            body.Controls.Add(midRow, 0, 1);
 
-            // Footer
-            _lblStatus = new Label();
-            _lblStatus.Location = new Point(pad, y + 6);
-            _lblStatus.Size = new Size(contentW - 180, 22);
-            _lblStatus.ForeColor = _textMuted;
-            _lblStatus.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
-            _lblStatus.AutoEllipsis = true;
-            Controls.Add(_lblStatus);
+            // Card 3: Game & App Exclusions (fills all remaining vertical space!)
+            RoundedCardPanel cardExcl = new RoundedCardPanel { Dock = DockStyle.Fill, Padding = P(20, 16, 20, 16) };
+            TableLayoutPanel exclGrid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
+            exclGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            exclGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            exclGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            exclGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-            _statusTip = new ToolTip();
-            _lblStatus.TextChanged += delegate { if (_statusTip != null) _statusTip.SetToolTip(_lblStatus, _lblStatus.Text); };
+            FlowLayoutPanel exHdr = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, FlowDirection = FlowDirection.LeftToRight, WrapContents = true, Margin = P(0, 0, 0, 8) };
+            Label exTitle = Theme.CreateLabel("Excluded Games && Apps", Theme.FontCardTitle, Theme.TextPrimary);
+            exTitle.Margin = P(0, 0, 12, 2);
+            Label exSub = Theme.CreateLabel("CapsLock passes through untouched — zero synthetic keys sent.", Theme.FontSmall, Theme.TextMuted);
+            exSub.Margin = P(0, 2, 0, 2);
+            exHdr.Controls.Add(exTitle);
+            exHdr.Controls.Add(exSub);
+            exclGrid.Controls.Add(exHdr, 0, 0);
 
-            Button btnHide = CreateSecondaryButton("Hide to Tray", contentW + pad - 170, y, 102, 29);
-            btnHide.Click += delegate { HideToTray(); };
-            Controls.Add(btnHide);
+            // Inline add bar
+            TableLayoutPanel addBar = new TableLayoutPanel { Dock = DockStyle.Top, Height = S(40), ColumnCount = 4, Margin = P(0, 2, 0, 10) };
+            addBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            addBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            addBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            addBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
-            Button btnQuit = CreateSecondaryButton("Quit", contentW + pad - 60, y, 60, 29);
-            btnQuit.Click += delegate { QuitApp(); };
-            Controls.Add(btnQuit);
-        }
-
-        private void BuildPresetsTab()
-        {
-            TabPage tab = new TabPage("Presets");
-            tab.BackColor = Color.White;
-            tab.Padding = new Padding(12);
-            _tabs.TabPages.Add(tab);
-
-            int innerW = _tabs.Width - 32;
-
-            _presetList = new ListView();
-            _presetList.Location = new Point(12, 12);
-            _presetList.Size = new Size(innerW, 146);
-            _presetList.View = View.Details;
-            _presetList.FullRowSelect = true;
-            _presetList.MultiSelect = false;
-            _presetList.HeaderStyle = ColumnHeaderStyle.Nonclickable;
-            _presetList.BorderStyle = BorderStyle.FixedSingle;
-            _presetList.BackColor = Color.White;
-            _presetList.Columns.Add("Preset", 122);
-            _presetList.Columns.Add("Displays", 204);
-            _presetList.Columns.Add("Cycle", 52);
-            _presetList.Columns.Add("Shortcut", 88);
-            _presetList.SelectedIndexChanged += delegate { UpdatePresetButtons(); };
-            _presetList.DoubleClick += delegate { ExecuteApplySelectedPreset(); };
-            tab.Controls.Add(_presetList);
-
-            int btnY = 166;
-            _btnApplyPreset = CreatePrimaryButton("Apply", 12, btnY, 76, 29);
-            _btnApplyPreset.Click += delegate { ExecuteApplySelectedPreset(); };
-            tab.Controls.Add(_btnApplyPreset);
-
-            _btnNewPreset = CreateSecondaryButton("New", 94, btnY, 64, 29);
-            _btnNewPreset.Click += BtnNewPreset_Click;
-            tab.Controls.Add(_btnNewPreset);
-
-            _btnEditPreset = CreateSecondaryButton("Edit", 164, btnY, 64, 29);
-            _btnEditPreset.Click += BtnEditPreset_Click;
-            tab.Controls.Add(_btnEditPreset);
-
-            _btnSaveCurrentPreset = CreateSecondaryButton("Save Current", 234, btnY, 102, 29);
-            _btnSaveCurrentPreset.Click += BtnSaveCurrentPreset_Click;
-            tab.Controls.Add(_btnSaveCurrentPreset);
-
-            _btnDeletePreset = CreateSecondaryButton("Delete", 12 + innerW - 70, btnY, 70, 29);
-            _btnDeletePreset.Click += BtnDeletePreset_Click;
-            tab.Controls.Add(_btnDeletePreset);
-
-            Panel divider = new Panel();
-            divider.Location = new Point(12, 206);
-            divider.Size = new Size(innerW, 1);
-            divider.BackColor = _borderColor;
-            tab.Controls.Add(divider);
-
-            Label lblCycleHdr = new Label();
-            lblCycleHdr.Text = "Cycle Presets Shortcut";
-            lblCycleHdr.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
-            lblCycleHdr.Location = new Point(12, 214);
-            lblCycleHdr.AutoSize = true;
-            tab.Controls.Add(lblCycleHdr);
-
-            _lblCycleHotkeyValue = new Label();
-            _lblCycleHotkeyValue.Location = new Point(12, 236);
-            _lblCycleHotkeyValue.Size = new Size(214, 29);
-            _lblCycleHotkeyValue.BorderStyle = BorderStyle.FixedSingle;
-            _lblCycleHotkeyValue.BackColor = Color.FromArgb(241, 245, 249);
-            _lblCycleHotkeyValue.Font = new Font("Segoe UI", 9.8f, FontStyle.Bold);
-            _lblCycleHotkeyValue.TextAlign = ContentAlignment.MiddleCenter;
-            _lblCycleHotkeyValue.Text = AppConfig.FormatHotkey(_config.CycleHotkeyModifiers, _config.CycleHotkeyVirtualKey);
-            tab.Controls.Add(_lblCycleHotkeyValue);
-
-            _btnSetCycleHotkey = CreatePrimaryButton("Set Cycle Key", 234, 236, 134, 29);
-            _btnSetCycleHotkey.Click += delegate
+            RoundedCardPanel txtWrap = new RoundedCardPanel { FillColor = Theme.InputBg, CornerRadius = 7f, Dock = DockStyle.Fill, Padding = P(10, 8, 10, 6), Margin = P(0, 0, 8, 2) };
+            _txtManualExe = new TextBox { Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, BackColor = Theme.InputBg, ForeColor = Theme.TextPrimary, Font = Theme.FontBody };
+            _txtManualExe.KeyDown += delegate(object s, KeyEventArgs e)
             {
-                if (_recordTarget == RecordTarget.Cycle) StopRecording(false);
-                else StartRecording(RecordTarget.Cycle);
-            };
-            tab.Controls.Add(_btnSetCycleHotkey);
-
-            _btnClearCycleHotkey = CreateSecondaryButton("Clear", 376, 236, innerW - 364, 29);
-            _btnClearCycleHotkey.Click += delegate { ClearHotkey(RecordTarget.Cycle); };
-            tab.Controls.Add(_btnClearCycleHotkey);
-
-            Label lblCycleTip = new Label();
-            lblCycleTip.Text = "Press one key (e.g. Pause, F13) to cycle setups marked 'Cycle', or set per-preset keys in Edit.";
-            lblCycleTip.Font = new Font("Segoe UI", 7.8f, FontStyle.Regular);
-            lblCycleTip.ForeColor = _textMuted;
-            lblCycleTip.Location = new Point(12, 268);
-            lblCycleTip.AutoSize = true;
-            tab.Controls.Add(lblCycleTip);
-        }
-
-        private void BuildDisplaysTab()
-        {
-            TabPage tab = new TabPage("Displays & Quick Toggle");
-            tab.BackColor = Color.White;
-            tab.Padding = new Padding(12);
-            _tabs.TabPages.Add(tab);
-
-            int innerW = _tabs.Width - 32;
-
-            Label lblHint = new Label();
-            lblHint.Text = "Check displays for Quick Toggle, or rename one (e.g. \"Gaming TV\").";
-            lblHint.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
-            lblHint.ForeColor = _textMuted;
-            lblHint.Location = new Point(12, 12);
-            lblHint.AutoSize = true;
-            tab.Controls.Add(lblHint);
-
-            _btnRefresh = CreateSecondaryButton("Refresh", 12 + innerW - 72, 7, 72, 25);
-            _btnRefresh.Click += delegate { RefreshMonitors(true); UpdateStatus("Display list refreshed."); };
-            tab.Controls.Add(_btnRefresh);
-
-            _monitorList = new ListView();
-            _monitorList.Location = new Point(12, 36);
-            _monitorList.Size = new Size(innerW, 122);
-            _monitorList.View = View.Details;
-            _monitorList.CheckBoxes = true;
-            _monitorList.FullRowSelect = true;
-            _monitorList.MultiSelect = false;
-            _monitorList.HeaderStyle = ColumnHeaderStyle.Nonclickable;
-            _monitorList.BorderStyle = BorderStyle.FixedSingle;
-            _monitorList.BackColor = Color.White;
-            _monitorList.Columns.Add("Display", 206);
-            _monitorList.Columns.Add("Port / Res", 178);
-            _monitorList.Columns.Add("Status", 78);
-            _monitorList.ItemChecked += MonitorList_ItemChecked;
-            _monitorList.SelectedIndexChanged += delegate { UpdateMonitorActionButtons(); };
-            tab.Controls.Add(_monitorList);
-
-            int btnY = 166;
-            _btnToggleSelected = CreatePrimaryButton("Toggle Checked", 12, btnY, 118, 29);
-            _btnToggleSelected.Click += delegate { ExecuteToggleSelected(); };
-            tab.Controls.Add(_btnToggleSelected);
-
-            _btnTurnOn = CreateSecondaryButton("ON", 136, btnY, 50, 29);
-            _btnTurnOn.Click += delegate { ExecuteSingleAction(true); };
-            tab.Controls.Add(_btnTurnOn);
-
-            _btnTurnOff = CreateSecondaryButton("OFF", 192, btnY, 50, 29);
-            _btnTurnOff.Click += delegate { ExecuteSingleAction(false); };
-            tab.Controls.Add(_btnTurnOff);
-
-            _btnRename = CreateSecondaryButton("Rename", 248, btnY, 74, 29);
-            _btnRename.Click += BtnRename_Click;
-            tab.Controls.Add(_btnRename);
-
-            _btnForget = CreateSecondaryButton("Forget Offline", 12 + innerW - 102, btnY, 102, 29);
-            _btnForget.Enabled = false;
-            _btnForget.Click += BtnForget_Click;
-            tab.Controls.Add(_btnForget);
-
-            Panel divider = new Panel();
-            divider.Location = new Point(12, 206);
-            divider.Size = new Size(innerW, 1);
-            divider.BackColor = _borderColor;
-            tab.Controls.Add(divider);
-
-            Label lblQuickHdr = new Label();
-            lblQuickHdr.Text = "Quick Toggle Checked Shortcut";
-            lblQuickHdr.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
-            lblQuickHdr.Location = new Point(12, 214);
-            lblQuickHdr.AutoSize = true;
-            tab.Controls.Add(lblQuickHdr);
-
-            _lblQuickHotkeyValue = new Label();
-            _lblQuickHotkeyValue.Location = new Point(12, 236);
-            _lblQuickHotkeyValue.Size = new Size(214, 29);
-            _lblQuickHotkeyValue.BorderStyle = BorderStyle.FixedSingle;
-            _lblQuickHotkeyValue.BackColor = Color.FromArgb(241, 245, 249);
-            _lblQuickHotkeyValue.Font = new Font("Segoe UI", 9.8f, FontStyle.Bold);
-            _lblQuickHotkeyValue.TextAlign = ContentAlignment.MiddleCenter;
-            _lblQuickHotkeyValue.Text = AppConfig.FormatHotkey(_config.HotkeyModifiers, _config.HotkeyVirtualKey);
-            tab.Controls.Add(_lblQuickHotkeyValue);
-
-            _btnSetQuickHotkey = CreatePrimaryButton("Set Toggle Key", 234, 236, 134, 29);
-            _btnSetQuickHotkey.Click += delegate
-            {
-                if (_recordTarget == RecordTarget.QuickToggle) StopRecording(false);
-                else StartRecording(RecordTarget.QuickToggle);
-            };
-            tab.Controls.Add(_btnSetQuickHotkey);
-
-            _btnClearQuickHotkey = CreateSecondaryButton("Clear", 376, 236, innerW - 364, 29);
-            _btnClearQuickHotkey.Click += delegate { ClearHotkey(RecordTarget.QuickToggle); };
-            tab.Controls.Add(_btnClearQuickHotkey);
-
-            Label lblQuickTip = new Label();
-            lblQuickTip.Text = "Turns all checked display(s) ON or OFF together without changing unchecked ones.";
-            lblQuickTip.Font = new Font("Segoe UI", 7.8f, FontStyle.Regular);
-            lblQuickTip.ForeColor = _textMuted;
-            lblQuickTip.Location = new Point(12, 268);
-            lblQuickTip.AutoSize = true;
-            tab.Controls.Add(lblQuickTip);
-        }
-
-        private Panel CreateCard(int x, int y, int w, int h)
-        {
-            Panel p = new Panel();
-            p.Location = new Point(x, y);
-            p.Size = new Size(w, h);
-            p.BackColor = _cardColor;
-            p.Paint += delegate(object sender, PaintEventArgs e)
-            {
-                using (Pen pen = new Pen(_borderColor, 1f))
+                if (e.KeyCode == Keys.Enter)
                 {
-                    e.Graphics.DrawRectangle(pen, 0, 0, p.Width - 1, p.Height - 1);
+                    e.SuppressKeyPress = true;
+                    AddManualFromBox();
                 }
             };
-            return p;
+            txtWrap.Controls.Add(_txtManualExe);
+            addBar.Controls.Add(txtWrap, 0, 0);
+
+            Button btnAddManual = Theme.CreateButton("Add .exe", false);
+            btnAddManual.Height = S(34);
+            btnAddManual.Margin = P(0, 1, 8, 0);
+            btnAddManual.Click += delegate { AddManualFromBox(); };
+            addBar.Controls.Add(btnAddManual, 1, 0);
+
+            Button btnAddRunning = Theme.CreateButton("Pick Process...", true);
+            btnAddRunning.Height = S(34);
+            btnAddRunning.Margin = P(0, 1, 8, 0);
+            btnAddRunning.Click += BtnHyperAddRunning_Click;
+            addBar.Controls.Add(btnAddRunning, 2, 0);
+
+            InitCommonGamesMenu();
+            Button btnCommon = Theme.CreateButton("Common Games \u25BE", false);
+            btnCommon.Height = S(34);
+            btnCommon.Margin = P(0, 1, 0, 0);
+            btnCommon.Click += delegate { _commonGamesMenu.Show(btnCommon, new Point(0, btnCommon.Height + 2)); };
+            addBar.Controls.Add(btnCommon, 3, 0);
+            exclGrid.Controls.Add(addBar, 0, 1);
+
+            // Owner-drawn dark exclusion list
+            RoundedCardPanel lstWrap = new RoundedCardPanel { FillColor = Theme.InputBg, CornerRadius = 8f, Dock = DockStyle.Fill, Padding = P(4, 4, 4, 4) };
+            _lstHyperExclusions = new ListBox();
+            _lstHyperExclusions.Dock = DockStyle.Fill;
+            _lstHyperExclusions.BorderStyle = BorderStyle.None;
+            _lstHyperExclusions.BackColor = Theme.InputBg;
+            _lstHyperExclusions.ForeColor = Theme.TextPrimary;
+            _lstHyperExclusions.DrawMode = DrawMode.OwnerDrawFixed;
+            _lstHyperExclusions.ItemHeight = S(32);
+            _lstHyperExclusions.DrawItem += LstExclusions_DrawItem;
+            _lstHyperExclusions.SelectedIndexChanged += delegate { _btnHyperRemove.Enabled = _lstHyperExclusions.SelectedIndex >= 0; };
+            _lstHyperExclusions.KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.Delete) RemoveSelectedExclusion(); };
+            lstWrap.Controls.Add(_lstHyperExclusions);
+            exclGrid.Controls.Add(lstWrap, 0, 2);
+
+            // Bottom row
+            TableLayoutPanel exFoot = new TableLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, Margin = new Padding(0, 10, 0, 0), ColumnCount = 2 };
+            exFoot.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            exFoot.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            Label lblHint = Theme.CreateLabel("Type an exe (e.g. cs2.exe) + Enter, or use Pick Process to search all running apps.", Theme.FontSmall, Theme.TextMuted);
+            lblHint.Anchor = AnchorStyles.Left;
+            exFoot.Controls.Add(lblHint, 0, 0);
+
+            _btnHyperRemove = Theme.CreateButton("Remove Selected", false, true);
+            _btnHyperRemove.Enabled = false;
+            _btnHyperRemove.ForeColor = Theme.TextMuted;
+            _btnHyperRemove.BackColor = Theme.InputBg;
+            _btnHyperRemove.Click += delegate { RemoveSelectedExclusion(); };
+            exFoot.Controls.Add(_btnHyperRemove, 1, 0);
+            exclGrid.Controls.Add(exFoot, 0, 3);
+
+            cardExcl.Controls.Add(exclGrid);
+            body.Controls.Add(cardExcl, 0, 2);
+
+            UpdateChordPreview();
+            RefreshHyperExclusionsList();
+            return page;
         }
 
-        private Button CreatePrimaryButton(string text, int x, int y, int w, int h)
+        private CheckBox MakeModCheck(string label, bool initial)
         {
-            Button b = new Button();
-            b.Text = text;
-            b.Location = new Point(x, y);
-            b.Size = new Size(w, h);
-            b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderSize = 0;
-            b.BackColor = _accentColor;
-            b.ForeColor = Color.White;
-            b.Font = new Font("Segoe UI", 8.8f, FontStyle.Bold);
-            b.Cursor = Cursors.Hand;
-            return b;
+            CheckBox c = Theme.CreateCheck(label, true);
+            c.Checked = initial;
+            c.Margin = new Padding(0, 0, 18, 6);
+            c.CheckedChanged += delegate
+            {
+                if (_suppressHyperUi) return;
+                _config.HyperKeyModCtrl = _chkModCtrl.Checked;
+                _config.HyperKeyModAlt = _chkModAlt.Checked;
+                _config.HyperKeyModShift = _chkModShift.Checked;
+                _config.HyperKeyModWin = _chkModWin.Checked;
+                SaveConfigQuietly();
+                UpdateChordPreview();
+                RebuildTrayMenu();
+                UpdateStatus("Hyper Key chord updated: " + _config.FormatHyperChord());
+            };
+            return c;
         }
 
-        private Button CreateSecondaryButton(string text, int x, int y, int w, int h)
+        private void SelectTapAction(string val)
         {
-            Button b = new Button();
-            b.Text = text;
-            b.Location = new Point(x, y);
-            b.Size = new Size(w, h);
-            b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderColor = _borderColor;
-            b.FlatAppearance.BorderSize = 1;
-            b.BackColor = Color.FromArgb(248, 250, 252);
-            b.ForeColor = _textPrimary;
-            b.Font = new Font("Segoe UI", 8.6f, FontStyle.Regular);
-            b.Cursor = Cursors.Hand;
-            return b;
+            for (int i = 0; i < _cmbTapAction.Items.Count; i++)
+            {
+                TapActionItem it = _cmbTapAction.Items[i] as TapActionItem;
+                if (it != null && string.Equals(it.Value, val, StringComparison.OrdinalIgnoreCase))
+                {
+                    _cmbTapAction.SelectedIndex = i;
+                    return;
+                }
+            }
+            _cmbTapAction.SelectedIndex = 0;
         }
 
+        private void UpdateChordPreview()
+        {
+            if (_pillChordPreview == null) return;
+            string chord = _config.FormatHyperChord();
+            _pillChordPreview.Text = chord;
+            bool empty = chord == "None";
+            _pillChordPreview.FillColor = empty ? Theme.AmberSoft : Theme.AccentSoft;
+            _pillChordPreview.StrokeColor = empty ? Theme.Amber : Theme.Accent;
+            _pillChordPreview.ForeColor = empty ? Theme.Amber : Theme.Cyan;
+            _pillChordPreview.Width = Math.Max(90, TextRenderer.MeasureText(chord, Theme.FontPill).Width + 24);
+            _pillChordPreview.Invalidate();
+        }
+
+        private void InitCommonGamesMenu()
+        {
+            _commonGamesMenu = new ContextMenuStrip();
+            _commonGamesMenu.Renderer = Theme.CreateDarkMenuRenderer();
+            _commonGamesMenu.BackColor = Theme.CardBg;
+            _commonGamesMenu.ForeColor = Theme.TextPrimary;
+
+            string[,] games = new string[,]
+            {
+                { "VALORANT", "VALORANT-Win64-Shipping.exe" },
+                { "Counter-Strike 2", "cs2.exe" },
+                { "League of Legends", "League of Legends.exe" },
+                { "Apex Legends", "r5apex.exe" },
+                { "Fortnite", "FortniteClient-Win64-Shipping.exe" },
+                { "Overwatch 2", "Overwatch.exe" },
+                { "Elden Ring", "eldenring.exe" },
+                { "Cyberpunk 2077", "Cyberpunk2077.exe" },
+                { "Rocket League", "RocketLeague.exe" },
+                { "Minecraft (Java)", "javaw.exe" }
+            };
+            for (int i = 0; i < games.GetLength(0); i++)
+            {
+                string label = games[i, 0];
+                string exe = games[i, 1];
+                ToolStripMenuItem mi = new ToolStripMenuItem(label + "  (" + exe + ")");
+                mi.ForeColor = Theme.TextPrimary;
+                string captured = exe;
+                mi.Click += delegate { AddHyperExclusion(captured); };
+                _commonGamesMenu.Items.Add(mi);
+            }
+        }
+
+        private void LstExclusions_DrawItem(object sender, DrawItemEventArgs e)
+        {
+            if (e.Index < 0 || e.Index >= _lstHyperExclusions.Items.Count) return;
+            bool sel = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
+            Color bg = sel ? Theme.AccentSoft : (e.Index % 2 == 0 ? Theme.InputBg : Color.FromArgb(20, 24, 34));
+            using (SolidBrush b = new SolidBrush(bg)) e.Graphics.FillRectangle(b, e.Bounds);
+
+            string text = _lstHyperExclusions.Items[e.Index].ToString();
+            Rectangle r = new Rectangle(e.Bounds.X + 12, e.Bounds.Y, e.Bounds.Width - 20, e.Bounds.Height);
+            TextRenderer.DrawText(e.Graphics, "\u25CF", new Font("Segoe UI", 6.5f), new Rectangle(e.Bounds.X + 10, e.Bounds.Y, 16, e.Bounds.Height), sel ? Theme.Cyan : Theme.Amber, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
+            TextRenderer.DrawText(e.Graphics, text, Theme.FontMono, new Rectangle(e.Bounds.X + 26, e.Bounds.Y, r.Width - 16, e.Bounds.Height), Theme.TextPrimary, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+        }
+
+        private void AddManualFromBox()
+        {
+            string raw = (_txtManualExe.Text ?? "").Trim();
+            if (string.IsNullOrEmpty(raw)) return;
+            AddHyperExclusion(raw);
+            _txtManualExe.Clear();
+        }
+
+        private void BtnHyperAddRunning_Click(object sender, EventArgs e)
+        {
+            using (ExclusionPickerForm dlg = new ExclusionPickerForm(_config.HyperKeyExcludedApps))
+            {
+                if (dlg.ShowDialog(this) == DialogResult.OK && dlg.SelectedExes.Count > 0)
+                {
+                    int added = 0;
+                    for (int i = 0; i < dlg.SelectedExes.Count; i++)
+                    {
+                        if (AddHyperExclusionInternal(dlg.SelectedExes[i])) added++;
+                    }
+                    if (added > 0)
+                    {
+                        SaveConfigQuietly();
+                        if (_hyperEngine != null) _hyperEngine.ReloadExclusions();
+                        RefreshHyperExclusionsList();
+                        UpdateStatus("Added " + added + " exclusion(s).");
+                    }
+                }
+            }
+        }
+
+        private bool AddHyperExclusionInternal(string raw)
+        {
+            string norm = HyperKeyEngine.NormalizeExeName(raw);
+            if (string.IsNullOrEmpty(norm)) return false;
+            if (_config.HyperKeyExcludedApps == null) _config.HyperKeyExcludedApps = new List<string>();
+            for (int i = 0; i < _config.HyperKeyExcludedApps.Count; i++)
+            {
+                if (string.Equals(_config.HyperKeyExcludedApps[i], norm, StringComparison.OrdinalIgnoreCase)) return false;
+            }
+            _config.HyperKeyExcludedApps.Add(norm);
+            return true;
+        }
+
+        private void AddHyperExclusion(string raw)
+        {
+            string norm = HyperKeyEngine.NormalizeExeName(raw);
+            if (string.IsNullOrEmpty(norm)) return;
+            if (!AddHyperExclusionInternal(norm))
+            {
+                UpdateStatus("Already excluded: " + norm);
+                return;
+            }
+            SaveConfigQuietly();
+            if (_hyperEngine != null) _hyperEngine.ReloadExclusions();
+            RefreshHyperExclusionsList();
+            UpdateStatus("Excluded from Hyper Key: " + norm);
+        }
+
+        private void RemoveSelectedExclusion()
+        {
+            if (_lstHyperExclusions.SelectedIndex < 0) return;
+            string removed = _lstHyperExclusions.SelectedItem.ToString();
+            _config.HyperKeyExcludedApps.RemoveAt(_lstHyperExclusions.SelectedIndex);
+            SaveConfigQuietly();
+            if (_hyperEngine != null) _hyperEngine.ReloadExclusions();
+            RefreshHyperExclusionsList();
+            UpdateStatus("Removed exclusion: " + removed);
+        }
+
+        private void RefreshHyperExclusionsList()
+        {
+            if (_lstHyperExclusions == null) return;
+            _lstHyperExclusions.BeginUpdate();
+            _lstHyperExclusions.Items.Clear();
+            if (_config.HyperKeyExcludedApps != null)
+            {
+                for (int i = 0; i < _config.HyperKeyExcludedApps.Count; i++)
+                    _lstHyperExclusions.Items.Add(_config.HyperKeyExcludedApps[i]);
+            }
+            _lstHyperExclusions.EndUpdate();
+            _btnHyperRemove.Enabled = _lstHyperExclusions.SelectedIndex >= 0;
+            UpdateHyperStatusUi();
+        }
+
+        private void UpdateHyperStatusUi()
+        {
+            if (_hyperEngine == null) return;
+            HyperKeyStatus st = _hyperEngine.GetCurrentStatus();
+            string text;
+            Color fg, bg, border;
+            if (!st.Enabled)
+            {
+                text = "Paused";
+                fg = Theme.Amber; bg = Theme.AmberSoft; border = Color.FromArgb(110, 82, 24);
+            }
+            else if (st.IsPaused)
+            {
+                text = st.Reason;
+                fg = Theme.Amber; bg = Theme.AmberSoft; border = Color.FromArgb(110, 82, 24);
+            }
+            else
+            {
+                text = "Active  \u00B7  " + _config.FormatHyperChord();
+                fg = Theme.Green; bg = Theme.GreenSoft; border = Color.FromArgb(30, 92, 74);
+            }
+
+            if (_pillHyperStatus != null)
+            {
+                _pillHyperStatus.Text = text;
+                _pillHyperStatus.ForeColor = fg;
+                _pillHyperStatus.FillColor = bg;
+                _pillHyperStatus.StrokeColor = border;
+                _pillHyperStatus.Width = Math.Min(300, Math.Max(110, TextRenderer.MeasureText(text, Theme.FontPill).Width + 24));
+                _pillHyperStatus.Invalidate();
+            }
+            if (_sideHyperPill != null)
+            {
+                _sideHyperPill.Text = !st.Enabled ? "Hyper Paused" : (st.IsPaused ? "Bypassed" : "Hyper Active");
+                _sideHyperPill.ForeColor = fg;
+                _sideHyperPill.FillColor = bg;
+                _sideHyperPill.StrokeColor = border;
+                _sideHyperPill.Invalidate();
+            }
+            if (_trayIcon != null)
+            {
+                _trayIcon.Icon = (st.Enabled && !st.IsPaused) ? _iconActive : _iconPaused;
+            }
+        }
+
+        // ==================== PAGE 2: PRESETS ====================
+        private Panel BuildPresetsPage()
+        {
+            TableLayoutPanel body;
+            Panel page = CreatePageShell("Display Presets", "Save multi-monitor layouts and switch between desk and TV setups in one key.", out body);
+            body.RowCount = 2;
+            body.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            RoundedCardPanel cardList = new RoundedCardPanel { Dock = DockStyle.Fill, Padding = new Padding(18, 16, 18, 16), Margin = new Padding(0, 0, 0, 14) };
+            TableLayoutPanel lg = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
+            lg.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            lg.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            RoundedCardPanel lw = new RoundedCardPanel { FillColor = Theme.InputBg, CornerRadius = 8f, Dock = DockStyle.Fill, Padding = new Padding(1) };
+            _presetList = CreateDarkListView();
+            _presetList.Columns.Add("Preset", 140);
+            _presetList.Columns.Add("Displays", 240);
+            _presetList.Columns.Add("Cycle", 60);
+            _presetList.Columns.Add("Shortcut", 110);
+            _presetList.SelectedIndexChanged += delegate { UpdatePresetButtons(); };
+            _presetList.DoubleClick += delegate { ExecuteApplySelectedPreset(); };
+            _presetList.Resize += delegate { ResizePresetColumns(); };
+            lw.Controls.Add(_presetList);
+            lg.Controls.Add(lw, 0, 0);
+
+            FlowLayoutPanel btns = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 12, 0, 0) };
+            _btnApplyPreset = Theme.CreateButton("Apply", true);
+            _btnApplyPreset.Margin = new Padding(0, 0, 8, 0);
+            _btnApplyPreset.Click += delegate { ExecuteApplySelectedPreset(); };
+            Button btnNew = Theme.CreateButton("New Preset", false);
+            btnNew.Margin = new Padding(0, 0, 8, 0);
+            btnNew.Click += delegate { OpenPresetEditor(null); };
+            _btnEditPreset = Theme.CreateButton("Edit", false);
+            _btnEditPreset.Margin = new Padding(0, 0, 8, 0);
+            _btnEditPreset.Click += delegate { DisplayPreset s = GetSelectedPreset(); if (s != null) OpenPresetEditor(s); };
+            Button btnSaveCur = Theme.CreateButton("Save Current", false);
+            btnSaveCur.Margin = new Padding(0, 0, 8, 0);
+            btnSaveCur.Click += BtnSaveCurrentPreset_Click;
+            _btnDeletePreset = Theme.CreateButton("Delete", false, true);
+            _btnDeletePreset.Click += BtnDeletePreset_Click;
+            btns.Controls.AddRange(new Control[] { _btnApplyPreset, btnNew, _btnEditPreset, btnSaveCur, _btnDeletePreset });
+            lg.Controls.Add(btns, 0, 1);
+
+            cardList.Controls.Add(lg);
+            body.Controls.Add(cardList, 0, 0);
+
+            RoundedCardPanel cardCycle = new RoundedCardPanel { Dock = DockStyle.Top, Height = S(104), Padding = P(20, 14, 20, 14) };
+            TableLayoutPanel cg = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 2 };
+            cg.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            cg.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            cg.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            cg.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            cg.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            Label lblC = Theme.CreateLabel("Cycle Presets Shortcut", Theme.FontCardTitle, Theme.TextPrimary);
+            cg.SetColumnSpan(lblC, 3);
+            cg.Controls.Add(lblC, 0, 0);
+
+            _lblCycleHotkeyValue = new Label { Dock = DockStyle.Fill, Margin = new Padding(0, 10, 10, 4), BackColor = Theme.InputBg, ForeColor = Theme.Cyan, Font = Theme.FontBodyBold, TextAlign = ContentAlignment.MiddleCenter };
+            _lblCycleHotkeyValue.Text = AppConfig.FormatHotkey(_config.CycleHotkeyModifiers, _config.CycleHotkeyVirtualKey);
+            cg.Controls.Add(_lblCycleHotkeyValue, 0, 1);
+
+            _btnSetCycleHotkey = Theme.CreateButton("Set Cycle Key", true);
+            _btnSetCycleHotkey.Margin = new Padding(0, 10, 8, 4);
+            _btnSetCycleHotkey.Click += delegate { if (_recordTarget == RecordTarget.Cycle) StopRecording(false); else StartRecording(RecordTarget.Cycle); };
+            cg.Controls.Add(_btnSetCycleHotkey, 1, 1);
+
+            Button btnClearC = Theme.CreateButton("Clear", false);
+            btnClearC.Margin = new Padding(0, 10, 0, 4);
+            btnClearC.Click += delegate { ClearHotkey(RecordTarget.Cycle); };
+            cg.Controls.Add(btnClearC, 2, 1);
+
+            cardCycle.Controls.Add(cg);
+            body.Controls.Add(cardCycle, 0, 1);
+            return page;
+        }
+
+        // ==================== PAGE 3: DISPLAYS ====================
+        private Panel BuildDisplaysPage()
+        {
+            TableLayoutPanel body;
+            Panel page = CreatePageShell("Displays && Quick Toggle", "Label monitors (e.g. \"Gaming TV\") and toggle checked screens together.", out body);
+            body.RowCount = 2;
+            body.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            RoundedCardPanel cardList = new RoundedCardPanel { Dock = DockStyle.Fill, Padding = new Padding(18, 16, 18, 16), Margin = new Padding(0, 0, 0, 14) };
+            TableLayoutPanel lg = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
+            lg.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            lg.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            RoundedCardPanel lw = new RoundedCardPanel { FillColor = Theme.InputBg, CornerRadius = 8f, Dock = DockStyle.Fill, Padding = new Padding(1) };
+            _monitorList = CreateDarkListView();
+            _monitorList.CheckBoxes = true;
+            _monitorList.Columns.Add("Display", 230);
+            _monitorList.Columns.Add("Port / Resolution", 190);
+            _monitorList.Columns.Add("Status", 90);
+            _monitorList.ItemChecked += MonitorList_ItemChecked;
+            _monitorList.SelectedIndexChanged += delegate { UpdateMonitorActionButtons(); };
+            _monitorList.Resize += delegate { ResizeMonitorColumns(); };
+            lw.Controls.Add(_monitorList);
+            lg.Controls.Add(lw, 0, 0);
+
+            FlowLayoutPanel btns = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 12, 0, 0) };
+            _btnToggleSelected = Theme.CreateButton("Toggle Checked", true);
+            _btnToggleSelected.Margin = new Padding(0, 0, 8, 0);
+            _btnToggleSelected.Click += delegate { ExecuteToggleSelected(); };
+            _btnTurnOn = Theme.CreateButton("ON", false);
+            _btnTurnOn.Margin = new Padding(0, 0, 6, 0);
+            _btnTurnOn.Click += delegate { ExecuteSingleAction(true); };
+            _btnTurnOff = Theme.CreateButton("OFF", false);
+            _btnTurnOff.Margin = new Padding(0, 0, 8, 0);
+            _btnTurnOff.Click += delegate { ExecuteSingleAction(false); };
+            _btnRename = Theme.CreateButton("Rename", false);
+            _btnRename.Margin = new Padding(0, 0, 8, 0);
+            _btnRename.Click += BtnRename_Click;
+            Button btnRefresh = Theme.CreateButton("Refresh", false);
+            btnRefresh.Margin = new Padding(0, 0, 8, 0);
+            btnRefresh.Click += delegate { RefreshMonitors(true); UpdateStatus("Display list refreshed."); };
+            _btnForget = Theme.CreateButton("Forget Offline", false, true);
+            _btnForget.Enabled = false;
+            _btnForget.Click += BtnForget_Click;
+            btns.Controls.AddRange(new Control[] { _btnToggleSelected, _btnTurnOn, _btnTurnOff, _btnRename, btnRefresh, _btnForget });
+            lg.Controls.Add(btns, 0, 1);
+
+            cardList.Controls.Add(lg);
+            body.Controls.Add(cardList, 0, 0);
+
+            RoundedCardPanel cardQuick = new RoundedCardPanel { Dock = DockStyle.Top, Height = S(104), Padding = P(20, 14, 20, 14) };
+            TableLayoutPanel qg = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 2 };
+            qg.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            qg.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            qg.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            qg.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            qg.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            Label lblQ = Theme.CreateLabel("Quick Toggle Checked Shortcut", Theme.FontCardTitle, Theme.TextPrimary);
+            qg.SetColumnSpan(lblQ, 3);
+            qg.Controls.Add(lblQ, 0, 0);
+
+            _lblQuickHotkeyValue = new Label { Dock = DockStyle.Fill, Margin = new Padding(0, 10, 10, 4), BackColor = Theme.InputBg, ForeColor = Theme.Cyan, Font = Theme.FontBodyBold, TextAlign = ContentAlignment.MiddleCenter };
+            _lblQuickHotkeyValue.Text = AppConfig.FormatHotkey(_config.HotkeyModifiers, _config.HotkeyVirtualKey);
+            qg.Controls.Add(_lblQuickHotkeyValue, 0, 1);
+
+            _btnSetQuickHotkey = Theme.CreateButton("Set Toggle Key", true);
+            _btnSetQuickHotkey.Margin = new Padding(0, 10, 8, 4);
+            _btnSetQuickHotkey.Click += delegate { if (_recordTarget == RecordTarget.QuickToggle) StopRecording(false); else StartRecording(RecordTarget.QuickToggle); };
+            qg.Controls.Add(_btnSetQuickHotkey, 1, 1);
+
+            Button btnClearQ = Theme.CreateButton("Clear", false);
+            btnClearQ.Margin = new Padding(0, 10, 0, 4);
+            btnClearQ.Click += delegate { ClearHotkey(RecordTarget.QuickToggle); };
+            qg.Controls.Add(btnClearQ, 2, 1);
+
+            cardQuick.Controls.Add(qg);
+            body.Controls.Add(cardQuick, 0, 1);
+            return page;
+        }
+
+        // ==================== PAGE 4: SETTINGS ====================
+        private Panel BuildSettingsPage()
+        {
+            TableLayoutPanel body;
+            Panel page = CreatePageShell("Settings", "Startup behavior, notifications, config location, and CLI automation.", out body);
+            body.RowCount = 2;
+            body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            RoundedCardPanel cardStart = new RoundedCardPanel { Dock = DockStyle.Top, Height = S(186), Padding = P(20, 18, 20, 16), Margin = P(0, 0, 0, 14) };
+            TableLayoutPanel sg = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 4 };
+            sg.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(160)));
+            sg.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            sg.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            sg.RowStyles.Add(new RowStyle(SizeType.Absolute, S(40)));
+            sg.RowStyles.Add(new RowStyle(SizeType.Absolute, S(46)));
+            sg.RowStyles.Add(new RowStyle(SizeType.Absolute, S(36)));
+
+            Label lblHdr = Theme.CreateLabel("Startup && Behavior", Theme.FontCardTitle, Theme.TextPrimary);
+            sg.SetColumnSpan(lblHdr, 2);
+            sg.Controls.Add(lblHdr, 0, 0);
+
+            _chkStartWithWindows = Theme.CreateCheck("Start Keystone with Windows (minimized to tray)");
+            _chkStartWithWindows.Anchor = AnchorStyles.Left;
+            _chkStartWithWindows.Checked = AppConfig.IsStartWithWindowsEnabled();
+            _chkStartWithWindows.CheckedChanged += ChkStartWithWindows_CheckedChanged;
+            sg.SetColumnSpan(_chkStartWithWindows, 2);
+            sg.Controls.Add(_chkStartWithWindows, 0, 1);
+
+            Label lblLaunch = Theme.CreateLabel("Apply on launch:", Theme.FontBody, Theme.TextSecondary);
+            lblLaunch.Anchor = AnchorStyles.Left;
+            sg.Controls.Add(lblLaunch, 0, 2);
+
+            _cmbStartupPreset = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, BackColor = Theme.InputBg, ForeColor = Theme.TextPrimary, Dock = DockStyle.Fill, Margin = new Padding(0, 9, 0, 0) };
+            _cmbStartupPreset.SelectedIndexChanged += CmbStartupPreset_SelectedIndexChanged;
+            sg.Controls.Add(_cmbStartupPreset, 1, 2);
+
+            _chkNotifications = Theme.CreateCheck("Show tray notifications when switching displays");
+            _chkNotifications.Anchor = AnchorStyles.Left;
+            _chkNotifications.Checked = _config.ShowNotifications;
+            _chkNotifications.CheckedChanged += delegate { _config.ShowNotifications = _chkNotifications.Checked; SaveConfigQuietly(); };
+            sg.SetColumnSpan(_chkNotifications, 2);
+            sg.Controls.Add(_chkNotifications, 0, 3);
+
+            cardStart.Controls.Add(sg);
+            body.Controls.Add(cardStart, 0, 0);
+
+            RoundedCardPanel cardInfo = new RoundedCardPanel { Dock = DockStyle.Top, Height = S(172), Padding = P(20, 18, 20, 16) };
+            TableLayoutPanel ig = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
+            ig.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            ig.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            ig.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            ig.Controls.Add(Theme.CreateLabel("Config && Automation", Theme.FontCardTitle, Theme.TextPrimary), 0, 0);
+            Label lblPath = Theme.CreateLabel("Config:  " + AppConfig.GetConfigPath() + "\nCLI flags:  --tray  --preset \"Name\"  --cycle  --toggle  --hyper-on  --hyper-off  --hyper-toggle", Theme.FontSmall, Theme.TextSecondary);
+            lblPath.Margin = new Padding(0, 10, 0, 14);
+            ig.Controls.Add(lblPath, 0, 1);
+
+            FlowLayoutPanel iflow = new FlowLayoutPanel { AutoSize = true };
+            Button btnOpenCfg = Theme.CreateButton("Open Config Folder", false);
+            btnOpenCfg.Margin = new Padding(0, 0, 8, 0);
+            btnOpenCfg.Click += delegate { try { Process.Start("explorer.exe", "\"" + AppConfig.GetConfigDirectory() + "\""); } catch { } };
+            Button btnOpenApp = Theme.CreateButton("Open App Folder", false);
+            btnOpenApp.Click += delegate { try { Process.Start("explorer.exe", "\"" + System.IO.Path.GetDirectoryName(Application.ExecutablePath) + "\""); } catch { } };
+            iflow.Controls.Add(btnOpenCfg);
+            iflow.Controls.Add(btnOpenApp);
+            ig.Controls.Add(iflow, 0, 2);
+
+            cardInfo.Controls.Add(ig);
+            body.Controls.Add(cardInfo, 0, 1);
+            return page;
+        }
+
+        private ListView CreateDarkListView()
+        {
+            ListView lv = new ListView();
+            lv.Dock = DockStyle.Fill;
+            lv.View = View.Details;
+            lv.FullRowSelect = true;
+            lv.MultiSelect = false;
+            lv.BorderStyle = BorderStyle.None;
+            lv.BackColor = Theme.InputBg;
+            lv.ForeColor = Theme.TextPrimary;
+            lv.HeaderStyle = ColumnHeaderStyle.Nonclickable;
+            lv.OwnerDraw = true;
+            lv.DrawColumnHeader += DarkList_DrawHeader;
+            lv.DrawItem += delegate { };
+            lv.DrawSubItem += DarkList_DrawSubItem;
+            return lv;
+        }
+
+        private void DarkList_DrawHeader(object sender, DrawListViewColumnHeaderEventArgs e)
+        {
+            using (SolidBrush b = new SolidBrush(Theme.SidebarBg)) e.Graphics.FillRectangle(b, e.Bounds);
+            using (Pen p = new Pen(Theme.Border)) e.Graphics.DrawLine(p, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+            Rectangle r = new Rectangle(e.Bounds.X + 10, e.Bounds.Y, e.Bounds.Width - 14, e.Bounds.Height);
+            TextRenderer.DrawText(e.Graphics, e.Header.Text, Theme.FontSmall, r, Theme.TextSecondary, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
+        }
+
+        private void DarkList_DrawSubItem(object sender, DrawListViewSubItemEventArgs e)
+        {
+            ListView lv = sender as ListView;
+            bool sel = e.Item.Selected;
+            Color bg = sel ? Theme.AccentSoft : (e.ItemIndex % 2 == 0 ? Theme.InputBg : Color.FromArgb(20, 24, 34));
+            using (SolidBrush b = new SolidBrush(bg)) e.Graphics.FillRectangle(b, e.Bounds);
+
+            int textX = e.Bounds.X + 10;
+            if (lv != null && lv.CheckBoxes && e.ColumnIndex == 0)
+            {
+                Rectangle box = new Rectangle(e.Bounds.X + 10, e.Bounds.Y + (e.Bounds.Height - 14) / 2, 14, 14);
+                using (SolidBrush fb = new SolidBrush(e.Item.Checked ? Theme.Accent : Theme.CardBg))
+                    e.Graphics.FillRectangle(fb, box);
+                using (Pen pen = new Pen(e.Item.Checked ? Theme.Accent : Theme.BorderStrong))
+                    e.Graphics.DrawRectangle(pen, box);
+                if (e.Item.Checked)
+                {
+                    using (Pen ck = new Pen(Color.White, 1.8f))
+                    {
+                        e.Graphics.DrawLine(ck, box.X + 3, box.Y + 7, box.X + 6, box.Y + 10);
+                        e.Graphics.DrawLine(ck, box.X + 6, box.Y + 10, box.X + 11, box.Y + 4);
+                    }
+                }
+                textX = e.Bounds.X + 32;
+            }
+
+            Color fg = e.ColumnIndex == 0 ? Theme.TextPrimary : e.Item.ForeColor;
+            if (fg == Color.Empty || fg == SystemColors.WindowText) fg = Theme.TextSecondary;
+            Font f = e.ColumnIndex == 0 ? Theme.FontBodyBold : Theme.FontSmall;
+            Rectangle tr = new Rectangle(textX, e.Bounds.Y, Math.Max(10, e.Bounds.Right - textX - 8), e.Bounds.Height);
+            TextRenderer.DrawText(e.Graphics, e.SubItem.Text, f, tr, fg, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+        }
+
+        private void ResizePresetColumns()
+        {
+            if (_presetList == null || _presetList.Columns.Count < 4) return;
+            int w = _presetList.ClientSize.Width;
+            int c0 = Math.Max(120, (int)(w * 0.24));
+            int c2 = 64;
+            int c3 = 116;
+            int c1 = Math.Max(130, w - c0 - c2 - c3 - 4);
+            _presetList.Columns[0].Width = c0;
+            _presetList.Columns[1].Width = c1;
+            _presetList.Columns[2].Width = c2;
+            _presetList.Columns[3].Width = c3;
+        }
+
+        private void ResizeMonitorColumns()
+        {
+            if (_monitorList == null || _monitorList.Columns.Count < 3) return;
+            int w = _monitorList.ClientSize.Width;
+            int c2 = 96;
+            int c0 = Math.Max(180, (int)(w * 0.44));
+            int c1 = Math.Max(140, w - c0 - c2 - 4);
+            _monitorList.Columns[0].Width = c0;
+            _monitorList.Columns[1].Width = c1;
+            _monitorList.Columns[2].Width = c2;
+        }
+
+        // ==================== TRAY ====================
         private void InitializeTray()
         {
             _trayMenu = new ContextMenuStrip();
+            _trayMenu.Renderer = Theme.CreateDarkMenuRenderer();
+            _trayMenu.BackColor = Theme.CardBg;
+            _trayMenu.ForeColor = Theme.TextPrimary;
+            _trayMenu.ShowImageMargin = true;
+
             _trayIcon = new NotifyIcon();
-            _trayIcon.Icon = _iconOn;
-            _trayIcon.Text = "MonitorToggle";
+            _trayIcon.Icon = _iconActive;
+            _trayIcon.Text = "Keystone";
             _trayIcon.ContextMenuStrip = _trayMenu;
             _trayIcon.Visible = true;
             _trayIcon.DoubleClick += delegate { ShowSettingsWindow(); };
-            _trayIcon.MouseClick += delegate(object sender, MouseEventArgs e)
-            {
-                if (e.Button == MouseButtons.Right)
-                {
-                    RebuildTrayMenu();
-                }
-            };
+            _trayIcon.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Right) RebuildTrayMenu(); };
             RebuildTrayMenu();
+        }
+
+        private ToolStripMenuItem MakeTrayItem(string text, EventHandler onClick)
+        {
+            ToolStripMenuItem mi = new ToolStripMenuItem(text);
+            mi.ForeColor = Theme.TextPrimary;
+            if (onClick != null) mi.Click += onClick;
+            return mi;
         }
 
         private void RebuildTrayMenu()
         {
             _trayMenu.Items.Clear();
 
+            ToolStripMenuItem hyperItem = MakeTrayItem("Hyper Key  (" + _config.FormatHyperChord() + ")", delegate
+            {
+                _config.HyperKeyEnabled = !_config.HyperKeyEnabled;
+                _suppressHyperUi = true;
+                if (_chkHyperEnabled != null) _chkHyperEnabled.Checked = _config.HyperKeyEnabled;
+                _suppressHyperUi = false;
+                SaveConfigQuietly();
+                if (_hyperEngine != null) _hyperEngine.SyncWithConfig();
+                UpdateHyperStatusUi();
+                RebuildTrayMenu();
+            });
+            hyperItem.Checked = _config.HyperKeyEnabled;
+            hyperItem.Font = Theme.FontBodyBold;
+            _trayMenu.Items.Add(hyperItem);
+
+            ToolStripMenuItem fsItem = MakeTrayItem("Pause Hyper in Fullscreen", delegate
+            {
+                _config.HyperKeyPauseInFullscreen = !_config.HyperKeyPauseInFullscreen;
+                _suppressHyperUi = true;
+                if (_chkHyperFullscreen != null) _chkHyperFullscreen.Checked = _config.HyperKeyPauseInFullscreen;
+                _suppressHyperUi = false;
+                SaveConfigQuietly();
+                UpdateHyperStatusUi();
+                RebuildTrayMenu();
+            });
+            fsItem.Checked = _config.HyperKeyPauseInFullscreen;
+            _trayMenu.Items.Add(fsItem);
+
+            _trayMenu.Items.Add(new ToolStripSeparator());
+
             if (_config.Presets != null && _config.Presets.Count > 0)
             {
                 List<DisplayPreset> cycle = _config.GetCyclePresets();
                 if (cycle.Count > 0)
                 {
-                    ToolStripMenuItem cycleItem = new ToolStripMenuItem("Cycle Next Preset");
-                    cycleItem.Font = new Font(_trayMenu.Font, FontStyle.Bold);
+                    ToolStripMenuItem cycleItem = MakeTrayItem("Cycle Next Preset", delegate { ExecuteCyclePreset(); });
                     if (_config.CycleHotkeyVirtualKey != 0)
-                    {
                         cycleItem.ShortcutKeyDisplayString = AppConfig.FormatHotkey(_config.CycleHotkeyModifiers, _config.CycleHotkeyVirtualKey);
-                    }
-                    cycleItem.Click += delegate { ExecuteCyclePreset(); };
                     _trayMenu.Items.Add(cycleItem);
                 }
-
                 for (int i = 0; i < _config.Presets.Count; i++)
                 {
                     DisplayPreset p = _config.Presets[i];
-                    ToolStripMenuItem pItem = new ToolStripMenuItem("Preset: " + p.Name);
-                    if (string.Equals(_config.LastAppliedPresetId, p.Id, StringComparison.OrdinalIgnoreCase))
-                    {
-                        pItem.Checked = true;
-                    }
-                    if (p.HotkeyVirtualKey != 0)
-                    {
-                        pItem.ShortcutKeyDisplayString = AppConfig.FormatHotkey(p.HotkeyModifiers, p.HotkeyVirtualKey);
-                    }
                     DisplayPreset captured = p;
-                    pItem.Click += delegate { ExecuteApplyPreset(captured); };
-                    _trayMenu.Items.Add(pItem);
+                    ToolStripMenuItem pi = MakeTrayItem("Preset: " + p.Name, delegate { ExecuteApplyPreset(captured); });
+                    pi.Checked = string.Equals(_config.LastAppliedPresetId, p.Id, StringComparison.OrdinalIgnoreCase);
+                    if (p.HotkeyVirtualKey != 0) pi.ShortcutKeyDisplayString = AppConfig.FormatHotkey(p.HotkeyModifiers, p.HotkeyVirtualKey);
+                    _trayMenu.Items.Add(pi);
                 }
-
                 _trayMenu.Items.Add(new ToolStripSeparator());
             }
 
-            ToolStripMenuItem toggleItem = new ToolStripMenuItem("Toggle Checked Display(s)");
-            if (_config.HotkeyVirtualKey != 0)
-            {
-                toggleItem.ShortcutKeyDisplayString = AppConfig.FormatHotkey(_config.HotkeyModifiers, _config.HotkeyVirtualKey);
-            }
+            ToolStripMenuItem toggleItem = MakeTrayItem("Toggle Checked Display(s)", delegate { ExecuteToggleSelected(); });
+            if (_config.HotkeyVirtualKey != 0) toggleItem.ShortcutKeyDisplayString = AppConfig.FormatHotkey(_config.HotkeyModifiers, _config.HotkeyVirtualKey);
             toggleItem.Enabled = _config.SelectedMonitorIds.Count > 0;
-            toggleItem.Click += delegate { ExecuteToggleSelected(); };
             _trayMenu.Items.Add(toggleItem);
-
-            _trayMenu.Items.Add(new ToolStripSeparator());
 
             for (int i = 0; i < _currentMonitors.Count; i++)
             {
                 MonitorInfo mi = _currentMonitors[i];
-                string actionLabel;
-                if (!mi.IsConnected) actionLabel = mi.FriendlyName + "  (Offline)";
-                else if (mi.IsActive) actionLabel = "Turn OFF: " + mi.FriendlyName + (mi.IsPrimary ? " (Primary)" : "");
-                else actionLabel = "Turn ON: " + mi.FriendlyName;
-
-                ToolStripMenuItem item = new ToolStripMenuItem(actionLabel);
-                item.Enabled = mi.IsConnected;
-                string capturedId = mi.StableId;
-                bool targetState = !mi.IsActive;
-                item.Click += delegate { ExecuteEnableList(new string[] { capturedId }, targetState); };
-                _trayMenu.Items.Add(item);
+                string lbl = !mi.IsConnected ? (mi.FriendlyName + "  (Offline)")
+                    : (mi.IsActive ? ("Turn OFF: " + mi.FriendlyName + (mi.IsPrimary ? " (Primary)" : "")) : ("Turn ON: " + mi.FriendlyName));
+                string id = mi.StableId;
+                bool target = !mi.IsActive;
+                ToolStripMenuItem dItem = MakeTrayItem(lbl, delegate { ExecuteEnableList(new string[] { id }, target); });
+                dItem.Enabled = mi.IsConnected;
+                _trayMenu.Items.Add(dItem);
             }
 
             _trayMenu.Items.Add(new ToolStripSeparator());
-
-            ToolStripMenuItem settingsItem = new ToolStripMenuItem("Settings...");
-            settingsItem.Click += delegate { ShowSettingsWindow(); };
-            _trayMenu.Items.Add(settingsItem);
-
-            ToolStripMenuItem exitItem = new ToolStripMenuItem("Exit");
-            exitItem.Click += delegate { QuitApp(); };
-            _trayMenu.Items.Add(exitItem);
+            _trayMenu.Items.Add(MakeTrayItem("Open Keystone...", delegate { ShowSettingsWindow(); }));
+            _trayMenu.Items.Add(MakeTrayItem("Quit", delegate { QuitApp(); }));
         }
 
+        // ==================== LIFECYCLE ====================
         private void MainForm_Load(object sender, EventArgs e)
         {
+            Theme.ApplyDarkTitleBar(this);
+            Theme.ApplyDarkScrollbars(_lstHyperExclusions);
+            Theme.ApplyDarkScrollbars(_presetList);
+            Theme.ApplyDarkScrollbars(_monitorList);
+            Theme.SetPlaceholder(_txtManualExe, "e.g. cs2.exe or game executable...");
             RefreshMonitors(true);
             RefreshPresetsList();
             RefreshStartupPresetDropdown();
             RegisterAllHotkeys(false);
+            if (_hyperEngine != null) _hyperEngine.SyncWithConfig();
+            UpdateHyperStatusUi();
+            _liveStatusTimer.Start();
 
             if (_startMinimized)
             {
-                BeginInvoke(new Action(delegate
-                {
-                    Hide();
-                    ShowInTaskbar = false;
-                }));
+                BeginInvoke(new Action(delegate { Hide(); ShowInTaskbar = false; }));
             }
 
-            bool hasStartupPreset = !string.IsNullOrEmpty(_config.StartupPresetId) &&
-                                    _config.FindPresetById(_config.StartupPresetId) != null;
+            bool hasStartupPreset = !string.IsNullOrEmpty(_config.StartupPresetId) && _config.FindPresetById(_config.StartupPresetId) != null;
             if (hasStartupPreset || (_config.DisconnectSelectedOnLaunch && _config.SelectedMonitorIds.Count > 0))
             {
                 _startupActionTimer.Start();
             }
         }
 
-        private void RunStartupActionIfConfigured()
+        private void MainForm_ResizeEnd(object sender, EventArgs e)
         {
-            if (_didStartupAction) return;
-            _didStartupAction = true;
-
-            if (!string.IsNullOrEmpty(_config.StartupPresetId))
+            if (WindowState == FormWindowState.Normal && Width >= MinimumSize.Width && Height >= MinimumSize.Height)
             {
-                if (_config.StartupPresetId == "__DISCONNECT_CHECKED__")
-                {
-                    RunLegacyStartupDisconnect();
-                    return;
-                }
-
-                DisplayPreset preset = _config.FindPresetById(_config.StartupPresetId);
-                if (preset != null)
-                {
-                    ExecuteApplyPreset(preset);
-                    return;
-                }
+                _config.WindowWidth = Width;
+                _config.WindowHeight = Height;
+                SaveConfigQuietly();
             }
-
-            if (_config.DisconnectSelectedOnLaunch)
-            {
-                RunLegacyStartupDisconnect();
-            }
-        }
-
-        private void RunLegacyStartupDisconnect()
-        {
-            List<MonitorInfo> mons = DisplayManager.GetMonitors(_config, true);
-            int activeCount = 0;
-            List<string> toDisable = new List<string>();
-            for (int i = 0; i < mons.Count; i++)
-            {
-                if (mons[i].IsActive)
-                {
-                    activeCount++;
-                    if (_config.IsSelected(mons[i].StableId))
-                    {
-                        toDisable.Add(mons[i].StableId);
-                    }
-                }
-            }
-
-            if (toDisable.Count == 0) return;
-            if (activeCount - toDisable.Count < 1)
-            {
-                UpdateStatus("Launch disconnect skipped to keep at least one display active.");
-                return;
-            }
-
-            DisplayActionResult res = DisplayManager.SetMonitorsEnabled(_config, toDisable, false);
-            RefreshMonitors(false);
-            NotifyActionResult(res);
         }
 
         private void MainForm_FormClosing(object sender, FormClosingEventArgs e)
@@ -766,20 +1377,14 @@ namespace MonitorToggle
                 HideToTray();
                 return;
             }
-
-            if (_statusTip != null) { _statusTip.Dispose(); _statusTip = null; }
+            if (_liveStatusTimer != null) { _liveStatusTimer.Stop(); _liveStatusTimer.Dispose(); _liveStatusTimer = null; }
             if (_displayRefreshTimer != null) { _displayRefreshTimer.Stop(); _displayRefreshTimer.Dispose(); _displayRefreshTimer = null; }
             if (_startupActionTimer != null) { _startupActionTimer.Stop(); _startupActionTimer.Dispose(); _startupActionTimer = null; }
+            if (_hyperEngine != null) { _hyperEngine.Dispose(); _hyperEngine = null; }
             UnregisterAllHotkeys();
-
-            if (_trayIcon != null)
-            {
-                _trayIcon.Visible = false;
-                _trayIcon.Dispose();
-                _trayIcon = null;
-            }
-            if (_iconOn != null) { _iconOn.Dispose(); _iconOn = null; }
-            if (_iconOff != null) { _iconOff.Dispose(); _iconOff = null; }
+            if (_trayIcon != null) { _trayIcon.Visible = false; _trayIcon.Dispose(); _trayIcon = null; }
+            if (_iconActive != null) { _iconActive.Dispose(); _iconActive = null; }
+            if (_iconPaused != null) { _iconPaused.Dispose(); _iconPaused = null; }
         }
 
         private void HideToTray()
@@ -791,7 +1396,7 @@ namespace MonitorToggle
             {
                 _config.HasShownTrayHint = true;
                 SaveConfigQuietly();
-                ShowBalloon(ToolTipIcon.Info, "MonitorToggle is running", "Use your shortcut key or double-click the tray icon anytime.");
+                ShowBalloon(ToolTipIcon.Info, "Keystone is running", "Displays, presets & Hyper Key stay active in your system tray.");
             }
         }
 
@@ -800,98 +1405,71 @@ namespace MonitorToggle
             RefreshMonitors(true);
             RefreshPresetsList();
             RefreshStartupPresetDropdown();
+            RefreshHyperExclusionsList();
             ShowInTaskbar = true;
             Show();
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Theme.ApplyDarkTitleBar(this);
             Activate();
             BringToFront();
         }
 
-        private void QuitApp()
+        private void QuitApp() { _allowClose = true; Close(); Application.Exit(); }
+
+        // ==================== DISPLAY & PRESET LOGIC ====================
+        private void RunStartupActionIfConfigured()
         {
-            _allowClose = true;
-            Close();
-            Application.Exit();
+            if (_didStartupAction) return;
+            _didStartupAction = true;
+            if (!string.IsNullOrEmpty(_config.StartupPresetId))
+            {
+                if (_config.StartupPresetId == "__DISCONNECT_CHECKED__") { RunLegacyStartupDisconnect(); return; }
+                DisplayPreset preset = _config.FindPresetById(_config.StartupPresetId);
+                if (preset != null) { ExecuteApplyPreset(preset); return; }
+            }
+            if (_config.DisconnectSelectedOnLaunch) RunLegacyStartupDisconnect();
+        }
+
+        private void RunLegacyStartupDisconnect()
+        {
+            List<MonitorInfo> mons = DisplayManager.GetMonitors(_config, true);
+            int activeCount = 0;
+            List<string> toDisable = new List<string>();
+            for (int i = 0; i < mons.Count; i++)
+            {
+                if (mons[i].IsActive) { activeCount++; if (_config.IsSelected(mons[i].StableId)) toDisable.Add(mons[i].StableId); }
+            }
+            if (toDisable.Count == 0 || activeCount - toDisable.Count < 1) return;
+            DisplayActionResult res = DisplayManager.SetMonitorsEnabled(_config, toDisable, false);
+            RefreshMonitors(false);
+            NotifyActionResult(res);
         }
 
         private void RefreshMonitors(bool updateSavedProfiles)
         {
             _currentMonitors = DisplayManager.GetMonitors(_config, updateSavedProfiles);
-
             string prevId = GetHighlightedMonitorId();
             _suppressChecks = true;
             _monitorList.BeginUpdate();
             _monitorList.Items.Clear();
 
-            bool anyCheckedActive = false;
-            bool hasCheckedConnected = false;
-
             for (int i = 0; i < _currentMonitors.Count; i++)
             {
                 MonitorInfo mi = _currentMonitors[i];
-                ListViewItem item = new ListViewItem(mi.FriendlyName);
-                item.Tag = mi;
-
-                string portRes = mi.ConnectionType;
-                if (mi.Width > 0 && mi.Height > 0)
-                {
-                    portRes = mi.ConnectionType + " \u00B7 " + mi.Width + "\u00D7" + mi.Height;
-                }
+                ListViewItem item = new ListViewItem(mi.FriendlyName) { Tag = mi };
+                string portRes = mi.ConnectionType + (mi.Width > 0 && mi.Height > 0 ? (" \u00B7 " + mi.Width + "\u00D7" + mi.Height) : "");
                 item.SubItems.Add(portRes);
-
-                string status;
-                if (!mi.IsConnected)
-                {
-                    status = "Offline";
-                    item.ForeColor = _textMuted;
-                }
-                else if (mi.IsActive)
-                {
-                    status = mi.IsPrimary ? "Primary" : "ON";
-                    item.ForeColor = _greenText;
-                }
-                else
-                {
-                    status = "OFF";
-                    item.ForeColor = _amberText;
-                }
-                item.SubItems.Add(status);
-
-                bool isChecked = _config.IsSelected(mi.StableId);
-                item.Checked = isChecked;
-                if (isChecked && mi.IsConnected)
-                {
-                    hasCheckedConnected = true;
-                    if (mi.IsActive) anyCheckedActive = true;
-                }
-
-                if (prevId != null && string.Equals(mi.StableId, prevId, StringComparison.OrdinalIgnoreCase))
-                {
-                    item.Selected = true;
-                }
+                if (!mi.IsConnected) { item.SubItems.Add("Offline"); item.ForeColor = Theme.TextMuted; }
+                else if (mi.IsActive) { item.SubItems.Add(mi.IsPrimary ? "Primary" : "ON"); item.ForeColor = Theme.Green; }
+                else { item.SubItems.Add("OFF"); item.ForeColor = Theme.Amber; }
+                item.Checked = _config.IsSelected(mi.StableId);
+                if (prevId != null && string.Equals(mi.StableId, prevId, StringComparison.OrdinalIgnoreCase)) item.Selected = true;
                 _monitorList.Items.Add(item);
             }
-
             _monitorList.EndUpdate();
             _suppressChecks = false;
 
-            bool iconLit = !hasCheckedConnected || anyCheckedActive;
-            if (_trayIcon != null)
-            {
-                _trayIcon.Icon = iconLit ? _iconOn : _iconOff;
-                string tip = "MonitorToggle";
-                if (_config.CycleHotkeyVirtualKey != 0)
-                {
-                    tip += " (Cycle: " + AppConfig.FormatHotkey(_config.CycleHotkeyModifiers, _config.CycleHotkeyVirtualKey) + ")";
-                }
-                else if (_config.HotkeyVirtualKey != 0)
-                {
-                    tip += " (" + AppConfig.FormatHotkey(_config.HotkeyModifiers, _config.HotkeyVirtualKey) + ")";
-                }
-                if (tip.Length > 63) tip = tip.Substring(0, 63);
-                _trayIcon.Text = tip;
-            }
-
+            ResizeMonitorColumns();
             UpdateMonitorActionButtons();
             RefreshPresetsList();
             RebuildTrayMenu();
@@ -904,31 +1482,22 @@ namespace MonitorToggle
             string prevId = GetSelectedPresetId();
             _presetList.BeginUpdate();
             _presetList.Items.Clear();
-
             if (_config.Presets != null)
             {
                 for (int i = 0; i < _config.Presets.Count; i++)
                 {
                     DisplayPreset p = _config.Presets[i];
-                    ListViewItem item = new ListViewItem(p.Name);
-                    item.Tag = p;
+                    ListViewItem item = new ListViewItem(p.Name) { Tag = p };
                     item.SubItems.Add(DisplayManager.BuildPresetSummary(_config, p));
                     item.SubItems.Add(p.IncludeInCycle ? "Yes" : "No");
                     item.SubItems.Add(p.HotkeyVirtualKey != 0 ? AppConfig.FormatHotkey(p.HotkeyModifiers, p.HotkeyVirtualKey) : "\u2014");
-
-                    if (string.Equals(_config.LastAppliedPresetId, p.Id, StringComparison.OrdinalIgnoreCase))
-                    {
-                        item.ForeColor = _accentColor;
-                    }
-                    if (prevId != null && string.Equals(p.Id, prevId, StringComparison.OrdinalIgnoreCase))
-                    {
-                        item.Selected = true;
-                    }
+                    item.ForeColor = string.Equals(_config.LastAppliedPresetId, p.Id, StringComparison.OrdinalIgnoreCase) ? Theme.Cyan : Theme.TextSecondary;
+                    if (prevId != null && string.Equals(p.Id, prevId, StringComparison.OrdinalIgnoreCase)) item.Selected = true;
                     _presetList.Items.Add(item);
                 }
             }
-
             _presetList.EndUpdate();
+            ResizePresetColumns();
             UpdatePresetButtons();
         }
 
@@ -939,31 +1508,17 @@ namespace MonitorToggle
             _cmbStartupPreset.Items.Clear();
             _cmbStartupPreset.Items.Add(new StartupPresetItem("", "(Do nothing on launch)"));
             _cmbStartupPreset.Items.Add(new StartupPresetItem("__DISCONNECT_CHECKED__", "Disconnect checked display(s)"));
-
-            int selectedIdx = 0;
-            if (_config.DisconnectSelectedOnLaunch && string.IsNullOrEmpty(_config.StartupPresetId))
-            {
-                selectedIdx = 1;
-            }
-            else if (_config.StartupPresetId == "__DISCONNECT_CHECKED__")
-            {
-                selectedIdx = 1;
-            }
-
+            int sel = (_config.DisconnectSelectedOnLaunch || _config.StartupPresetId == "__DISCONNECT_CHECKED__") ? 1 : 0;
             if (_config.Presets != null)
             {
                 for (int i = 0; i < _config.Presets.Count; i++)
                 {
                     DisplayPreset p = _config.Presets[i];
                     int idx = _cmbStartupPreset.Items.Add(new StartupPresetItem(p.Id, "Apply preset: " + p.Name));
-                    if (string.Equals(_config.StartupPresetId, p.Id, StringComparison.OrdinalIgnoreCase))
-                    {
-                        selectedIdx = idx;
-                    }
+                    if (string.Equals(_config.StartupPresetId, p.Id, StringComparison.OrdinalIgnoreCase)) sel = idx;
                 }
             }
-
-            _cmbStartupPreset.SelectedIndex = selectedIdx;
+            _cmbStartupPreset.SelectedIndex = sel;
             _suppressStartupCombo = false;
         }
 
@@ -972,66 +1527,32 @@ namespace MonitorToggle
             if (_suppressStartupCombo) return;
             StartupPresetItem item = _cmbStartupPreset.SelectedItem as StartupPresetItem;
             if (item == null) return;
-
-            if (item.Id == "__DISCONNECT_CHECKED__")
-            {
-                _config.StartupPresetId = "__DISCONNECT_CHECKED__";
-                _config.DisconnectSelectedOnLaunch = true;
-            }
-            else
-            {
-                _config.StartupPresetId = item.Id;
-                _config.DisconnectSelectedOnLaunch = false;
-            }
+            if (item.Id == "__DISCONNECT_CHECKED__") { _config.StartupPresetId = "__DISCONNECT_CHECKED__"; _config.DisconnectSelectedOnLaunch = true; }
+            else { _config.StartupPresetId = item.Id; _config.DisconnectSelectedOnLaunch = false; }
             SaveConfigQuietly();
             UpdateStatus("Launch action updated.");
         }
 
-        private DisplayPreset GetSelectedPreset()
-        {
-            if (_presetList == null || _presetList.SelectedItems.Count == 0) return null;
-            return _presetList.SelectedItems[0].Tag as DisplayPreset;
-        }
-
-        private string GetSelectedPresetId()
-        {
-            DisplayPreset p = GetSelectedPreset();
-            return p != null ? p.Id : null;
-        }
-
+        private DisplayPreset GetSelectedPreset() { return (_presetList != null && _presetList.SelectedItems.Count > 0) ? _presetList.SelectedItems[0].Tag as DisplayPreset : null; }
+        private string GetSelectedPresetId() { DisplayPreset p = GetSelectedPreset(); return p != null ? p.Id : null; }
         private void UpdatePresetButtons()
         {
-            bool hasSel = (GetSelectedPreset() != null);
-            _btnApplyPreset.Enabled = hasSel;
-            _btnEditPreset.Enabled = hasSel;
-            _btnDeletePreset.Enabled = hasSel;
-        }
-
-        private void BtnNewPreset_Click(object sender, EventArgs e)
-        {
-            OpenPresetEditor(null);
-        }
-
-        private void BtnEditPreset_Click(object sender, EventArgs e)
-        {
-            DisplayPreset sel = GetSelectedPreset();
-            if (sel == null) return;
-            OpenPresetEditor(sel);
+            bool h = GetSelectedPreset() != null;
+            _btnApplyPreset.Enabled = h; _btnEditPreset.Enabled = h; _btnDeletePreset.Enabled = h;
         }
 
         private void BtnSaveCurrentPreset_Click(object sender, EventArgs e)
         {
-            string defaultName = (_config.Presets.Count == 0) ? "Monitor Mode" : ("Setup " + (_config.Presets.Count + 1));
-            DisplayPreset captured = DisplayManager.CapturePresetFromCurrent(_config, defaultName);
-            OpenPresetEditor(captured);
+            string name = (_config.Presets.Count == 0) ? "Monitor Mode" : ("Setup " + (_config.Presets.Count + 1));
+            OpenPresetEditor(DisplayManager.CapturePresetFromCurrent(_config, name));
         }
 
-        private void OpenPresetEditor(DisplayPreset presetToEdit)
+        private void OpenPresetEditor(DisplayPreset preset)
         {
             UnregisterAllHotkeys();
             try
             {
-                using (PresetEditorForm dlg = new PresetEditorForm(_config, _currentMonitors, presetToEdit))
+                using (PresetEditorForm dlg = new PresetEditorForm(_config, _currentMonitors, preset))
                 {
                     if (dlg.ShowDialog(this) == DialogResult.OK && dlg.ResultPreset != null)
                     {
@@ -1044,24 +1565,14 @@ namespace MonitorToggle
                     }
                 }
             }
-            finally
-            {
-                RegisterAllHotkeys(true);
-            }
+            finally { RegisterAllHotkeys(true); }
         }
 
         private void BtnDeletePreset_Click(object sender, EventArgs e)
         {
             DisplayPreset sel = GetSelectedPreset();
             if (sel == null) return;
-            DialogResult choice = MessageBox.Show(
-                this,
-                "Delete preset '" + sel.Name + "'?",
-                "Confirm Delete",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Question);
-            if (choice != DialogResult.Yes) return;
-
+            if (MessageBox.Show(this, "Delete preset '" + sel.Name + "'?", "Confirm Delete", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             _config.DeletePreset(sel.Id);
             SaveConfigQuietly();
             RefreshPresetsList();
@@ -1075,13 +1586,8 @@ namespace MonitorToggle
         {
             MonitorInfo sel = GetHighlightedMonitor();
             if (sel == null) return;
-
-            string input = ShowSimpleInputDialog(
-                "Rename Display",
-                "Friendly label for " + (string.IsNullOrEmpty(sel.HardwareName) ? sel.FriendlyName : sel.HardwareName) + "\n(leave blank to reset to hardware name):",
-                sel.FriendlyName);
+            string input = ShowSimpleInputDialog("Rename Display", "Friendly label for " + (string.IsNullOrEmpty(sel.HardwareName) ? sel.FriendlyName : sel.HardwareName) + " (blank resets):", sel.FriendlyName);
             if (input == null) return;
-
             _config.SetCustomLabel(sel.StableId, sel.HardwareName, input);
             SaveConfigQuietly();
             RefreshMonitors(false);
@@ -1093,41 +1599,35 @@ namespace MonitorToggle
             using (Form dlg = new Form())
             {
                 dlg.Text = title;
-                dlg.Font = new Font("Segoe UI", 9.2f, FontStyle.Regular);
-                dlg.BackColor = _bgColor;
+                dlg.Font = Theme.FontBody;
+                dlg.BackColor = Theme.WindowBg;
+                dlg.ForeColor = Theme.TextPrimary;
                 dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
                 dlg.MaximizeBox = false;
                 dlg.MinimizeBox = false;
                 dlg.StartPosition = FormStartPosition.CenterParent;
-                dlg.ClientSize = new Size(360, 146);
+                dlg.ClientSize = new Size(380, 152);
+                dlg.Load += delegate { Theme.ApplyDarkTitleBar(dlg); };
 
-                Label lbl = new Label();
-                lbl.Text = prompt;
-                lbl.Location = new Point(16, 14);
-                lbl.Size = new Size(328, 38);
+                Label lbl = Theme.CreateLabel(prompt, Theme.FontSmall, Theme.TextSecondary);
+                lbl.AutoSize = false; lbl.Location = new Point(18, 16); lbl.Size = new Size(344, 34);
                 dlg.Controls.Add(lbl);
 
-                TextBox txt = new TextBox();
-                txt.Text = defaultValue ?? "";
-                txt.Location = new Point(16, 58);
-                txt.Size = new Size(328, 25);
-                dlg.Controls.Add(txt);
+                RoundedCardPanel tw = new RoundedCardPanel { FillColor = Theme.InputBg, CornerRadius = 7f, Location = new Point(18, 56), Size = new Size(344, 32), Padding = new Padding(10, 6, 10, 6) };
+                TextBox txt = new TextBox { Text = defaultValue ?? "", Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, BackColor = Theme.InputBg, ForeColor = Theme.TextPrimary, Font = Theme.FontBody };
+                tw.Controls.Add(txt);
+                dlg.Controls.Add(tw);
 
-                Button btnOk = CreatePrimaryButton("Save", 184, 98, 76, 29);
-                btnOk.DialogResult = DialogResult.OK;
-                dlg.Controls.Add(btnOk);
-
-                Button btnCancel = CreateSecondaryButton("Cancel", 268, 98, 76, 29);
-                btnCancel.DialogResult = DialogResult.Cancel;
+                Button btnCancel = Theme.CreateButton("Cancel", false);
+                btnCancel.Location = new Point(206, 104); btnCancel.DialogResult = DialogResult.Cancel;
                 dlg.Controls.Add(btnCancel);
 
-                dlg.AcceptButton = btnOk;
-                dlg.CancelButton = btnCancel;
-                if (dlg.ShowDialog(this) == DialogResult.OK)
-                {
-                    return txt.Text;
-                }
-                return null;
+                Button btnOk = Theme.CreateButton("Save", true);
+                btnOk.Location = new Point(288, 104); btnOk.DialogResult = DialogResult.OK;
+                dlg.Controls.Add(btnOk);
+
+                dlg.AcceptButton = btnOk; dlg.CancelButton = btnCancel;
+                return dlg.ShowDialog(this) == DialogResult.OK ? txt.Text : null;
             }
         }
 
@@ -1140,21 +1640,10 @@ namespace MonitorToggle
             SaveConfigQuietly();
             UpdateMonitorActionButtons();
             RebuildTrayMenu();
-            UpdateDefaultStatusText();
         }
 
-        private MonitorInfo GetHighlightedMonitor()
-        {
-            if (_monitorList == null || _monitorList.SelectedItems.Count == 0) return null;
-            return _monitorList.SelectedItems[0].Tag as MonitorInfo;
-        }
-
-        private string GetHighlightedMonitorId()
-        {
-            MonitorInfo mi = GetHighlightedMonitor();
-            return mi != null ? mi.StableId : null;
-        }
-
+        private MonitorInfo GetHighlightedMonitor() { return (_monitorList != null && _monitorList.SelectedItems.Count > 0) ? _monitorList.SelectedItems[0].Tag as MonitorInfo : null; }
+        private string GetHighlightedMonitorId() { MonitorInfo m = GetHighlightedMonitor(); return m != null ? m.StableId : null; }
         private void UpdateMonitorActionButtons()
         {
             MonitorInfo sel = GetHighlightedMonitor();
@@ -1162,8 +1651,8 @@ namespace MonitorToggle
             _btnToggleSelected.Enabled = hasChecked;
             _btnTurnOn.Enabled = (sel != null && sel.IsConnected && !sel.IsActive) || (sel == null && hasChecked);
             _btnTurnOff.Enabled = (sel != null && sel.IsConnected && sel.IsActive) || (sel == null && hasChecked);
-            _btnRename.Enabled = (sel != null);
-            _btnForget.Enabled = (sel != null && !sel.IsConnected);
+            _btnRename.Enabled = sel != null;
+            _btnForget.Enabled = sel != null && !sel.IsConnected;
         }
 
         private void BtnForget_Click(object sender, EventArgs e)
@@ -1176,146 +1665,64 @@ namespace MonitorToggle
             UpdateStatus("Removed offline monitor: " + sel.FriendlyName);
         }
 
-        private void ExecuteApplySelectedPreset()
-        {
-            DisplayPreset sel = GetSelectedPreset();
-            if (sel == null) return;
-            ExecuteApplyPreset(sel);
-        }
-
-        private void ExecuteApplyPreset(DisplayPreset preset)
-        {
-            DisplayActionResult res = DisplayManager.ApplyPreset(_config, preset);
-            RefreshMonitors(false);
-            NotifyActionResult(res);
-        }
-
-        private void ExecuteCyclePreset()
-        {
-            DisplayActionResult res = DisplayManager.CyclePreset(_config);
-            RefreshMonitors(false);
-            NotifyActionResult(res);
-        }
-
-        private void ExecuteToggleSelected()
-        {
-            DisplayActionResult res = DisplayManager.ToggleMonitors(_config, _config.SelectedMonitorIds);
-            RefreshMonitors(false);
-            NotifyActionResult(res);
-        }
-
-        private void ExecuteSingleAction(bool turnOn)
+        private void ExecuteApplySelectedPreset() { DisplayPreset p = GetSelectedPreset(); if (p != null) ExecuteApplyPreset(p); }
+        private void ExecuteApplyPreset(DisplayPreset p) { DisplayActionResult r = DisplayManager.ApplyPreset(_config, p); RefreshMonitors(false); NotifyActionResult(r); }
+        private void ExecuteCyclePreset() { DisplayActionResult r = DisplayManager.CyclePreset(_config); RefreshMonitors(false); NotifyActionResult(r); }
+        private void ExecuteToggleSelected() { DisplayActionResult r = DisplayManager.ToggleMonitors(_config, _config.SelectedMonitorIds); RefreshMonitors(false); NotifyActionResult(r); }
+        private void ExecuteSingleAction(bool on)
         {
             MonitorInfo sel = GetHighlightedMonitor();
-            IList<string> ids = (sel != null) ? (IList<string>)new string[] { sel.StableId } : _config.SelectedMonitorIds;
-            ExecuteEnableList(ids, turnOn);
+            ExecuteEnableList(sel != null ? (IList<string>)new string[] { sel.StableId } : _config.SelectedMonitorIds, on);
+        }
+        private void ExecuteEnableList(IList<string> ids, bool on) { DisplayActionResult r = DisplayManager.SetMonitorsEnabled(_config, ids, on); RefreshMonitors(false); NotifyActionResult(r); }
+        private void NotifyActionResult(DisplayActionResult r)
+        {
+            UpdateStatus(r.Message);
+            if (_config.ShowNotifications) ShowBalloon(r.Success ? ToolTipIcon.Info : ToolTipIcon.Warning, "Keystone", r.Message);
         }
 
-        private void ExecuteEnableList(IList<string> ids, bool turnOn)
+        // ==================== HOTKEYS ====================
+        private void StartRecording(RecordTarget t)
         {
-            DisplayActionResult res = DisplayManager.SetMonitorsEnabled(_config, ids, turnOn);
-            RefreshMonitors(false);
-            NotifyActionResult(res);
-        }
-
-        private void NotifyActionResult(DisplayActionResult res)
-        {
-            UpdateStatus(res.Message);
-            if (_config.ShowNotifications)
-            {
-                ShowBalloon(res.Success ? ToolTipIcon.Info : ToolTipIcon.Warning, "MonitorToggle", res.Message);
-            }
-        }
-
-        private void StartRecording(RecordTarget target)
-        {
-            _recordTarget = target;
+            _recordTarget = t;
             UnregisterAllHotkeys();
-
-            if (target == RecordTarget.Cycle)
-            {
-                _btnSetCycleHotkey.Text = "Cancel (Esc)";
-                _lblCycleHotkeyValue.Text = "Press a key...";
-                _lblCycleHotkeyValue.BackColor = Color.FromArgb(219, 234, 254);
-            }
-            else if (target == RecordTarget.QuickToggle)
-            {
-                _btnSetQuickHotkey.Text = "Cancel (Esc)";
-                _lblQuickHotkeyValue.Text = "Press a key...";
-                _lblQuickHotkeyValue.BackColor = Color.FromArgb(219, 234, 254);
-            }
+            if (t == RecordTarget.Cycle) { _btnSetCycleHotkey.Text = "Cancel (Esc)"; _lblCycleHotkeyValue.Text = "Press a key..."; }
+            else if (t == RecordTarget.QuickToggle) { _btnSetQuickHotkey.Text = "Cancel (Esc)"; _lblQuickHotkeyValue.Text = "Press a key..."; }
             Focus();
         }
 
-        private void StopRecording(bool showFeedback)
+        private void StopRecording(bool feedback)
         {
             _recordTarget = RecordTarget.None;
             _btnSetCycleHotkey.Text = "Set Cycle Key";
-            _lblCycleHotkeyValue.BackColor = Color.FromArgb(241, 245, 249);
             _lblCycleHotkeyValue.Text = AppConfig.FormatHotkey(_config.CycleHotkeyModifiers, _config.CycleHotkeyVirtualKey);
-
             _btnSetQuickHotkey.Text = "Set Toggle Key";
-            _lblQuickHotkeyValue.BackColor = Color.FromArgb(241, 245, 249);
             _lblQuickHotkeyValue.Text = AppConfig.FormatHotkey(_config.HotkeyModifiers, _config.HotkeyVirtualKey);
-
-            RegisterAllHotkeys(showFeedback);
+            RegisterAllHotkeys(feedback);
         }
 
-        private void ClearHotkey(RecordTarget target)
+        private void ClearHotkey(RecordTarget t)
         {
-            if (target == RecordTarget.Cycle)
-            {
-                _config.CycleHotkeyModifiers = 0;
-                _config.CycleHotkeyVirtualKey = 0;
-            }
-            else if (target == RecordTarget.QuickToggle)
-            {
-                _config.HotkeyModifiers = 0;
-                _config.HotkeyVirtualKey = 0;
-            }
-            SaveConfigQuietly();
-            StopRecording(false);
-            RebuildTrayMenu();
-            UpdateStatus("Shortcut cleared.");
+            if (t == RecordTarget.Cycle) { _config.CycleHotkeyModifiers = 0; _config.CycleHotkeyVirtualKey = 0; }
+            else { _config.HotkeyModifiers = 0; _config.HotkeyVirtualKey = 0; }
+            SaveConfigQuietly(); StopRecording(false); RebuildTrayMenu(); UpdateStatus("Shortcut cleared.");
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
             if (_recordTarget != RecordTarget.None)
             {
-                Keys keyCode = keyData & Keys.KeyCode;
-                if (keyCode == Keys.Escape)
-                {
-                    StopRecording(false);
-                    UpdateStatus("Shortcut recording cancelled.");
-                    return true;
-                }
-
-                Label targetLabel = (_recordTarget == RecordTarget.Cycle) ? _lblCycleHotkeyValue : _lblQuickHotkeyValue;
-                if (AppConfig.IsModifierKey(keyCode))
-                {
-                    uint pendingMods = AppConfig.ReadCurrentModifiers(keyData);
-                    targetLabel.Text = AppConfig.FormatHotkey(pendingMods, 0).Replace("Not set", "...");
-                    return true;
-                }
-
+                Keys kc = keyData & Keys.KeyCode;
+                if (kc == Keys.Escape) { StopRecording(false); UpdateStatus("Shortcut recording cancelled."); return true; }
+                Label targetLbl = (_recordTarget == RecordTarget.Cycle) ? _lblCycleHotkeyValue : _lblQuickHotkeyValue;
+                if (AppConfig.IsModifierKey(kc)) { targetLbl.Text = AppConfig.FormatHotkey(AppConfig.ReadCurrentModifiers(keyData), 0).Replace("Not set", "..."); return true; }
                 uint mods = AppConfig.ReadCurrentModifiers(keyData);
-                if (AppConfig.IsPlainTypingKey(mods, keyCode))
+                if (AppConfig.IsPlainTypingKey(mods, kc))
                 {
-                    DialogResult choice = MessageBox.Show(
-                        this,
-                        "Binding '" + AppConfig.FormatVirtualKey(keyCode) + "' by itself will intercept that key while typing in other apps.\n\nUse it anyway?",
-                        "Confirm Single Key Shortcut",
-                        MessageBoxButtons.YesNo,
-                        MessageBoxIcon.Warning);
-                    if (choice != DialogResult.Yes)
-                    {
-                        targetLabel.Text = "Press a key...";
-                        return true;
-                    }
+                    if (MessageBox.Show(this, "Bind '" + AppConfig.FormatVirtualKey(kc) + "' alone? It will intercept typing.", "Confirm Single Key", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+                    { targetLbl.Text = "Press a key..."; return true; }
                 }
-
-                SaveRecordedKey(mods, (uint)keyCode);
+                SaveRecordedKey(mods, (uint)kc);
                 return true;
             }
             return base.ProcessCmdKey(ref msg, keyData);
@@ -1325,51 +1732,27 @@ namespace MonitorToggle
         {
             if (_recordTarget != RecordTarget.None && e.KeyCode == Keys.PrintScreen)
             {
-                uint mods = AppConfig.ReadCurrentModifiers(e.KeyData);
-                SaveRecordedKey(mods, (uint)Keys.PrintScreen);
+                SaveRecordedKey(AppConfig.ReadCurrentModifiers(e.KeyData), (uint)Keys.PrintScreen);
                 e.Handled = true;
             }
         }
 
         private void SaveRecordedKey(uint mods, uint vk)
         {
-            if (_recordTarget == RecordTarget.Cycle)
-            {
-                _config.CycleHotkeyModifiers = mods;
-                _config.CycleHotkeyVirtualKey = vk;
-            }
-            else if (_recordTarget == RecordTarget.QuickToggle)
-            {
-                _config.HotkeyModifiers = mods;
-                _config.HotkeyVirtualKey = vk;
-            }
-            SaveConfigQuietly();
-            StopRecording(true);
-            RebuildTrayMenu();
+            if (_recordTarget == RecordTarget.Cycle) { _config.CycleHotkeyModifiers = mods; _config.CycleHotkeyVirtualKey = vk; }
+            else { _config.HotkeyModifiers = mods; _config.HotkeyVirtualKey = vk; }
+            SaveConfigQuietly(); StopRecording(true); RebuildTrayMenu();
         }
 
-        private void RegisterAllHotkeys(bool showPopupOnError)
+        private void RegisterAllHotkeys(bool showPopup)
         {
             UnregisterAllHotkeys();
             if (!IsHandleCreated) return;
-
-            List<string> failures = new List<string>();
-            if (_config.CycleHotkeyVirtualKey != 0)
-            {
-                if (!TryRegister(HOTKEY_CYCLE_ID, _config.CycleHotkeyModifiers, _config.CycleHotkeyVirtualKey))
-                {
-                    failures.Add("Cycle (" + AppConfig.FormatHotkey(_config.CycleHotkeyModifiers, _config.CycleHotkeyVirtualKey) + ")");
-                }
-            }
-
-            if (_config.HotkeyVirtualKey != 0)
-            {
-                if (!TryRegister(HOTKEY_QUICK_TOGGLE_ID, _config.HotkeyModifiers, _config.HotkeyVirtualKey))
-                {
-                    failures.Add("Quick Toggle (" + AppConfig.FormatHotkey(_config.HotkeyModifiers, _config.HotkeyVirtualKey) + ")");
-                }
-            }
-
+            List<string> fail = new List<string>();
+            if (_config.CycleHotkeyVirtualKey != 0 && !TryRegister(HOTKEY_CYCLE_ID, _config.CycleHotkeyModifiers, _config.CycleHotkeyVirtualKey))
+                fail.Add("Cycle (" + AppConfig.FormatHotkey(_config.CycleHotkeyModifiers, _config.CycleHotkeyVirtualKey) + ")");
+            if (_config.HotkeyVirtualKey != 0 && !TryRegister(HOTKEY_QUICK_TOGGLE_ID, _config.HotkeyModifiers, _config.HotkeyVirtualKey))
+                fail.Add("Quick Toggle (" + AppConfig.FormatHotkey(_config.HotkeyModifiers, _config.HotkeyVirtualKey) + ")");
             if (_config.Presets != null)
             {
                 for (int i = 0; i < _config.Presets.Count; i++)
@@ -1377,136 +1760,65 @@ namespace MonitorToggle
                     DisplayPreset p = _config.Presets[i];
                     if (p.HotkeyVirtualKey == 0) continue;
                     int id = HOTKEY_PRESET_BASE_ID + i;
-                    if (TryRegister(id, p.HotkeyModifiers, p.HotkeyVirtualKey))
-                    {
-                        _hotkeyIdToPresetId[id] = p.Id;
-                    }
-                    else
-                    {
-                        failures.Add(p.Name + " (" + AppConfig.FormatHotkey(p.HotkeyModifiers, p.HotkeyVirtualKey) + ")");
-                    }
+                    if (TryRegister(id, p.HotkeyModifiers, p.HotkeyVirtualKey)) _hotkeyIdToPresetId[id] = p.Id;
+                    else fail.Add(p.Name);
                 }
             }
-
-            if (failures.Count > 0)
+            if (fail.Count > 0)
             {
-                string msg = "Shortcut unavailable: " + string.Join(", ", failures.ToArray());
-                UpdateStatus(msg);
-                if (showPopupOnError)
-                {
-                    MessageBox.Show(this, msg + "\n\nPick a different key (already used or reserved).", "Shortcut Unavailable", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }
+                string m = "Shortcut unavailable: " + string.Join(", ", fail.ToArray());
+                UpdateStatus(m);
+                if (showPopup) MessageBox.Show(this, m, "Shortcut Unavailable", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
-            else
-            {
-                UpdateDefaultStatusText();
-            }
+            else UpdateDefaultStatusText();
         }
 
-        private bool TryRegister(int id, uint mods, uint vk)
-        {
-            bool ok = RegisterHotKey(Handle, id, mods | MOD_NOREPEAT, vk);
-            if (ok) _registeredHotkeyIds.Add(id);
-            return ok;
-        }
-
+        private bool TryRegister(int id, uint mods, uint vk) { bool ok = RegisterHotKey(Handle, id, mods | MOD_NOREPEAT, vk); if (ok) _registeredHotkeyIds.Add(id); return ok; }
         private void UnregisterAllHotkeys()
         {
-            if (IsHandleCreated)
-            {
-                for (int i = 0; i < _registeredHotkeyIds.Count; i++)
-                {
-                    UnregisterHotKey(Handle, _registeredHotkeyIds[i]);
-                }
-            }
-            _registeredHotkeyIds.Clear();
-            _hotkeyIdToPresetId.Clear();
+            if (IsHandleCreated) for (int i = 0; i < _registeredHotkeyIds.Count; i++) UnregisterHotKey(Handle, _registeredHotkeyIds[i]);
+            _registeredHotkeyIds.Clear(); _hotkeyIdToPresetId.Clear();
         }
 
         private void ChkStartWithWindows_CheckedChanged(object sender, EventArgs e)
         {
             bool ok = AppConfig.SetStartWithWindows(_chkStartWithWindows.Checked, Application.ExecutablePath);
-            if (!ok)
-            {
-                UpdateStatus("Could not update Windows startup entry.");
-            }
-            else
-            {
-                UpdateStatus(_chkStartWithWindows.Checked ? "Added to Windows startup." : "Removed from Windows startup.");
-            }
+            UpdateStatus(ok ? (_chkStartWithWindows.Checked ? "Added Keystone to Windows startup." : "Removed Keystone from Windows startup.") : "Could not update Windows startup entry.");
         }
 
         private void UpdateDefaultStatusText()
         {
-            int regCount = _registeredHotkeyIds.Count;
-            int presetCount = (_config.Presets != null) ? _config.Presets.Count : 0;
-            if (regCount > 0)
-            {
-                UpdateStatus("Ready \u00B7 " + regCount + " shortcut" + (regCount == 1 ? "" : "s") + " active \u00B7 " + presetCount + " preset" + (presetCount == 1 ? "" : "s"));
-            }
-            else if (presetCount > 0)
-            {
-                UpdateStatus(presetCount + " preset" + (presetCount == 1 ? "" : "s") + " saved. Assign a Cycle or preset shortcut.");
-            }
-            else
-            {
-                UpdateStatus("Create a preset or check displays in tab 2 to get started.");
-            }
+            int hc = _registeredHotkeyIds.Count;
+            int pc = _config.Presets != null ? _config.Presets.Count : 0;
+            int ec = _config.HyperKeyExcludedApps != null ? _config.HyperKeyExcludedApps.Count : 0;
+            UpdateStatus("Ready  \u00B7  Hyper: " + (_config.HyperKeyEnabled ? _config.FormatHyperChord() : "Off") + " (" + ec + " excl.)  \u00B7  " + pc + " preset" + (pc == 1 ? "" : "s") + "  \u00B7  " + hc + " hotkey" + (hc == 1 ? "" : "s"));
         }
 
-        private void UpdateStatus(string text)
-        {
-            if (_lblStatus != null) _lblStatus.Text = text ?? "";
-        }
-
-        private void ShowBalloon(ToolTipIcon icon, string title, string text)
-        {
-            if (_trayIcon == null) return;
-            _trayIcon.BalloonTipIcon = icon;
-            _trayIcon.BalloonTipTitle = title;
-            _trayIcon.BalloonTipText = string.IsNullOrEmpty(text) ? "Done." : text;
-            _trayIcon.ShowBalloonTip(2000);
-        }
-
-        private void SaveConfigQuietly()
-        {
-            try { _config.Save(); } catch { }
-        }
+        private void UpdateStatus(string text) { if (_lblStatus != null) _lblStatus.Text = text ?? ""; }
+        private void ShowBalloon(ToolTipIcon icon, string title, string text) { if (_trayIcon != null) _trayIcon.ShowBalloonTip(2000, title, string.IsNullOrEmpty(text) ? "Done." : text, icon); }
+        private void SaveConfigQuietly() { try { _config.Save(); } catch { } }
 
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == WM_HOTKEY)
             {
                 int id = m.WParam.ToInt32();
-                if (id == HOTKEY_CYCLE_ID)
-                {
-                    ExecuteCyclePreset();
-                    return;
-                }
-                if (id == HOTKEY_QUICK_TOGGLE_ID)
-                {
-                    ExecuteToggleSelected();
-                    return;
-                }
-                string presetId;
-                if (_hotkeyIdToPresetId.TryGetValue(id, out presetId))
-                {
-                    DisplayPreset p = _config.FindPresetById(presetId);
-                    if (p != null) ExecuteApplyPreset(p);
-                    return;
-                }
+                if (id == HOTKEY_CYCLE_ID) { ExecuteCyclePreset(); return; }
+                if (id == HOTKEY_QUICK_TOGGLE_ID) { ExecuteToggleSelected(); return; }
+                string pid;
+                if (_hotkeyIdToPresetId.TryGetValue(id, out pid)) { DisplayPreset p = _config.FindPresetById(pid); if (p != null) ExecuteApplyPreset(p); return; }
             }
-            if (m.Msg == WM_DISPLAYCHANGE)
+            if (m.Msg == WM_DISPLAYCHANGE && _displayRefreshTimer != null) { _displayRefreshTimer.Stop(); _displayRefreshTimer.Start(); }
+            if (_showSettingsMessage != 0 && m.Msg == (int)_showSettingsMessage) { ShowSettingsWindow(); return; }
+            if (_hyperToggleMessage != 0 && m.Msg == (int)_hyperToggleMessage)
             {
-                if (_displayRefreshTimer != null)
-                {
-                    _displayRefreshTimer.Stop();
-                    _displayRefreshTimer.Start();
-                }
-            }
-            if (_showSettingsMessage != 0 && m.Msg == (int)_showSettingsMessage)
-            {
-                ShowSettingsWindow();
+                _config.HyperKeyEnabled = m.WParam.ToInt32() != 0;
+                _suppressHyperUi = true;
+                if (_chkHyperEnabled != null) _chkHyperEnabled.Checked = _config.HyperKeyEnabled;
+                _suppressHyperUi = false;
+                if (_hyperEngine != null) _hyperEngine.SyncWithConfig();
+                UpdateHyperStatusUi();
+                RebuildTrayMenu();
                 return;
             }
             base.WndProc(ref m);

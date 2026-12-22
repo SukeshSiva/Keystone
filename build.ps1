@@ -7,18 +7,28 @@ if (-not (Test-Path $csc)) {
     throw "csc.exe not found at $csc"
 }
 
-$outExe = Join-Path $scriptDir 'MonitorToggle.exe'
+$outExe = Join-Path $scriptDir 'Keystone.exe'
+$iconPath = Join-Path $scriptDir 'assets\keystone.ico'
 $sources = @(
+    (Join-Path $scriptDir 'Theme.cs'),
     (Join-Path $scriptDir 'AppConfig.cs'),
     (Join-Path $scriptDir 'DisplayManager.cs'),
+    (Join-Path $scriptDir 'HyperKeyEngine.cs'),
     (Join-Path $scriptDir 'PresetEditorForm.cs'),
+    (Join-Path $scriptDir 'ExclusionPickerForm.cs'),
     (Join-Path $scriptDir 'MainForm.cs'),
     (Join-Path $scriptDir 'Program.cs')
 )
 $manifest = Join-Path $scriptDir 'app.manifest'
 
+$extra = @()
+if (Test-Path $iconPath) {
+    $extra += "/win32icon:$iconPath"
+}
+
 & $csc /nologo /target:winexe /optimize+ /platform:anycpu `
     /win32manifest:$manifest `
+    @extra `
     /out:$outExe `
     /r:System.dll `
     /r:System.Core.dll `
