@@ -24,7 +24,7 @@ namespace MonitorToggle
         private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
         private enum RecordTarget { None, Cycle, QuickToggle }
-        private enum PageId { HyperKey, Presets, Displays, Settings }
+        private enum PageId { HyperKey, Displays, Settings }
 
         private class StartupPresetItem
         {
@@ -55,13 +55,11 @@ namespace MonitorToggle
 
         // Navigation & pages
         private SidebarNavButton _navHyper;
-        private SidebarNavButton _navPresets;
         private SidebarNavButton _navDisplays;
         private SidebarNavButton _navSettings;
         private PillBadge _sideHyperPill;
         private Panel _pageHost;
         private Panel _pageHyper;
-        private Panel _pagePresets;
         private Panel _pageDisplays;
         private Panel _pageSettings;
         private PageId _activePage = PageId.HyperKey;
@@ -182,8 +180,8 @@ namespace MonitorToggle
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.None;
             MinimumSize = new Size(S(880), S(620));
-            int defW = Math.Max(S(980), _config.WindowWidth);
-            int defH = Math.Max(S(680), _config.WindowHeight);
+            int defW = Math.Max(S(1000), _config.WindowWidth);
+            int defH = Math.Max(S(720), _config.WindowHeight);
             Size = new Size(defW, defH);
             KeyPreview = true;
             DoubleBuffered = true;
@@ -221,12 +219,10 @@ namespace MonitorToggle
             right.Controls.Add(_pageHost, 0, 0);
 
             _pageHyper = BuildHyperKeyPage();
-            _pagePresets = BuildPresetsPage();
             _pageDisplays = BuildDisplaysPage();
             _pageSettings = BuildSettingsPage();
 
             _pageHost.Controls.Add(_pageHyper);
-            _pageHost.Controls.Add(_pagePresets);
             _pageHost.Controls.Add(_pageDisplays);
             _pageHost.Controls.Add(_pageSettings);
 
@@ -302,12 +298,10 @@ namespace MonitorToggle
             navWrap.Padding = P(0, 6, 0, 0);
 
             _navHyper = CreateNavButton("Hyper Key", "\u2328", PageId.HyperKey, S(0));
-            _navPresets = CreateNavButton("Presets", "\u2726", PageId.Presets, S(44));
-            _navDisplays = CreateNavButton("Displays", "\u25A3", PageId.Displays, S(88));
-            _navSettings = CreateNavButton("Settings", "\u2699", PageId.Settings, S(132));
+            _navDisplays = CreateNavButton("Displays", "\u25A3", PageId.Displays, S(44));
+            _navSettings = CreateNavButton("Settings", "\u2699", PageId.Settings, S(88));
 
             navWrap.Controls.Add(_navHyper);
-            navWrap.Controls.Add(_navPresets);
             navWrap.Controls.Add(_navDisplays);
             navWrap.Controls.Add(_navSettings);
 
@@ -384,18 +378,15 @@ namespace MonitorToggle
         {
             _activePage = page;
             _pageHyper.Visible = (page == PageId.HyperKey);
-            _pagePresets.Visible = (page == PageId.Presets);
             _pageDisplays.Visible = (page == PageId.Displays);
             _pageSettings.Visible = (page == PageId.Settings);
 
             _navHyper.Active = (page == PageId.HyperKey);
-            _navPresets.Active = (page == PageId.Presets);
             _navDisplays.Active = (page == PageId.Displays);
             _navSettings.Active = (page == PageId.Settings);
 
             if (page == PageId.HyperKey) UpdateHyperStatusUi();
-            if (page == PageId.Presets) ResizePresetColumns();
-            if (page == PageId.Displays) ResizeMonitorColumns();
+            if (page == PageId.Displays) { ResizePresetColumns(); ResizeMonitorColumns(); }
         }
 
         private Panel CreatePageShell(string title, string subtitle, out TableLayoutPanel body)
@@ -908,21 +899,33 @@ namespace MonitorToggle
             }
         }
 
-        // ==================== PAGE 2: PRESETS ====================
-        private Panel BuildPresetsPage()
+        // ==================== PAGE 2: DISPLAYS & PRESETS (UNIFIED) ====================
+        private Panel BuildDisplaysPage()
         {
             TableLayoutPanel body;
-            Panel page = CreatePageShell("Display Presets", "Save multi-monitor layouts and switch between desk and TV setups in one key.", out body);
+            Panel page = CreatePageShell("Displays", "Manage saved multi-monitor presets, rename screens, and bind quick-switch keys.", out body);
             body.RowCount = 2;
-            body.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-            body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            body.RowStyles.Add(new RowStyle(SizeType.Percent, 48f));
+            body.RowStyles.Add(new RowStyle(SizeType.Percent, 52f));
 
-            RoundedCardPanel cardList = new RoundedCardPanel { Dock = DockStyle.Fill, Padding = new Padding(18, 16, 18, 16), Margin = new Padding(0, 0, 0, 14) };
-            TableLayoutPanel lg = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
-            lg.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-            lg.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            // ---- Top Card: Presets + Cycle Shortcut ----
+            RoundedCardPanel cardPresets = new RoundedCardPanel { Dock = DockStyle.Fill, Padding = P(18, 14, 18, 12), Margin = P(0, 0, 0, 12) };
+            TableLayoutPanel pg = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
+            pg.RowStyles.Add(new RowStyle(SizeType.Absolute, S(28)));
+            pg.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            pg.RowStyles.Add(new RowStyle(SizeType.Absolute, S(44)));
+            pg.RowStyles.Add(new RowStyle(SizeType.Absolute, S(40)));
 
-            RoundedCardPanel lw = new RoundedCardPanel { FillColor = Theme.InputBg, CornerRadius = 8f, Dock = DockStyle.Fill, Padding = new Padding(1) };
+            FlowLayoutPanel pHdr = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Margin = Padding.Empty };
+            Label pTitle = Theme.CreateLabel("Presets", Theme.FontCardTitle, Theme.TextPrimary);
+            pTitle.Margin = P(0, 0, 12, 0);
+            Label pSub = Theme.CreateLabel("Save desk/TV setups and cycle them with one shortcut.", Theme.FontSmall, Theme.TextMuted);
+            pSub.Margin = P(0, 2, 0, 0);
+            pHdr.Controls.Add(pTitle);
+            pHdr.Controls.Add(pSub);
+            pg.Controls.Add(pHdr, 0, 0);
+
+            RoundedCardPanel plw = new RoundedCardPanel { FillColor = Theme.InputBg, CornerRadius = 8f, Dock = DockStyle.Fill, Padding = new Padding(1), Margin = P(0, 2, 0, 0) };
             _presetList = CreateDarkListView();
             _presetList.Columns.Add("Preset", 140);
             _presetList.Columns.Add("Displays", 240);
@@ -931,76 +934,77 @@ namespace MonitorToggle
             _presetList.SelectedIndexChanged += delegate { UpdatePresetButtons(); };
             _presetList.DoubleClick += delegate { ExecuteApplySelectedPreset(); };
             _presetList.Resize += delegate { ResizePresetColumns(); };
-            lw.Controls.Add(_presetList);
-            lg.Controls.Add(lw, 0, 0);
+            plw.Controls.Add(_presetList);
+            pg.Controls.Add(plw, 0, 1);
 
-            FlowLayoutPanel btns = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 12, 0, 0) };
+            FlowLayoutPanel pBtns = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Padding = P(0, 10, 0, 0), Margin = Padding.Empty };
             _btnApplyPreset = Theme.CreateButton("Apply", true);
-            _btnApplyPreset.Margin = new Padding(0, 0, 8, 0);
+            _btnApplyPreset.Height = S(31);
+            _btnApplyPreset.Margin = P(0, 0, 8, 0);
             _btnApplyPreset.Click += delegate { ExecuteApplySelectedPreset(); };
             Button btnNew = Theme.CreateButton("New Preset", false);
-            btnNew.Margin = new Padding(0, 0, 8, 0);
+            btnNew.Height = S(31);
+            btnNew.Margin = P(0, 0, 8, 0);
             btnNew.Click += delegate { OpenPresetEditor(null); };
             _btnEditPreset = Theme.CreateButton("Edit", false);
-            _btnEditPreset.Margin = new Padding(0, 0, 8, 0);
+            _btnEditPreset.Height = S(31);
+            _btnEditPreset.Margin = P(0, 0, 8, 0);
             _btnEditPreset.Click += delegate { DisplayPreset s = GetSelectedPreset(); if (s != null) OpenPresetEditor(s); };
             Button btnSaveCur = Theme.CreateButton("Save Current", false);
-            btnSaveCur.Margin = new Padding(0, 0, 8, 0);
+            btnSaveCur.Height = S(31);
+            btnSaveCur.Margin = P(0, 0, 8, 0);
             btnSaveCur.Click += BtnSaveCurrentPreset_Click;
             _btnDeletePreset = Theme.CreateButton("Delete", false, true);
+            _btnDeletePreset.Height = S(31);
             _btnDeletePreset.Click += BtnDeletePreset_Click;
-            btns.Controls.AddRange(new Control[] { _btnApplyPreset, btnNew, _btnEditPreset, btnSaveCur, _btnDeletePreset });
-            lg.Controls.Add(btns, 0, 1);
+            pBtns.Controls.AddRange(new Control[] { _btnApplyPreset, btnNew, _btnEditPreset, btnSaveCur, _btnDeletePreset });
+            pg.Controls.Add(pBtns, 0, 2);
 
-            cardList.Controls.Add(lg);
-            body.Controls.Add(cardList, 0, 0);
-
-            RoundedCardPanel cardCycle = new RoundedCardPanel { Dock = DockStyle.Top, Height = S(104), Padding = P(20, 14, 20, 14) };
-            TableLayoutPanel cg = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 2 };
-            cg.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            cg.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            cg.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            cg.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            cg.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-
-            Label lblC = Theme.CreateLabel("Cycle Presets Shortcut", Theme.FontCardTitle, Theme.TextPrimary);
-            cg.SetColumnSpan(lblC, 3);
-            cg.Controls.Add(lblC, 0, 0);
-
-            _lblCycleHotkeyValue = new Label { Dock = DockStyle.Fill, Margin = new Padding(0, 10, 10, 4), BackColor = Theme.InputBg, ForeColor = Theme.Cyan, Font = Theme.FontBodyBold, TextAlign = ContentAlignment.MiddleCenter };
+            TableLayoutPanel cRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, Margin = Padding.Empty, Padding = P(0, 4, 0, 0) };
+            cRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            cRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(160)));
+            cRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            cRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            Label lblCL = Theme.CreateLabel("Cycle shortcut:", Theme.FontSmall, Theme.TextSecondary);
+            lblCL.Anchor = AnchorStyles.Left;
+            lblCL.Margin = P(0, 0, 10, 0);
+            cRow.Controls.Add(lblCL, 0, 0);
+            _lblCycleHotkeyValue = new Label { Dock = DockStyle.Fill, BackColor = Theme.InputBg, ForeColor = Theme.Cyan, Font = Theme.FontPill, TextAlign = ContentAlignment.MiddleCenter, Margin = P(0, 2, 8, 2) };
             _lblCycleHotkeyValue.Text = AppConfig.FormatHotkey(_config.CycleHotkeyModifiers, _config.CycleHotkeyVirtualKey);
-            cg.Controls.Add(_lblCycleHotkeyValue, 0, 1);
-
-            _btnSetCycleHotkey = Theme.CreateButton("Set Cycle Key", true);
-            _btnSetCycleHotkey.Margin = new Padding(0, 10, 8, 4);
+            cRow.Controls.Add(_lblCycleHotkeyValue, 1, 0);
+            _btnSetCycleHotkey = Theme.CreateButton("Set", false);
+            _btnSetCycleHotkey.Height = S(29);
+            _btnSetCycleHotkey.Margin = P(0, 2, 6, 2);
             _btnSetCycleHotkey.Click += delegate { if (_recordTarget == RecordTarget.Cycle) StopRecording(false); else StartRecording(RecordTarget.Cycle); };
-            cg.Controls.Add(_btnSetCycleHotkey, 1, 1);
-
+            cRow.Controls.Add(_btnSetCycleHotkey, 2, 0);
             Button btnClearC = Theme.CreateButton("Clear", false);
-            btnClearC.Margin = new Padding(0, 10, 0, 4);
+            btnClearC.Height = S(29);
+            btnClearC.Margin = P(0, 2, 0, 2);
             btnClearC.Click += delegate { ClearHotkey(RecordTarget.Cycle); };
-            cg.Controls.Add(btnClearC, 2, 1);
+            cRow.Controls.Add(btnClearC, 3, 0);
+            pg.Controls.Add(cRow, 0, 3);
 
-            cardCycle.Controls.Add(cg);
-            body.Controls.Add(cardCycle, 0, 1);
-            return page;
-        }
+            cardPresets.Controls.Add(pg);
+            body.Controls.Add(cardPresets, 0, 0);
 
-        // ==================== PAGE 3: DISPLAYS ====================
-        private Panel BuildDisplaysPage()
-        {
-            TableLayoutPanel body;
-            Panel page = CreatePageShell("Displays && Quick Toggle", "Label monitors (e.g. \"Gaming TV\") and toggle checked screens together.", out body);
-            body.RowCount = 2;
-            body.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-            body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            // ---- Bottom Card: Connected Displays + Quick Toggle Shortcut ----
+            RoundedCardPanel cardMons = new RoundedCardPanel { Dock = DockStyle.Fill, Padding = P(18, 14, 18, 12) };
+            TableLayoutPanel mg = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
+            mg.RowStyles.Add(new RowStyle(SizeType.Absolute, S(28)));
+            mg.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            mg.RowStyles.Add(new RowStyle(SizeType.Absolute, S(44)));
+            mg.RowStyles.Add(new RowStyle(SizeType.Absolute, S(40)));
 
-            RoundedCardPanel cardList = new RoundedCardPanel { Dock = DockStyle.Fill, Padding = new Padding(18, 16, 18, 16), Margin = new Padding(0, 0, 0, 14) };
-            TableLayoutPanel lg = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
-            lg.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-            lg.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            FlowLayoutPanel mHdr = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Margin = Padding.Empty };
+            Label mTitle = Theme.CreateLabel("Monitors && Quick Toggle", Theme.FontCardTitle, Theme.TextPrimary);
+            mTitle.Margin = P(0, 0, 12, 0);
+            Label mSub = Theme.CreateLabel("Check displays to toggle together, or rename (e.g. \"Gaming TV\").", Theme.FontSmall, Theme.TextMuted);
+            mSub.Margin = P(0, 2, 0, 0);
+            mHdr.Controls.Add(mTitle);
+            mHdr.Controls.Add(mSub);
+            mg.Controls.Add(mHdr, 0, 0);
 
-            RoundedCardPanel lw = new RoundedCardPanel { FillColor = Theme.InputBg, CornerRadius = 8f, Dock = DockStyle.Fill, Padding = new Padding(1) };
+            RoundedCardPanel mlw = new RoundedCardPanel { FillColor = Theme.InputBg, CornerRadius = 8f, Dock = DockStyle.Fill, Padding = new Padding(1), Margin = P(0, 2, 0, 0) };
             _monitorList = CreateDarkListView();
             _monitorList.CheckBoxes = true;
             _monitorList.Columns.Add("Display", 230);
@@ -1009,62 +1013,64 @@ namespace MonitorToggle
             _monitorList.ItemChecked += MonitorList_ItemChecked;
             _monitorList.SelectedIndexChanged += delegate { UpdateMonitorActionButtons(); };
             _monitorList.Resize += delegate { ResizeMonitorColumns(); };
-            lw.Controls.Add(_monitorList);
-            lg.Controls.Add(lw, 0, 0);
+            mlw.Controls.Add(_monitorList);
+            mg.Controls.Add(mlw, 0, 1);
 
-            FlowLayoutPanel btns = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 12, 0, 0) };
+            FlowLayoutPanel mBtns = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Padding = P(0, 10, 0, 0), Margin = Padding.Empty };
             _btnToggleSelected = Theme.CreateButton("Toggle Checked", true);
-            _btnToggleSelected.Margin = new Padding(0, 0, 8, 0);
+            _btnToggleSelected.Height = S(31);
+            _btnToggleSelected.Margin = P(0, 0, 8, 0);
             _btnToggleSelected.Click += delegate { ExecuteToggleSelected(); };
             _btnTurnOn = Theme.CreateButton("ON", false);
-            _btnTurnOn.Margin = new Padding(0, 0, 6, 0);
+            _btnTurnOn.Height = S(31);
+            _btnTurnOn.Margin = P(0, 0, 6, 0);
             _btnTurnOn.Click += delegate { ExecuteSingleAction(true); };
             _btnTurnOff = Theme.CreateButton("OFF", false);
-            _btnTurnOff.Margin = new Padding(0, 0, 8, 0);
+            _btnTurnOff.Height = S(31);
+            _btnTurnOff.Margin = P(0, 0, 8, 0);
             _btnTurnOff.Click += delegate { ExecuteSingleAction(false); };
             _btnRename = Theme.CreateButton("Rename", false);
-            _btnRename.Margin = new Padding(0, 0, 8, 0);
+            _btnRename.Height = S(31);
+            _btnRename.Margin = P(0, 0, 8, 0);
             _btnRename.Click += BtnRename_Click;
             Button btnRefresh = Theme.CreateButton("Refresh", false);
-            btnRefresh.Margin = new Padding(0, 0, 8, 0);
+            btnRefresh.Height = S(31);
+            btnRefresh.Margin = P(0, 0, 8, 0);
             btnRefresh.Click += delegate { RefreshMonitors(true); UpdateStatus("Display list refreshed."); };
             _btnForget = Theme.CreateButton("Forget Offline", false, true);
+            _btnForget.Height = S(31);
             _btnForget.Enabled = false;
             _btnForget.Click += BtnForget_Click;
-            btns.Controls.AddRange(new Control[] { _btnToggleSelected, _btnTurnOn, _btnTurnOff, _btnRename, btnRefresh, _btnForget });
-            lg.Controls.Add(btns, 0, 1);
+            mBtns.Controls.AddRange(new Control[] { _btnToggleSelected, _btnTurnOn, _btnTurnOff, _btnRename, btnRefresh, _btnForget });
+            mg.Controls.Add(mBtns, 0, 2);
 
-            cardList.Controls.Add(lg);
-            body.Controls.Add(cardList, 0, 0);
-
-            RoundedCardPanel cardQuick = new RoundedCardPanel { Dock = DockStyle.Top, Height = S(104), Padding = P(20, 14, 20, 14) };
-            TableLayoutPanel qg = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 2 };
-            qg.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            qg.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            qg.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            qg.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            qg.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-
-            Label lblQ = Theme.CreateLabel("Quick Toggle Checked Shortcut", Theme.FontCardTitle, Theme.TextPrimary);
-            qg.SetColumnSpan(lblQ, 3);
-            qg.Controls.Add(lblQ, 0, 0);
-
-            _lblQuickHotkeyValue = new Label { Dock = DockStyle.Fill, Margin = new Padding(0, 10, 10, 4), BackColor = Theme.InputBg, ForeColor = Theme.Cyan, Font = Theme.FontBodyBold, TextAlign = ContentAlignment.MiddleCenter };
+            TableLayoutPanel qRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, Margin = Padding.Empty, Padding = P(0, 4, 0, 0) };
+            qRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            qRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(160)));
+            qRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            qRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            Label lblQL = Theme.CreateLabel("Toggle shortcut:", Theme.FontSmall, Theme.TextSecondary);
+            lblQL.Anchor = AnchorStyles.Left;
+            lblQL.Margin = P(0, 0, 10, 0);
+            qRow.Controls.Add(lblQL, 0, 0);
+            _lblQuickHotkeyValue = new Label { Dock = DockStyle.Fill, BackColor = Theme.InputBg, ForeColor = Theme.Cyan, Font = Theme.FontPill, TextAlign = ContentAlignment.MiddleCenter, Margin = P(0, 2, 8, 2) };
             _lblQuickHotkeyValue.Text = AppConfig.FormatHotkey(_config.HotkeyModifiers, _config.HotkeyVirtualKey);
-            qg.Controls.Add(_lblQuickHotkeyValue, 0, 1);
-
-            _btnSetQuickHotkey = Theme.CreateButton("Set Toggle Key", true);
-            _btnSetQuickHotkey.Margin = new Padding(0, 10, 8, 4);
+            qRow.Controls.Add(_lblQuickHotkeyValue, 1, 0);
+            _btnSetQuickHotkey = Theme.CreateButton("Set", false);
+            _btnSetQuickHotkey.Height = S(29);
+            _btnSetQuickHotkey.Margin = P(0, 2, 6, 2);
             _btnSetQuickHotkey.Click += delegate { if (_recordTarget == RecordTarget.QuickToggle) StopRecording(false); else StartRecording(RecordTarget.QuickToggle); };
-            qg.Controls.Add(_btnSetQuickHotkey, 1, 1);
-
+            qRow.Controls.Add(_btnSetQuickHotkey, 2, 0);
             Button btnClearQ = Theme.CreateButton("Clear", false);
-            btnClearQ.Margin = new Padding(0, 10, 0, 4);
+            btnClearQ.Height = S(29);
+            btnClearQ.Margin = P(0, 2, 0, 2);
             btnClearQ.Click += delegate { ClearHotkey(RecordTarget.QuickToggle); };
-            qg.Controls.Add(btnClearQ, 2, 1);
+            qRow.Controls.Add(btnClearQ, 3, 0);
+            mg.Controls.Add(qRow, 0, 3);
 
-            cardQuick.Controls.Add(qg);
-            body.Controls.Add(cardQuick, 0, 1);
+            cardMons.Controls.Add(mg);
+            body.Controls.Add(cardMons, 0, 1);
+
             return page;
         }
 
@@ -1203,11 +1209,12 @@ namespace MonitorToggle
         private void ResizePresetColumns()
         {
             if (_presetList == null || _presetList.Columns.Count < 4) return;
-            int w = _presetList.ClientSize.Width;
-            int c0 = Math.Max(120, (int)(w * 0.24));
-            int c2 = 64;
-            int c3 = 116;
-            int c1 = Math.Max(130, w - c0 - c2 - c3 - 4);
+            int w = _presetList.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - 2;
+            if (w < 300) w = _presetList.ClientSize.Width - 6;
+            int c0 = Math.Max(S(110), (int)(w * 0.25));
+            int c2 = S(60);
+            int c3 = S(115);
+            int c1 = Math.Max(S(120), w - c0 - c2 - c3);
             _presetList.Columns[0].Width = c0;
             _presetList.Columns[1].Width = c1;
             _presetList.Columns[2].Width = c2;
@@ -1217,10 +1224,11 @@ namespace MonitorToggle
         private void ResizeMonitorColumns()
         {
             if (_monitorList == null || _monitorList.Columns.Count < 3) return;
-            int w = _monitorList.ClientSize.Width;
-            int c2 = 96;
-            int c0 = Math.Max(180, (int)(w * 0.44));
-            int c1 = Math.Max(140, w - c0 - c2 - 4);
+            int w = _monitorList.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - 2;
+            if (w < 300) w = _monitorList.ClientSize.Width - 6;
+            int c2 = S(90);
+            int c0 = Math.Max(S(180), (int)(w * 0.45));
+            int c1 = Math.Max(S(140), w - c0 - c2);
             _monitorList.Columns[0].Width = c0;
             _monitorList.Columns[1].Width = c1;
             _monitorList.Columns[2].Width = c2;
@@ -1686,17 +1694,17 @@ namespace MonitorToggle
         {
             _recordTarget = t;
             UnregisterAllHotkeys();
-            if (t == RecordTarget.Cycle) { _btnSetCycleHotkey.Text = "Cancel (Esc)"; _lblCycleHotkeyValue.Text = "Press a key..."; }
-            else if (t == RecordTarget.QuickToggle) { _btnSetQuickHotkey.Text = "Cancel (Esc)"; _lblQuickHotkeyValue.Text = "Press a key..."; }
+            if (t == RecordTarget.Cycle) { _btnSetCycleHotkey.Text = "Esc"; _lblCycleHotkeyValue.Text = "Press key..."; }
+            else if (t == RecordTarget.QuickToggle) { _btnSetQuickHotkey.Text = "Esc"; _lblQuickHotkeyValue.Text = "Press key..."; }
             Focus();
         }
 
         private void StopRecording(bool feedback)
         {
             _recordTarget = RecordTarget.None;
-            _btnSetCycleHotkey.Text = "Set Cycle Key";
+            _btnSetCycleHotkey.Text = "Set";
             _lblCycleHotkeyValue.Text = AppConfig.FormatHotkey(_config.CycleHotkeyModifiers, _config.CycleHotkeyVirtualKey);
-            _btnSetQuickHotkey.Text = "Set Toggle Key";
+            _btnSetQuickHotkey.Text = "Set";
             _lblQuickHotkeyValue.Text = AppConfig.FormatHotkey(_config.HotkeyModifiers, _config.HotkeyVirtualKey);
             RegisterAllHotkeys(feedback);
         }
