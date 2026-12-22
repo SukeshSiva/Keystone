@@ -41,6 +41,7 @@ namespace MonitorToggle
             bool cliHyperOff = false;
             bool cliHyperToggle = false;
             string cliPreset = null;
+            string cliLaunch = null;
 
             if (args != null)
             {
@@ -65,6 +66,14 @@ namespace MonitorToggle
                     else if (raw.StartsWith("--preset=", StringComparison.OrdinalIgnoreCase))
                     {
                         cliPreset = raw.Substring("--preset=".Length);
+                    }
+                    else if (a == "--launch" && i + 1 < args.Length)
+                    {
+                        cliLaunch = args[++i];
+                    }
+                    else if (raw.StartsWith("--launch=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cliLaunch = raw.Substring("--launch=".Length);
                     }
                 }
             }
@@ -118,6 +127,23 @@ namespace MonitorToggle
                 DisplayActionResult res = DisplayManager.ApplyPreset(config, preset);
                 Console.WriteLine(res.Message);
                 Environment.ExitCode = res.Success ? 0 : 1;
+                return;
+            }
+
+            if (cliLaunch != null)
+            {
+                AttachConsole(-1);
+                AppShortcut item = config.FindAppShortcutByIdOrName(cliLaunch);
+                if (item == null)
+                {
+                    Console.WriteLine("App shortcut not found: " + cliLaunch);
+                    Environment.ExitCode = 1;
+                    return;
+                }
+                string msg;
+                bool ok = MainForm.ExecuteAppShortcut(item, out msg);
+                Console.WriteLine(msg);
+                Environment.ExitCode = ok ? 0 : 1;
                 return;
             }
 

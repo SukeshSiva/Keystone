@@ -13,9 +13,11 @@ namespace MonitorToggle
         private const int HOTKEY_CYCLE_ID = 0x5101;
         private const int HOTKEY_QUICK_TOGGLE_ID = 0x5102;
         private const int HOTKEY_PRESET_BASE_ID = 0x5200;
+        private const int HOTKEY_APP_BASE_ID = 0x5400;
         private const int WM_HOTKEY = 0x0312;
         private const int WM_DISPLAYCHANGE = 0x007E;
         private const uint MOD_NOREPEAT = 0x4000;
+        private const int SW_RESTORE = 9;
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
@@ -23,8 +25,29 @@ namespace MonitorToggle
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
         private enum RecordTarget { None, Cycle, QuickToggle }
-        private enum PageId { HyperKey, Displays, Settings }
+        private enum PageId { HyperKey, Displays, Apps, Settings }
 
         private class StartupPresetItem
         {
@@ -56,13 +79,22 @@ namespace MonitorToggle
         // Navigation & pages
         private SidebarNavButton _navHyper;
         private SidebarNavButton _navDisplays;
+        private SidebarNavButton _navApps;
         private SidebarNavButton _navSettings;
         private PillBadge _sideHyperPill;
         private Panel _pageHost;
         private Panel _pageHyper;
         private Panel _pageDisplays;
+        private Panel _pageApps;
         private Panel _pageSettings;
         private PageId _activePage = PageId.HyperKey;
+
+        // Apps Launcher controls
+        private ListView _appList;
+        private Button _btnAppLaunch;
+        private Button _btnAppEdit;
+        private Button _btnAppDelete;
+        private readonly Dictionary<int, string> _hotkeyIdToAppId = new Dictionary<int, string>();
 
         // Hyper Key controls
         private CheckBox _chkHyperEnabled;
@@ -220,10 +252,12 @@ namespace MonitorToggle
 
             _pageHyper = BuildHyperKeyPage();
             _pageDisplays = BuildDisplaysPage();
+            _pageApps = BuildAppsPage();
             _pageSettings = BuildSettingsPage();
 
             _pageHost.Controls.Add(_pageHyper);
             _pageHost.Controls.Add(_pageDisplays);
+            _pageHost.Controls.Add(_pageApps);
             _pageHost.Controls.Add(_pageSettings);
 
             Panel statusBar = new Panel();
@@ -299,10 +333,12 @@ namespace MonitorToggle
 
             _navHyper = CreateNavButton("Hyper Key", "\u2328", PageId.HyperKey, S(0));
             _navDisplays = CreateNavButton("Displays", "\u25A3", PageId.Displays, S(44));
-            _navSettings = CreateNavButton("Settings", "\u2699", PageId.Settings, S(88));
+            _navApps = CreateNavButton("Apps", "\u27A4", PageId.Apps, S(88));
+            _navSettings = CreateNavButton("Settings", "\u2699", PageId.Settings, S(132));
 
             navWrap.Controls.Add(_navHyper);
             navWrap.Controls.Add(_navDisplays);
+            navWrap.Controls.Add(_navApps);
             navWrap.Controls.Add(_navSettings);
 
             // Bottom area (fully docked TableLayoutPanel — zero edge clipping!)
@@ -379,14 +415,17 @@ namespace MonitorToggle
             _activePage = page;
             _pageHyper.Visible = (page == PageId.HyperKey);
             _pageDisplays.Visible = (page == PageId.Displays);
+            _pageApps.Visible = (page == PageId.Apps);
             _pageSettings.Visible = (page == PageId.Settings);
 
             _navHyper.Active = (page == PageId.HyperKey);
             _navDisplays.Active = (page == PageId.Displays);
+            _navApps.Active = (page == PageId.Apps);
             _navSettings.Active = (page == PageId.Settings);
 
             if (page == PageId.HyperKey) UpdateHyperStatusUi();
             if (page == PageId.Displays) { ResizePresetColumns(); ResizeMonitorColumns(); }
+            if (page == PageId.Apps) { ResizeAppColumns(); }
         }
 
         private Panel CreatePageShell(string title, string subtitle, out TableLayoutPanel body)
@@ -1074,6 +1113,245 @@ namespace MonitorToggle
             return page;
         }
 
+        // ==================== PAGE 3: APPS LAUNCHER ====================
+        private Panel BuildAppsPage()
+        {
+            TableLayoutPanel body;
+            Panel page = CreatePageShell("Apps", "Bind global shortcuts (including Hyper + key) to open or focus any app, folder, or URL.", out body);
+            body.RowCount = 1;
+            body.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+
+            RoundedCardPanel card = new RoundedCardPanel { Dock = DockStyle.Fill, Padding = P(18, 16, 18, 14) };
+            TableLayoutPanel ag = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
+            ag.RowStyles.Add(new RowStyle(SizeType.Absolute, S(28)));
+            ag.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            ag.RowStyles.Add(new RowStyle(SizeType.Absolute, S(46)));
+
+            FlowLayoutPanel hdr = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Margin = Padding.Empty };
+            Label t = Theme.CreateLabel("App Shortcuts", Theme.FontCardTitle, Theme.TextPrimary);
+            t.Margin = P(0, 0, 12, 0);
+            Label s = Theme.CreateLabel("Double-click to launch. Already open? Focuses its window instead of opening a duplicate.", Theme.FontSmall, Theme.TextMuted);
+            s.Margin = P(0, 2, 0, 0);
+            hdr.Controls.Add(t);
+            hdr.Controls.Add(s);
+            ag.Controls.Add(hdr, 0, 0);
+
+            RoundedCardPanel lw = new RoundedCardPanel { FillColor = Theme.InputBg, CornerRadius = 8f, Dock = DockStyle.Fill, Padding = new Padding(1), Margin = P(0, 2, 0, 0) };
+            _appList = CreateDarkListView();
+            _appList.Columns.Add("App", 160);
+            _appList.Columns.Add("Target", 290);
+            _appList.Columns.Add("Focus", 66);
+            _appList.Columns.Add("Shortcut", 160);
+            _appList.SelectedIndexChanged += delegate { UpdateAppButtons(); };
+            _appList.DoubleClick += delegate { LaunchSelectedApp(); };
+            _appList.Resize += delegate { ResizeAppColumns(); };
+            _appList.KeyDown += delegate(object snd, KeyEventArgs e) { if (e.KeyCode == Keys.Delete) DeleteSelectedApp(); };
+            lw.Controls.Add(_appList);
+            ag.Controls.Add(lw, 0, 1);
+
+            FlowLayoutPanel btns = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Padding = P(0, 12, 0, 0), Margin = Padding.Empty };
+            Button btnAdd = Theme.CreateButton("Add Shortcut", true);
+            btnAdd.Height = S(32);
+            btnAdd.Margin = P(0, 0, 8, 0);
+            btnAdd.Click += delegate { OpenAppShortcutEditor(null); };
+            _btnAppLaunch = Theme.CreateButton("Launch", false);
+            _btnAppLaunch.Height = S(32);
+            _btnAppLaunch.Margin = P(0, 0, 8, 0);
+            _btnAppLaunch.Click += delegate { LaunchSelectedApp(); };
+            _btnAppEdit = Theme.CreateButton("Edit", false);
+            _btnAppEdit.Height = S(32);
+            _btnAppEdit.Margin = P(0, 0, 8, 0);
+            _btnAppEdit.Click += delegate { AppShortcut sel = GetSelectedApp(); if (sel != null) OpenAppShortcutEditor(sel); };
+            _btnAppDelete = Theme.CreateButton("Delete", false, true);
+            _btnAppDelete.Height = S(32);
+            _btnAppDelete.Click += delegate { DeleteSelectedApp(); };
+            btns.Controls.AddRange(new Control[] { btnAdd, _btnAppLaunch, _btnAppEdit, _btnAppDelete });
+            ag.Controls.Add(btns, 0, 2);
+
+            card.Controls.Add(ag);
+            body.Controls.Add(card, 0, 0);
+
+            RefreshAppsList();
+            return page;
+        }
+
+        private void ResizeAppColumns()
+        {
+            if (_appList == null || _appList.Columns.Count < 4) return;
+            int w = _appList.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - 2;
+            if (w < 360) w = _appList.ClientSize.Width - 6;
+            int c0 = Math.Max(S(120), (int)(w * 0.22));
+            int c2 = S(62);
+            int c3 = Math.Max(S(130), (int)(w * 0.24));
+            int c1 = Math.Max(S(120), w - c0 - c2 - c3);
+            _appList.Columns[0].Width = c0;
+            _appList.Columns[1].Width = c1;
+            _appList.Columns[2].Width = c2;
+            _appList.Columns[3].Width = c3;
+        }
+
+        private void RefreshAppsList()
+        {
+            if (_appList == null) return;
+            AppShortcut prev = GetSelectedApp();
+            string prevId = prev != null ? prev.Id : null;
+            _appList.BeginUpdate();
+            _appList.Items.Clear();
+            if (_config.AppShortcuts != null)
+            {
+                for (int i = 0; i < _config.AppShortcuts.Count; i++)
+                {
+                    AppShortcut a = _config.AppShortcuts[i];
+                    ListViewItem it = new ListViewItem(a.Name) { Tag = a };
+                    it.SubItems.Add(a.Target);
+                    it.SubItems.Add(a.FocusIfRunning ? "Yes" : "No");
+                    it.SubItems.Add(a.HotkeyVirtualKey != 0 ? AppConfig.FormatHotkey(a.HotkeyModifiers, a.HotkeyVirtualKey) : "\u2014");
+                    it.ForeColor = a.HotkeyVirtualKey != 0 ? Theme.Cyan : Theme.TextSecondary;
+                    if (prevId != null && string.Equals(a.Id, prevId, StringComparison.OrdinalIgnoreCase)) it.Selected = true;
+                    _appList.Items.Add(it);
+                }
+            }
+            _appList.EndUpdate();
+            ResizeAppColumns();
+            UpdateAppButtons();
+        }
+
+        private AppShortcut GetSelectedApp() { return (_appList != null && _appList.SelectedItems.Count > 0) ? _appList.SelectedItems[0].Tag as AppShortcut : null; }
+        private void UpdateAppButtons()
+        {
+            bool h = GetSelectedApp() != null;
+            if (_btnAppLaunch != null) _btnAppLaunch.Enabled = h;
+            if (_btnAppEdit != null) _btnAppEdit.Enabled = h;
+            if (_btnAppDelete != null) _btnAppDelete.Enabled = h;
+        }
+
+        private void OpenAppShortcutEditor(AppShortcut existing)
+        {
+            UnregisterAllHotkeys();
+            try
+            {
+                using (AppShortcutEditorForm dlg = new AppShortcutEditorForm(existing))
+                {
+                    if (dlg.ShowDialog(this) == DialogResult.OK && dlg.Result != null)
+                    {
+                        _config.UpsertAppShortcut(dlg.Result);
+                        SaveConfigQuietly();
+                        RefreshAppsList();
+                        RebuildTrayMenu();
+                        UpdateStatus("Saved app shortcut: " + dlg.Result.Name);
+                    }
+                }
+            }
+            finally { RegisterAllHotkeys(true); }
+        }
+
+        private void DeleteSelectedApp()
+        {
+            AppShortcut sel = GetSelectedApp();
+            if (sel == null) return;
+            if (MessageBox.Show(this, "Delete shortcut for '" + sel.Name + "'?", "Confirm Delete", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            _config.DeleteAppShortcut(sel.Id);
+            SaveConfigQuietly();
+            RefreshAppsList();
+            RegisterAllHotkeys(false);
+            RebuildTrayMenu();
+            UpdateStatus("Deleted app shortcut: " + sel.Name);
+        }
+
+        private void LaunchSelectedApp()
+        {
+            AppShortcut sel = GetSelectedApp();
+            if (sel == null) return;
+            RunAppShortcutWithFeedback(sel);
+        }
+
+        private void RunAppShortcutWithFeedback(AppShortcut item)
+        {
+            string msg;
+            bool ok = ExecuteAppShortcut(item, out msg);
+            UpdateStatus(msg);
+            if (!ok) ShowBalloon(ToolTipIcon.Warning, "Keystone", msg);
+        }
+
+        public static bool ExecuteAppShortcut(AppShortcut item, out string message)
+        {
+            message = "";
+            if (item == null || string.IsNullOrWhiteSpace(item.Target))
+            {
+                message = "App shortcut target is empty.";
+                return false;
+            }
+
+            try
+            {
+                string target = item.Target.Trim();
+                // Smart Focus: if target is an .exe and FocusIfRunning is enabled, raise existing window!
+                if (item.FocusIfRunning && target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    string procStem = System.IO.Path.GetFileNameWithoutExtension(target);
+                    if (!string.IsNullOrEmpty(procStem))
+                    {
+                        Process[] procs = Process.GetProcessesByName(procStem);
+                        for (int i = 0; i < procs.Length; i++)
+                        {
+                            try
+                            {
+                                IntPtr hwnd = procs[i].MainWindowHandle;
+                                if (hwnd != IntPtr.Zero)
+                                {
+                                    ForceFocusWindow(hwnd);
+                                    message = "Focused " + item.Name + ".";
+                                    return true;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = target;
+                psi.UseShellExecute = true;
+                if (!string.IsNullOrWhiteSpace(item.Arguments)) psi.Arguments = item.Arguments.Trim();
+                try
+                {
+                    if (System.IO.File.Exists(target))
+                        psi.WorkingDirectory = System.IO.Path.GetDirectoryName(target);
+                }
+                catch { }
+                Process.Start(psi);
+                message = "Launched " + item.Name + ".";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                message = "Failed to open " + item.Name + ": " + ex.Message;
+                return false;
+            }
+        }
+
+        private static void ForceFocusWindow(IntPtr hwnd)
+        {
+            if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+            IntPtr fg = GetForegroundWindow();
+            uint dummy;
+            uint fgThread = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out dummy) : 0;
+            uint curThread = GetCurrentThreadId();
+            bool attached = false;
+            if (fgThread != 0 && fgThread != curThread)
+            {
+                attached = AttachThreadInput(curThread, fgThread, true);
+            }
+            try
+            {
+                SetForegroundWindow(hwnd);
+            }
+            finally
+            {
+                if (attached) AttachThreadInput(curThread, fgThread, false);
+            }
+        }
+
         // ==================== PAGE 4: SETTINGS ====================
         private Panel BuildSettingsPage()
         {
@@ -1128,7 +1406,7 @@ namespace MonitorToggle
             ig.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             ig.Controls.Add(Theme.CreateLabel("Config && Automation", Theme.FontCardTitle, Theme.TextPrimary), 0, 0);
-            Label lblPath = Theme.CreateLabel("Config:  " + AppConfig.GetConfigPath() + "\nCLI flags:  --tray  --preset \"Name\"  --cycle  --toggle  --hyper-on  --hyper-off  --hyper-toggle", Theme.FontSmall, Theme.TextSecondary);
+            Label lblPath = Theme.CreateLabel("Config:  " + AppConfig.GetConfigPath() + "\nCLI flags:  --tray  --preset \"Name\"  --cycle  --toggle  --launch \"App\"  --hyper-toggle", Theme.FontSmall, Theme.TextSecondary);
             lblPath.Margin = new Padding(0, 10, 0, 14);
             ig.Controls.Add(lblPath, 0, 1);
 
@@ -1335,6 +1613,22 @@ namespace MonitorToggle
             }
 
             _trayMenu.Items.Add(new ToolStripSeparator());
+
+            if (_config.AppShortcuts != null && _config.AppShortcuts.Count > 0)
+            {
+                ToolStripMenuItem appsRoot = MakeTrayItem("Launch Apps", null);
+                for (int i = 0; i < _config.AppShortcuts.Count; i++)
+                {
+                    AppShortcut a = _config.AppShortcuts[i];
+                    AppShortcut captured = a;
+                    ToolStripMenuItem ai = MakeTrayItem(a.Name, delegate { RunAppShortcutWithFeedback(captured); });
+                    if (a.HotkeyVirtualKey != 0) ai.ShortcutKeyDisplayString = AppConfig.FormatHotkey(a.HotkeyModifiers, a.HotkeyVirtualKey);
+                    appsRoot.DropDownItems.Add(ai);
+                }
+                _trayMenu.Items.Add(appsRoot);
+                _trayMenu.Items.Add(new ToolStripSeparator());
+            }
+
             _trayMenu.Items.Add(MakeTrayItem("Open Keystone...", delegate { ShowSettingsWindow(); }));
             _trayMenu.Items.Add(MakeTrayItem("Quit", delegate { QuitApp(); }));
         }
@@ -1346,6 +1640,7 @@ namespace MonitorToggle
             Theme.ApplyDarkScrollbars(_lstHyperExclusions);
             Theme.ApplyDarkScrollbars(_presetList);
             Theme.ApplyDarkScrollbars(_monitorList);
+            Theme.ApplyDarkScrollbars(_appList);
             Theme.SetPlaceholder(_txtManualExe, "e.g. cs2.exe or game executable...");
             RefreshMonitors(true);
             RefreshPresetsList();
@@ -1772,6 +2067,17 @@ namespace MonitorToggle
                     else fail.Add(p.Name);
                 }
             }
+            if (_config.AppShortcuts != null)
+            {
+                for (int i = 0; i < _config.AppShortcuts.Count; i++)
+                {
+                    AppShortcut a = _config.AppShortcuts[i];
+                    if (a.HotkeyVirtualKey == 0) continue;
+                    int id = HOTKEY_APP_BASE_ID + i;
+                    if (TryRegister(id, a.HotkeyModifiers, a.HotkeyVirtualKey)) _hotkeyIdToAppId[id] = a.Id;
+                    else fail.Add(a.Name + " (" + AppConfig.FormatHotkey(a.HotkeyModifiers, a.HotkeyVirtualKey) + ")");
+                }
+            }
             if (fail.Count > 0)
             {
                 string m = "Shortcut unavailable: " + string.Join(", ", fail.ToArray());
@@ -1785,7 +2091,7 @@ namespace MonitorToggle
         private void UnregisterAllHotkeys()
         {
             if (IsHandleCreated) for (int i = 0; i < _registeredHotkeyIds.Count; i++) UnregisterHotKey(Handle, _registeredHotkeyIds[i]);
-            _registeredHotkeyIds.Clear(); _hotkeyIdToPresetId.Clear();
+            _registeredHotkeyIds.Clear(); _hotkeyIdToPresetId.Clear(); _hotkeyIdToAppId.Clear();
         }
 
         private void ChkStartWithWindows_CheckedChanged(object sender, EventArgs e)
@@ -1799,7 +2105,8 @@ namespace MonitorToggle
             int hc = _registeredHotkeyIds.Count;
             int pc = _config.Presets != null ? _config.Presets.Count : 0;
             int ec = _config.HyperKeyExcludedApps != null ? _config.HyperKeyExcludedApps.Count : 0;
-            UpdateStatus("Ready  \u00B7  Hyper: " + (_config.HyperKeyEnabled ? _config.FormatHyperChord() : "Off") + " (" + ec + " excl.)  \u00B7  " + pc + " preset" + (pc == 1 ? "" : "s") + "  \u00B7  " + hc + " hotkey" + (hc == 1 ? "" : "s"));
+            int ac = _config.AppShortcuts != null ? _config.AppShortcuts.Count : 0;
+            UpdateStatus("Ready  \u00B7  Hyper: " + (_config.HyperKeyEnabled ? _config.FormatHyperChord() : "Off") + " (" + ec + " excl.)  \u00B7  " + pc + " preset" + (pc == 1 ? "" : "s") + "  \u00B7  " + ac + " app" + (ac == 1 ? "" : "s") + "  \u00B7  " + hc + " hotkey" + (hc == 1 ? "" : "s"));
         }
 
         private void UpdateStatus(string text) { if (_lblStatus != null) _lblStatus.Text = text ?? ""; }
@@ -1815,6 +2122,8 @@ namespace MonitorToggle
                 if (id == HOTKEY_QUICK_TOGGLE_ID) { ExecuteToggleSelected(); return; }
                 string pid;
                 if (_hotkeyIdToPresetId.TryGetValue(id, out pid)) { DisplayPreset p = _config.FindPresetById(pid); if (p != null) ExecuteApplyPreset(p); return; }
+                string aid;
+                if (_hotkeyIdToAppId.TryGetValue(id, out aid)) { AppShortcut a = _config.FindAppShortcutByIdOrName(aid); if (a != null) RunAppShortcutWithFeedback(a); return; }
             }
             if (m.Msg == WM_DISPLAYCHANGE && _displayRefreshTimer != null) { _displayRefreshTimer.Stop(); _displayRefreshTimer.Start(); }
             if (_showSettingsMessage != 0 && m.Msg == (int)_showSettingsMessage) { ShowSettingsWindow(); return; }

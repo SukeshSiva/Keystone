@@ -13,7 +13,12 @@ A tiny (**156 KB**), zero-dependency, modern dark Windows tray utility hub combi
     - Inline `.exe` quick-add (`Enter` to add) and **Common Games ▾** preset menu.
   - **Auto-pause in fullscreen apps & games** (enabled by default).
   - Zero idle CPU polling (foreground checks run only when `CapsLock` is pressed) and automatic modifier release on exit/focus change.
-- **Display Presets**
+- **App Launcher (`Apps` tab — New!)**
+  - Bind any global shortcut (including **`Hyper + <key>`** chords!) to open any `.exe`, folder, URL, or URI scheme (`ms-settings:`, `spotify:`, etc.).
+  - **Focus if already running:** Raises & restores the existing window instead of opening duplicate instances.
+  - Pick from currently open apps in one click (`Running ▾`), browse files, or add optional launch arguments.
+  - Accessible right from the tray menu (**`Launch Apps`** submenu) or CLI (`Keystone.exe --launch "App"`).
+- **Displays & Presets (unified `Displays` tab)**
   - Save multi-monitor layouts (e.g. *Monitor Mode*, *TV Mode*), **Save Current**, choose **Primary**, and bind a **Cycle** key or per-preset shortcuts.
   - Atomic Windows CCD switching with offline-display safety checks.
 - **Displays & Quick Toggle**
@@ -21,7 +26,7 @@ A tiny (**156 KB**), zero-dependency, modern dark Windows tray utility hub combi
 - **Modern Resizable Dark UI & Single Tray Icon**
   - Custom multi-size geometric logo (`assets/keystone.ico`), Windows 11 dark titlebar & rounded corners, DPI-aware sidebar layout, dark tray context menu, and remembered window size.
 - **CLI & Automation**
-  - `--tray`, `--preset "Name"`, `--cycle`, `--toggle`, `--on`, `--off`, `--list`, `--list-presets`, `--hyper-on`, `--hyper-off`, `--hyper-toggle`
+  - `--tray`, `--preset "Name"`, `--cycle`, `--toggle`, `--on`, `--off`, `--list`, `--list-presets`, `--launch "App"`, `--hyper-on`, `--hyper-off`, `--hyper-toggle`
 
 ## Setup Note
 If you previously used Raycast's built-in Hyper Key, turn **off** Raycast's Hyper Key toggle so both don't fight over `CapsLock` (all your `Hyper + <key>` shortcuts inside Raycast keep working identically).

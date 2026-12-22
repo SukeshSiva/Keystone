@@ -153,6 +153,43 @@ namespace MonitorToggle
     }
 
     [Serializable]
+    public class AppShortcut
+    {
+        public string Id { get; set; }
+        public string Name { get; set; }
+        public string Target { get; set; }
+        public string Arguments { get; set; }
+        public bool FocusIfRunning { get; set; }
+        public uint HotkeyModifiers { get; set; }
+        public uint HotkeyVirtualKey { get; set; }
+
+        public AppShortcut()
+        {
+            Id = Guid.NewGuid().ToString("N");
+            Name = "";
+            Target = "";
+            Arguments = "";
+            FocusIfRunning = true;
+            HotkeyModifiers = 0;
+            HotkeyVirtualKey = 0;
+        }
+
+        public AppShortcut Clone()
+        {
+            return new AppShortcut
+            {
+                Id = Id,
+                Name = Name,
+                Target = Target,
+                Arguments = Arguments,
+                FocusIfRunning = FocusIfRunning,
+                HotkeyModifiers = HotkeyModifiers,
+                HotkeyVirtualKey = HotkeyVirtualKey
+            };
+        }
+    }
+
+    [Serializable]
     public class AppConfig
     {
         public const string RunRegistryPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
@@ -195,6 +232,9 @@ namespace MonitorToggle
         public int WindowWidth { get; set; }
         public int WindowHeight { get; set; }
 
+        // App Launcher shortcuts
+        public List<AppShortcut> AppShortcuts { get; set; }
+
         public AppConfig()
         {
             HotkeyModifiers = 0;
@@ -204,6 +244,7 @@ namespace MonitorToggle
             SelectedMonitorIds = new List<string>();
             SavedMonitors = new List<SavedMonitorProfile>();
             Presets = new List<DisplayPreset>();
+            AppShortcuts = new List<AppShortcut>();
             StartupPresetId = "";
             LastAppliedPresetId = "";
             DisconnectSelectedOnLaunch = false;
@@ -294,6 +335,7 @@ namespace MonitorToggle
                     if (cfg.SelectedMonitorIds == null) cfg.SelectedMonitorIds = new List<string>();
                     if (cfg.SavedMonitors == null) cfg.SavedMonitors = new List<SavedMonitorProfile>();
                     if (cfg.Presets == null) cfg.Presets = new List<DisplayPreset>();
+                    if (cfg.AppShortcuts == null) cfg.AppShortcuts = new List<AppShortcut>();
                     if (cfg.StartupPresetId == null) cfg.StartupPresetId = "";
                     if (cfg.LastAppliedPresetId == null) cfg.LastAppliedPresetId = "";
                     if (cfg.HyperKeyTapTimeoutMs < 80 || cfg.HyperKeyTapTimeoutMs > 800) cfg.HyperKeyTapTimeoutMs = 200;
@@ -478,6 +520,47 @@ namespace MonitorToggle
             else
             {
                 Presets.Add(preset);
+            }
+        }
+
+        public AppShortcut FindAppShortcutByIdOrName(string query)
+        {
+            if (string.IsNullOrEmpty(query) || AppShortcuts == null) return null;
+            string q = query.Trim();
+            for (int i = 0; i < AppShortcuts.Count; i++)
+            {
+                if (string.Equals(AppShortcuts[i].Id, q, StringComparison.OrdinalIgnoreCase)) return AppShortcuts[i];
+            }
+            for (int i = 0; i < AppShortcuts.Count; i++)
+            {
+                if (string.Equals(AppShortcuts[i].Name, q, StringComparison.OrdinalIgnoreCase)) return AppShortcuts[i];
+            }
+            return null;
+        }
+
+        public void UpsertAppShortcut(AppShortcut item)
+        {
+            if (item == null) return;
+            if (string.IsNullOrEmpty(item.Id)) item.Id = Guid.NewGuid().ToString("N");
+            if (AppShortcuts == null) AppShortcuts = new List<AppShortcut>();
+            for (int i = 0; i < AppShortcuts.Count; i++)
+            {
+                if (string.Equals(AppShortcuts[i].Id, item.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    AppShortcuts[i] = item;
+                    return;
+                }
+            }
+            AppShortcuts.Add(item);
+        }
+
+        public void DeleteAppShortcut(string id)
+        {
+            if (string.IsNullOrEmpty(id) || AppShortcuts == null) return;
+            for (int i = AppShortcuts.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(AppShortcuts[i].Id, id, StringComparison.OrdinalIgnoreCase))
+                    AppShortcuts.RemoveAt(i);
             }
         }
 
