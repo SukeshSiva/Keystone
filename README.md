@@ -1,47 +1,44 @@
 # Keystone
 
-![Keystone Logo](assets/keystone.png)
+A small Windows 11 tray app for sticky notes, a Hyper Key, keep-awake, app shortcuts and monitor presets. Written in Rust with native Win32 and [egui](https://github.com/emilk/egui).
 
-A tiny (**156 KB**), zero-dependency, modern dark Windows tray utility hub combining **display presets**, **quick monitor toggles**, and a **customizable CapsLock Hyper Key with game exclusions** — inspired by sleek macOS tray apps like Vorssaint.
+## Using it
+
+- **Left-click the tray icon** for your sticky notes. Add one with **+**, or click a note to open it on the desktop.
+- **Right-click the tray icon** for the controls: Hyper Key, Keep Awake, your apps and display presets, and **Open Keystone** for the full app.
 
 ## Features
-- **Hyper Key (`CapsLock` Dual-Role Engine)**
-  - **Hold `CapsLock`** (or chord with any other key) → sends your custom modifier chord (**toggle `Ctrl`, `Alt`, `Shift`, and `Win` independently!**).
-  - **Quick Tap `CapsLock`** → choose **Toggle Caps Lock**, **Send Escape**, or **Do nothing (hold only)**, with adjustable tap timeout (`80–800 ms`, default `200 ms`).
-  - **Game & App Exclusions** — passes `CapsLock` straight through untouched (zero synthetic `SendInput` keys, clean with anti-cheats like Riot Vanguard):
-    - **Pick Process...** searchable multi-select dialog with real app icons and a **"Show all processes"** toggle to find background/launcher/borderless processes easily.
-    - Inline `.exe` quick-add (`Enter` to add) and **Common Games ▾** preset menu.
-  - **Auto-pause in fullscreen apps & games** (enabled by default).
-  - Zero idle CPU polling (foreground checks run only when `CapsLock` is pressed) and automatic modifier release on exit/focus change.
-- **Keep Awake / Caffeinate (New!)**
-  - One-click **`Awake: Off` / `Always Awake`** quick-toggle pill right in the sidebar, plus a full **`Keep Awake`** card in **Settings** and **`Keep Awake`** submenu in the tray icon.
-  - Modes: **Off**, **Always Awake** (persists across restarts), or timed (**30m**, **1h**, **2h**, **4h** with live countdown).
-  - Option to **keep screen on too** or let the monitor sleep while the PC stays awake.
-  - Native `SetThreadExecutionState` — zero registry/power-plan edits; automatically releases on exit.
-- **App Launcher (`Apps` tab)**
-  - Bind any global shortcut (including **`Hyper + <key>`** chords!) to open any `.exe`, folder, URL, or URI scheme (`ms-settings:`, `spotify:`, etc.).
-  - **Focus if already running:** Raises & restores the existing window instead of opening duplicate instances.
-  - Pick from currently open apps in one click (`Running ▾`), browse files, or add optional launch arguments.
-  - Accessible right from the tray menu (**`Launch Apps`** submenu) or CLI (`Keystone.exe --launch "App"`).
-- **Displays & Presets (unified `Displays` tab)**
-  - Save multi-monitor layouts (e.g. *Monitor Mode*, *TV Mode*), **Save Current**, choose **Primary**, and bind a **Cycle** key or per-preset shortcuts.
-  - Atomic Windows CCD switching with offline-display safety checks.
-- **Displays & Quick Toggle**
-  - Give monitors friendly labels (e.g. `Gaming TV`), toggle checked displays together, and forget offline monitors.
-- **Modern Resizable Dark UI & Single Tray Icon**
-  - Custom multi-size geometric logo (`assets/keystone.ico`), Windows 11 dark titlebar & rounded corners, DPI-aware sidebar layout, dark tray context menu, and remembered window size.
-- **CLI & Automation**
-  - `--tray`, `--preset "Name"`, `--cycle`, `--toggle`, `--on`, `--off`, `--list`, `--list-presets`, `--launch "App"`, `--awake`, `--awake-off`, `--awake-toggle`, `--hyper-on`, `--hyper-off`, `--hyper-toggle`
 
-## Setup Note
-If you previously used Raycast's built-in Hyper Key, turn **off** Raycast's Hyper Key toggle so both don't fight over `CapsLock` (all your `Hyper + <key>` shortcuts inside Raycast keep working identically).
+- **Sticky notes**: frosted-glass notes in six colours. They save as you type, can stay on top, and open notes come back after a restart.
+- **Hyper Key**: hold Caps Lock for any mix of Ctrl, Alt, Shift and Win. A quick tap can still be Caps Lock, Escape or nothing. It can pause in fullscreen or in chosen apps.
+- **Keep Awake**: always, or for 30 minutes to 4 hours, with or without the screen.
+- **Apps**: shortcuts, including Hyper + key, that open or switch to programs, folders and links.
+- **Displays**: save monitor layouts and switch between them.
+- **Command line**: `--preset "Name"`, `--cycle`, `--toggle`, `--on`, `--off`, `--list`, `--list-presets`, `--launch "App"`, `--awake-on/off/toggle`, `--hyper-on/off/toggle`.
 
-## Settings & Migration
-- Config: `%APPDATA%\Keystone\config.xml`
-- Automatically migrates existing presets, display labels, and hotkeys from `%APPDATA%\MonitorToggle\config.xml` on first launch.
+## Build and run
 
-## Build
+Needs Rust with the MSVC toolchain and the Windows SDK.
+
 ```powershell
-.\build.ps1
+cargo build --release
+.\target\release\keystone-rs.exe --tray   # tray app
+.\target\release\keystone-rs.exe --ui     # full app
 ```
-*(Uses Windows' built-in `csc.exe` — zero NuGet packages or external runtimes required.)*
+
+Turn on **Start with Windows** under Settings to run it at sign-in.
+
+## How it works
+
+The tray process runs all the time and only uses Win32, so it stays at a few MB of private memory. The panels and the full app are separate processes that exist only while they are open, and talk to the tray process with window messages.
+
+| File | What it does |
+|---|---|
+| `src/tray.rs` | Tray icon, messages, shortcuts |
+| `src/notes.rs` | Sticky note windows and storage |
+| `src/glass.rs` | Frosted glass backgrounds |
+| `src/icon.rs` | Draws the icon, also used by `build.rs` |
+| `src/core/` | Hyper Key, displays, launcher, keep-awake, autostart |
+| `src/ui/` | Tray panels, full app and theme |
+
+Settings are in `%APPDATA%\Keystone\keystone.json` and notes in `%APPDATA%\Keystone\notes.json`. A `config.xml` from the old C# version is imported on the first run.

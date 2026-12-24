@@ -1,0 +1,356 @@
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, RichText,
+    Stroke, Vec2,
+};
+use std::sync::Arc;
+
+const fn white(alpha: u8) -> Color32 {
+    Color32::from_rgba_premultiplied(alpha, alpha, alpha, alpha)
+}
+
+// Neutral dark glass. White is the accent, green only ever means "on". Surfaces are
+// thin layers of white over the blurred window background.
+pub const TINT: [u8; 3] = [20, 20, 22];
+pub const WINDOW_BG: Color32 = Color32::from_rgba_premultiplied(13, 13, 14, 168);
+pub const SIDEBAR_BG: Color32 = Color32::from_rgba_premultiplied(12, 12, 13, 196);
+pub const CARD_BG: Color32 = white(15);
+pub const CARD_HOVER: Color32 = white(30);
+pub const INPUT_BG: Color32 = white(18);
+pub const BORDER: Color32 = white(20);
+pub const BORDER_STRONG: Color32 = white(48);
+/// Menus and dialogs float over other content, so they are not see-through.
+pub const SOLID: Color32 = Color32::from_rgb(34, 34, 37);
+
+pub const ACCENT: Color32 = Color32::from_rgb(246, 246, 246);
+pub const ON_ACCENT: Color32 = Color32::from_rgb(20, 20, 21);
+pub const ACCENT_SOFT: Color32 = white(28);
+pub const CYAN: Color32 = Color32::from_rgb(214, 214, 219);
+
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 242);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(190, 190, 197);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(164, 164, 172);
+
+pub const GREEN: Color32 = Color32::from_rgb(76, 195, 122);
+pub const GREEN_SOFT: Color32 = Color32::from_rgb(27, 47, 35);
+pub const AMBER: Color32 = Color32::from_rgb(232, 180, 88);
+pub const AMBER_SOFT: Color32 = Color32::from_rgb(51, 42, 26);
+pub const RED: Color32 = Color32::from_rgb(240, 116, 112);
+
+/// Glyphs from Segoe Fluent Icons, which ships with Windows 11.
+pub mod glyph {
+    pub const DISPLAY: &str = "\u{E7F4}";
+    pub const KEYBOARD: &str = "\u{E765}";
+    pub const APPS: &str = "\u{E71D}";
+    pub const SETTINGS: &str = "\u{E713}";
+    pub const ADD: &str = "\u{E710}";
+    pub const AWAKE: &str = "\u{E706}";
+    pub const CLOSE: &str = "\u{E711}";
+}
+
+fn semibold() -> FontFamily {
+    FontFamily::Name("semibold".into())
+}
+
+fn icons() -> FontFamily {
+    FontFamily::Name("icons".into())
+}
+
+/// Uses the Windows fonts, keeping the built-in ones as a fallback.
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let builtin = fonts.families[&FontFamily::Proportional].clone();
+    let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let mut family = |name: &str, files: &[&str]| {
+        let found = files
+            .iter()
+            .find_map(|f| std::fs::read(format!("{dir}\\Fonts\\{f}")).ok());
+        let mut list = builtin.clone();
+        if let Some(data) = found {
+            fonts
+                .font_data
+                .insert(name.to_owned(), Arc::new(FontData::from_owned(data)));
+            list.insert(0, name.to_owned());
+        }
+        list
+    };
+    let regular = family("regular", &["segoeui.ttf"]);
+    let bold = family("semibold", &["seguisb.ttf", "segoeuib.ttf"]);
+    let icon = family("icons", &["SegoeIcons.ttf", "segmdl2.ttf"]);
+    fonts.families.insert(FontFamily::Proportional, regular);
+    fonts.families.insert(semibold(), bold);
+    fonts.families.insert(icons(), icon);
+    ctx.set_fonts(fonts);
+}
+
+pub fn apply_theme(ctx: &egui::Context) {
+    install_fonts(ctx);
+
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = WINDOW_BG;
+    v.window_fill = SOLID;
+    v.window_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
+    v.window_corner_radius = CornerRadius::same(12);
+    v.menu_corner_radius = CornerRadius::same(10);
+    v.extreme_bg_color = INPUT_BG;
+    v.faint_bg_color = CARD_BG;
+    v.code_bg_color = INPUT_BG;
+    v.override_text_color = None;
+    v.selection.bg_fill = Color32::from_rgb(70, 84, 112);
+    v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+
+    let r = CornerRadius::same(8);
+    let w = &mut v.widgets;
+    w.noninteractive.bg_fill = CARD_BG;
+    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    w.noninteractive.corner_radius = r;
+    for (state, fill) in [
+        (&mut w.inactive, INPUT_BG),
+        (&mut w.hovered, white(36)),
+        (&mut w.active, white(48)),
+        (&mut w.open, white(36)),
+    ] {
+        state.bg_fill = fill;
+        state.weak_bg_fill = fill;
+        state.bg_stroke = Stroke::NONE;
+        state.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+        state.corner_radius = r;
+        state.expansion = 0.0;
+    }
+    // Keyboard focus stays visible.
+    w.active.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
+    w.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
+    ctx.set_visuals(v);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
+    style.spacing.interact_size.y = 30.0;
+    style.spacing.window_margin = Margin::same(20);
+    for (kind, size) in [
+        (egui::TextStyle::Body, 13.5),
+        (egui::TextStyle::Button, 13.5),
+        (egui::TextStyle::Small, 12.0),
+    ] {
+        style.text_styles.insert(kind, FontId::proportional(size));
+    }
+    ctx.set_style(style);
+}
+
+pub fn bold(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text)
+        .font(FontId::new(size, semibold()))
+        .color(TEXT_PRIMARY)
+}
+
+pub fn page_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    ui.label(bold(title, 24.0));
+    ui.label(RichText::new(subtitle).color(TEXT_SECONDARY));
+}
+
+pub fn section(ui: &mut egui::Ui, title: &str) {
+    ui.label(bold(title, 14.5));
+}
+
+pub fn card_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(CARD_BG)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(18, 16))
+}
+
+/// A row inside a card.
+pub fn item_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(INPUT_BG)
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(14, 10))
+}
+
+pub fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).color(fg).size(12.0));
+        });
+}
+
+pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(bold(text, 13.5).color(ON_ACCENT))
+            .fill(ACCENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(8)),
+    )
+}
+
+pub fn danger_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(text).color(RED)))
+}
+
+pub fn icon_button(ui: &mut egui::Ui, g: &str, tip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::click());
+    if resp.hovered() || resp.has_focus() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), CARD_HOVER);
+    }
+    let color = if resp.hovered() {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        g,
+        FontId::new(14.0, icons()),
+        color,
+    );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+    resp.on_hover_text(tip)
+}
+
+pub fn toggle(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let value = *on;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, value, label));
+    let t = ui.ctx().animate_bool_responsive(resp.id, value);
+    let track = if value { GREEN } else { BORDER_STRONG };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(11), track);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            CornerRadius::same(13),
+            Stroke::new(1.5_f32, ACCENT),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let x = egui::lerp((rect.left() + 11.0)..=(rect.right() - 11.0), t);
+    ui.painter()
+        .circle_filled(egui::pos2(x, rect.center().y), 8.0, Color32::WHITE);
+    resp
+}
+
+/// A setting: name and explanation on the left, its control on the right.
+pub fn setting_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    detail: &str,
+    control: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.set_max_width((ui.available_width() - 260.0).max(160.0));
+            ui.label(title);
+            if !detail.is_empty() {
+                ui.label(RichText::new(detail).size(12.0).color(TEXT_MUTED));
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
+    });
+}
+
+pub fn toggle_row(ui: &mut egui::Ui, title: &str, detail: &str, on: &mut bool) -> bool {
+    let mut changed = false;
+    setting_row(ui, title, detail, |ui| {
+        changed = toggle(ui, on, title).changed();
+    });
+    changed
+}
+
+/// Mutually exclusive options in one control, for `setting_row`. Returns the option clicked.
+pub fn segmented<'a>(
+    ui: &mut egui::Ui,
+    options: &[(&'a str, &str)],
+    current: &str,
+) -> Option<&'a str> {
+    let mut picked = None;
+    egui::Frame::new()
+        .fill(INPUT_BG)
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            // Reversed, because it sits in a layout that runs from the right.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (value, label) in options.iter().rev() {
+                    let active = *value == current;
+                    let text = RichText::new(*label).color(if active {
+                        ON_ACCENT
+                    } else {
+                        TEXT_SECONDARY
+                    });
+                    let b = egui::Button::new(text)
+                        .fill(if active { ACCENT } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(Vec2::new(0.0, 26.0));
+                    if ui.add(b).clicked() && !active {
+                        picked = Some(*value);
+                    }
+                }
+            });
+        });
+    picked
+}
+
+pub fn nav_item(ui: &mut egui::Ui, g: &str, label: &str, active: bool) -> egui::Response {
+    let size = Vec2::new(ui.available_width(), 38.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(9), ACCENT_SOFT);
+    } else if resp.hovered() || resp.has_focus() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(9), CARD_BG);
+    }
+    let color = if active || resp.hovered() {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    ui.painter().text(
+        rect.left_center() + Vec2::new(20.0, 0.0),
+        egui::Align2::CENTER_CENTER,
+        g,
+        FontId::new(15.0, icons()),
+        color,
+    );
+    ui.painter().text(
+        rect.left_center() + Vec2::new(40.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.5),
+        color,
+    );
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label)
+    });
+    resp
+}
+
+/// The Keystone mark as a texture.
+pub fn logo(ctx: &egui::Context) -> egui::TextureHandle {
+    let n = 96;
+    let rgba = crate::icon::render(n, crate::icon::Style::App);
+    let image = egui::ColorImage::from_rgba_unmultiplied([n as usize; 2], &rgba);
+    ctx.load_texture("logo", image, egui::TextureOptions::LINEAR)
+}
+
+/// A checkbox whose empty box stands out against the glass.
+pub fn checkbox(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    ui.scope(|ui| {
+        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.5_f32, TEXT_MUTED);
+        ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::new(1.5_f32, TEXT_PRIMARY);
+        ui.checkbox(on, "")
+    })
+    .inner
+}

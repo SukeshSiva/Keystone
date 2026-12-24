@@ -1,6 +1,1 @@
-*.tmp
-*.bak
-*.user
-*.suo
-bin/
-obj/
+/target

@@ -1,0 +1,57 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod cli;
+mod config;
+mod core;
+mod glass;
+mod icon;
+mod ipc;
+mod notes;
+mod tray;
+mod ui;
+
+use crate::cli::CliArgs;
+use crate::config::AppConfig;
+use crate::ipc::Messages;
+
+fn main() {
+    unsafe {
+        let _ = windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
+
+    let args = CliArgs::parse();
+    let (mut cfg, _is_first_run) = AppConfig::load();
+    let msgs = Messages::register();
+
+    if args.is_cli_command() {
+        let code = cli::run_cli(&args, &mut cfg, &msgs);
+        std::process::exit(code);
+    }
+
+    // Separate on-demand Settings UI process (drops 100% of GPU/font RAM when closed!)
+    if args.ui {
+        if let Err(e) = ui::run_ui(cfg, msgs) {
+            AppConfig::log(&format!("UI error: {e}"));
+        }
+        return;
+    }
+
+    if args.panel || args.controls {
+        if let Err(e) = ui::run_panel(msgs, args.controls) {
+            AppConfig::log(&format!("Panel error: {e}"));
+        }
+        return;
+    }
+
+    // Headless tray daemon mode (single-instance)
+    let Some(_mutex) = ipc::acquire_single_instance() else {
+        if !args.tray {
+            ipc::notify_daemon(msgs.show_ui, 0, 0);
+        }
+        return;
+    };
+
+    tray::run_daemon(cfg, msgs, !args.tray);
+}

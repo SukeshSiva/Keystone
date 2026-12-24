@@ -1,0 +1,1135 @@
+use crate::config::{format_hotkey, normalize_exe_name, AppConfig, AppShortcut, DisplayPreset};
+use crate::core::autostart;
+use crate::core::display::{self, MonitorInfo};
+use crate::core::launcher::{self, RunningProcess};
+use crate::ipc::{self, Messages};
+use crate::ui::theme::{self, glyph};
+use eframe::egui::{self, Margin, RichText, Vec2};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Displays,
+    HyperKey,
+    Apps,
+    Settings,
+}
+
+const COMMON_GAMES: &[(&str, &str)] = &[
+    ("Valorant", "VALORANT-Win64-Shipping.exe"),
+    ("Counter-Strike 2", "cs2.exe"),
+    ("League of Legends", "League of Legends.exe"),
+    ("Apex Legends", "r5apex.exe"),
+    ("Overwatch 2", "Overwatch.exe"),
+    ("Fortnite", "FortniteClient-Win64-Shipping.exe"),
+    ("Rocket League", "RocketLeague.exe"),
+    ("Elden Ring", "eldenring.exe"),
+];
+
+pub struct KeystoneUi {
+    logo: egui::TextureHandle,
+    cfg: AppConfig,
+    msgs: Messages,
+    tab: Tab,
+    status: String,
+    monitors: Vec<MonitorInfo>,
+    manual_exe: String,
+    autostart_on: bool,
+
+    // Modals
+    show_proc_picker: bool,
+    proc_search: String,
+    proc_rows: Vec<RunningProcess>,
+
+    editing_preset: Option<DisplayPreset>,
+    editing_app: Option<AppShortcut>,
+    recording_for: Option<RecordTarget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordTarget {
+    Preset,
+    App,
+    Cycle,
+    QuickToggle,
+}
+
+impl KeystoneUi {
+    pub fn new(ctx: &egui::Context, mut cfg: AppConfig, msgs: Messages) -> Self {
+        let monitors = display::get_monitors(&mut cfg, false);
+        let autostart_on = autostart::is_enabled();
+        Self {
+            logo: theme::logo(ctx),
+            cfg,
+            msgs,
+            tab: Tab::Displays,
+            status: String::new(),
+            monitors,
+            manual_exe: String::new(),
+            autostart_on,
+            show_proc_picker: false,
+            proc_search: String::new(),
+            proc_rows: Vec::new(),
+            editing_preset: None,
+            editing_app: None,
+            recording_for: None,
+        }
+    }
+
+    fn save_and_reload(&mut self, status_msg: impl Into<String>) {
+        if let Err(e) = self.cfg.save() {
+            self.status = format!("Save failed: {e}");
+            return;
+        }
+        ipc::notify_daemon(self.msgs.reload, 0, 0);
+        self.status = status_msg.into();
+    }
+
+    fn refresh_monitors(&mut self) {
+        self.monitors = display::get_monitors(&mut self.cfg, true);
+        self.status = format!("Detected {} display(s)", self.monitors.len());
+    }
+
+    fn capture_hotkey(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.recording_for else {
+            return;
+        };
+        let mut captured: Option<(u32, u32)> = None;
+        let mut cancel = false;
+
+        ctx.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = ev
+                {
+                    if *key == egui::Key::Escape {
+                        cancel = true;
+                        break;
+                    }
+                    if let Some(vk) = egui_key_to_vk(*key) {
+                        let mut m = 0u32;
+                        if modifiers.alt {
+                            m |= 0x0001;
+                        }
+                        if modifiers.ctrl {
+                            m |= 0x0002;
+                        }
+                        if modifiers.shift {
+                            m |= 0x0004;
+                        }
+                        if modifiers.mac_cmd || modifiers.command {
+                            // keep Windows cmd separate
+                        }
+                        captured = Some((m, vk));
+                        break;
+                    }
+                }
+            }
+        });
+
+        if cancel {
+            self.recording_for = None;
+            return;
+        }
+        if let Some((mods, vk)) = captured {
+            match target {
+                RecordTarget::Preset => {
+                    if let Some(ref mut p) = self.editing_preset {
+                        p.hotkey_modifiers = mods;
+                        p.hotkey_vk = vk;
+                    }
+                }
+                RecordTarget::App => {
+                    if let Some(ref mut a) = self.editing_app {
+                        a.hotkey_modifiers = mods;
+                        a.hotkey_vk = vk;
+                    }
+                }
+                RecordTarget::Cycle => {
+                    self.cfg.cycle_hotkey_modifiers = mods;
+                    self.cfg.cycle_hotkey_vk = vk;
+                    self.save_and_reload("Updated Cycle shortcut");
+                }
+                RecordTarget::QuickToggle => {
+                    self.cfg.hotkey_modifiers = mods;
+                    self.cfg.hotkey_vk = vk;
+                    self.save_and_reload("Updated Quick Toggle shortcut");
+                }
+            }
+            self.recording_for = None;
+        }
+    }
+}
+
+impl eframe::App for KeystoneUi {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.capture_hotkey(ctx);
+
+        // Remember window geometry
+        ctx.input(|i| {
+            if let Some(rect) = i.viewport().inner_rect {
+                let w = rect.width();
+                let h = rect.height();
+                if (w - self.cfg.window_width).abs() > 2.0
+                    || (h - self.cfg.window_height).abs() > 2.0
+                {
+                    self.cfg.window_width = w;
+                    self.cfg.window_height = h;
+                }
+            }
+        });
+
+        egui::SidePanel::left("sidebar")
+            .exact_width(200.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::SIDEBAR_BG)
+                    .inner_margin(Margin::symmetric(12, 18)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.image((self.logo.id(), Vec2::splat(26.0)));
+                    ui.label(theme::bold("Keystone", 16.0));
+                });
+                ui.add_space(18.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for (tab, icon, label) in [
+                    (Tab::Displays, glyph::DISPLAY, "Displays"),
+                    (Tab::HyperKey, glyph::KEYBOARD, "Hyper Key"),
+                    (Tab::Apps, glyph::APPS, "Apps"),
+                    (Tab::Settings, glyph::SETTINGS, "Settings"),
+                ] {
+                    if theme::nav_item(ui, icon, label, self.tab == tab).clicked() {
+                        self.tab = tab;
+                        self.status.clear();
+                    }
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.label(
+                        RichText::new(&self.status)
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                });
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::WINDOW_BG)
+                    .inner_margin(Margin {
+                        left: 28,
+                        right: 16,
+                        top: 24,
+                        bottom: 16,
+                    }),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // A comfortable measure on wide windows, clear of the scroll bar.
+                        ui.set_max_width((ui.available_width() - 12.0).min(860.0));
+                        match self.tab {
+                            Tab::Displays => self.draw_displays_tab(ui),
+                            Tab::HyperKey => self.draw_hyper_tab(ui),
+                            Tab::Apps => self.draw_apps_tab(ui),
+                            Tab::Settings => self.draw_settings_tab(ui),
+                        }
+                    });
+            });
+
+        self.draw_modals(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Only the window size: the rest was saved when it changed, and the tray
+        // or the widget panel may have changed it since.
+        let (mut fresh, _) = AppConfig::load();
+        fresh.window_width = self.cfg.window_width;
+        fresh.window_height = self.cfg.window_height;
+        let _ = fresh.save();
+    }
+}
+
+impl KeystoneUi {
+    fn draw_displays_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                theme::page_title(
+                    ui,
+                    "Displays",
+                    "Save monitor layouts and switch between them.",
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Refresh").clicked() {
+                    self.refresh_monitors();
+                }
+                if theme::primary_button(ui, "Save current layout").clicked() {
+                    let p = display::capture_preset_from_current(&mut self.cfg, "");
+                    self.editing_preset = Some(p);
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // Presets card
+        theme::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::section(ui, "Presets");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Next preset").clicked() {
+                        let r = display::cycle_preset(&mut self.cfg);
+                        self.status = r.message;
+                        self.monitors = display::get_monitors(&mut self.cfg, false);
+                    }
+                    if ui.button("New preset").clicked() {
+                        let mut p = DisplayPreset::default();
+                        for m in &self.monitors {
+                            p.set_monitor_state(&m.stable_id, m.is_active);
+                        }
+                        self.editing_preset = Some(p);
+                    }
+                });
+            });
+            ui.add_space(8.0);
+
+            if self.cfg.presets.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "No presets yet. Save your current layout to make the first one.",
+                    )
+                    .color(theme::TEXT_MUTED),
+                );
+            } else {
+                let mut apply_id: Option<String> = None;
+                let mut edit_preset: Option<DisplayPreset> = None;
+                let mut delete_id: Option<String> = None;
+
+                for p in &self.cfg.presets {
+                    theme::item_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(theme::bold(&p.name, 13.5));
+                                    theme::pill(
+                                        ui,
+                                        &p.counts_summary(),
+                                        theme::CYAN,
+                                        theme::ACCENT_SOFT,
+                                    );
+                                    if p.hotkey_vk != 0 {
+                                        theme::pill(
+                                            ui,
+                                            &format_hotkey(p.hotkey_modifiers, p.hotkey_vk),
+                                            theme::TEXT_SECONDARY,
+                                            theme::CARD_HOVER,
+                                        );
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(display::build_preset_summary(&self.cfg, p))
+                                        .size(11.5)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if theme::danger_button(ui, "Delete").clicked() {
+                                        delete_id = Some(p.id.clone());
+                                    }
+                                    if ui.button("Edit").clicked() {
+                                        edit_preset = Some(p.clone());
+                                    }
+                                    if theme::primary_button(ui, "Apply").clicked() {
+                                        apply_id = Some(p.id.clone());
+                                    }
+                                },
+                            );
+                        });
+                    });
+                }
+
+                if let Some(id) = apply_id {
+                    if let Some(p) = self.cfg.find_preset(&id).cloned() {
+                        let r = display::apply_preset(&mut self.cfg, &p);
+                        self.status = r.message;
+                        self.monitors = display::get_monitors(&mut self.cfg, false);
+                    }
+                }
+                if let Some(p) = edit_preset {
+                    self.editing_preset = Some(p);
+                }
+                if let Some(id) = delete_id {
+                    self.cfg.delete_preset(&id);
+                    self.save_and_reload("Deleted preset");
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+
+        // Monitors card
+        theme::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::section(ui, "Monitors");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Toggle selected").clicked() {
+                        let ids = self.cfg.selected_monitor_ids.clone();
+                        let r = display::toggle_monitors(&mut self.cfg, &ids);
+                        self.status = r.message;
+                        self.monitors = display::get_monitors(&mut self.cfg, false);
+                    }
+                });
+            });
+            ui.add_space(8.0);
+
+            let mut changed_sel = false;
+            let mut forget_id: Option<String> = None;
+
+            for m in &self.monitors {
+                let mut checked = self.cfg.is_selected(&m.stable_id);
+                theme::item_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        if theme::checkbox(ui, &mut checked).changed() {
+                            self.cfg.set_selected(&m.stable_id, checked);
+                            changed_sel = true;
+                        }
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(theme::bold(&m.friendly_name, 13.5));
+                                if !m.is_connected {
+                                    theme::pill(ui, "Offline", theme::TEXT_MUTED, theme::CARD_BG);
+                                } else if m.is_active {
+                                    theme::pill(
+                                        ui,
+                                        if m.is_primary { "Primary" } else { "On" },
+                                        theme::GREEN,
+                                        theme::GREEN_SOFT,
+                                    );
+                                } else {
+                                    theme::pill(ui, "Off", theme::AMBER, theme::AMBER_SOFT);
+                                }
+                            });
+                            ui.label(
+                                RichText::new(m.summary())
+                                    .size(11.5)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        });
+                        if !m.is_connected {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Forget").clicked() {
+                                        forget_id = Some(m.stable_id.clone());
+                                    }
+                                },
+                            );
+                        }
+                    });
+                });
+            }
+
+            if changed_sel {
+                self.save_and_reload("Updated quick-toggle monitor selection");
+            }
+            if let Some(id) = forget_id {
+                self.cfg.forget_monitor(&id);
+                self.save_and_reload("Forgot offline monitor");
+                self.monitors = display::get_monitors(&mut self.cfg, false);
+            }
+        });
+    }
+
+    fn draw_hyper_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                theme::page_title(
+                    ui,
+                    "Hyper Key",
+                    "Turn Caps Lock into an extra modifier key.",
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut on = self.cfg.hyper_key_enabled;
+                if theme::toggle(ui, &mut on, "Hyper Key").changed() {
+                    self.cfg.hyper_key_enabled = on;
+                    self.save_and_reload(if on {
+                        "Hyper Key is on"
+                    } else {
+                        "Hyper Key is off"
+                    });
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
+        theme::card_frame().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 14.0;
+            let mut changed = false;
+            let chord = format!("Sends {}", self.cfg.format_hyper_chord());
+            theme::setting_row(ui, "While held", &chord, |ui| {
+                // Laid out from the right.
+                for (on, label) in [
+                    (&mut self.cfg.hyper_key_mod_win, "Win"),
+                    (&mut self.cfg.hyper_key_mod_shift, "Shift"),
+                    (&mut self.cfg.hyper_key_mod_alt, "Alt"),
+                    (&mut self.cfg.hyper_key_mod_ctrl, "Ctrl"),
+                ] {
+                    let (fg, bg) = if *on {
+                        (theme::ON_ACCENT, theme::ACCENT)
+                    } else {
+                        (theme::TEXT_SECONDARY, theme::INPUT_BG)
+                    };
+                    let key = egui::Button::new(RichText::new(label).color(fg)).fill(bg);
+                    if ui.add(key).clicked() {
+                        *on = !*on;
+                        changed = true;
+                    }
+                }
+            });
+            theme::setting_row(ui, "When tapped", "", |ui| {
+                let options = [
+                    ("CapsLock", "Caps Lock"),
+                    ("Escape", "Escape"),
+                    ("None", "Nothing"),
+                ];
+                if let Some(v) = theme::segmented(ui, &options, &self.cfg.hyper_key_tap_action) {
+                    self.cfg.hyper_key_tap_action = v.to_string();
+                    changed = true;
+                }
+            });
+            theme::setting_row(ui, "Tap length", "Holding it longer isn't a tap", |ui| {
+                let slider = egui::Slider::new(&mut self.cfg.hyper_key_tap_timeout_ms, 80..=800)
+                    .suffix(" ms");
+                // Saved on release, not on every step of a drag.
+                let r = ui.add(slider);
+                changed |= r.drag_stopped() || (r.changed() && !r.dragged());
+            });
+            changed |= theme::toggle_row(
+                ui,
+                "Pause in fullscreen",
+                "Caps Lock works normally in fullscreen apps and games",
+                &mut self.cfg.hyper_key_pause_in_fullscreen,
+            );
+            if changed {
+                self.save_and_reload("Saved");
+            }
+        });
+
+        ui.add_space(12.0);
+
+        // Exclusions card
+        theme::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::section(ui, "Off in these apps");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.menu_button("Common games", |ui| {
+                        for (label, exe) in COMMON_GAMES {
+                            if ui.button(format!("{label} ({exe})")).clicked() {
+                                let norm = normalize_exe_name(exe);
+                                if !self
+                                    .cfg
+                                    .hyper_key_excluded_apps
+                                    .iter()
+                                    .any(|e| e.eq_ignore_ascii_case(&norm))
+                                {
+                                    self.cfg.hyper_key_excluded_apps.push(norm);
+                                    self.save_and_reload(format!("Excluded {exe}"));
+                                }
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    if theme::primary_button(ui, "Choose app").clicked() {
+                        self.proc_rows = launcher::list_running_apps();
+                        self.proc_search.clear();
+                        self.show_proc_picker = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.manual_exe)
+                        .hint_text("e.g. cs2.exe")
+                        .desired_width(260.0),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button("Add").clicked() || enter) && !self.manual_exe.trim().is_empty() {
+                    let norm = normalize_exe_name(&self.manual_exe);
+                    if !self
+                        .cfg
+                        .hyper_key_excluded_apps
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(&norm))
+                    {
+                        self.cfg.hyper_key_excluded_apps.push(norm.clone());
+                        self.save_and_reload(format!("Excluded {norm}"));
+                    }
+                    self.manual_exe.clear();
+                }
+            });
+
+            ui.add_space(8.0);
+            let mut remove_idx: Option<usize> = None;
+            for (i, exe) in self.cfg.hyper_key_excluded_apps.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(exe);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Remove").clicked() {
+                            remove_idx = Some(i);
+                        }
+                    });
+                });
+            }
+            if let Some(i) = remove_idx {
+                self.cfg.hyper_key_excluded_apps.remove(i);
+                self.save_and_reload("Removed exclusion");
+            }
+        });
+    }
+
+    fn draw_apps_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                theme::page_title(ui, "Apps", "Open or switch to anything with a shortcut.");
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::primary_button(ui, "New shortcut").clicked() {
+                    self.editing_app = Some(AppShortcut::default());
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
+        theme::card_frame().show(ui, |ui| {
+            if self.cfg.app_shortcuts.is_empty() {
+                ui.label(RichText::new("No shortcuts yet.").color(theme::TEXT_MUTED));
+            } else {
+                let mut run_item: Option<AppShortcut> = None;
+                let mut edit_item: Option<AppShortcut> = None;
+                let mut delete_id: Option<String> = None;
+
+                for a in &self.cfg.app_shortcuts {
+                    theme::item_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(theme::bold(&a.name, 13.5));
+                                    if a.hotkey_vk != 0 {
+                                        theme::pill(
+                                            ui,
+                                            &format_hotkey(a.hotkey_modifiers, a.hotkey_vk),
+                                            theme::CYAN,
+                                            theme::ACCENT_SOFT,
+                                        );
+                                    }
+                                    if !a.focus_if_running {
+                                        theme::pill(
+                                            ui,
+                                            "New window",
+                                            theme::TEXT_SECONDARY,
+                                            theme::CARD_HOVER,
+                                        );
+                                    }
+                                });
+                                // Room for the buttons; hover shows the whole path.
+                                ui.set_max_width((ui.available_width() - 240.0).max(120.0));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&a.target)
+                                            .size(12.0)
+                                            .color(theme::TEXT_MUTED),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if theme::danger_button(ui, "Delete").clicked() {
+                                        delete_id = Some(a.id.clone());
+                                    }
+                                    if ui.button("Edit").clicked() {
+                                        edit_item = Some(a.clone());
+                                    }
+                                    if theme::primary_button(ui, "Launch").clicked() {
+                                        run_item = Some(a.clone());
+                                    }
+                                },
+                            );
+                        });
+                    });
+                }
+
+                if let Some(a) = run_item {
+                    match launcher::execute_shortcut(&a) {
+                        Ok(m) => self.status = m,
+                        Err(e) => self.status = e,
+                    }
+                }
+                if let Some(a) = edit_item {
+                    self.editing_app = Some(a);
+                }
+                if let Some(id) = delete_id {
+                    self.cfg.delete_app(&id);
+                    self.save_and_reload("Deleted app shortcut");
+                }
+            }
+        });
+    }
+
+    fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
+        theme::page_title(ui, "Settings", "Keep Awake, display shortcuts and startup.");
+        ui.add_space(12.0);
+
+        theme::card_frame().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 14.0;
+            theme::section(ui, "Keep Awake");
+            let mut changed = theme::toggle_row(
+                ui,
+                "Never sleep",
+                "Stays on after a restart",
+                &mut self.cfg.keep_awake_always_on,
+            );
+            changed |= theme::toggle_row(
+                ui,
+                "Keep the screen on too",
+                "",
+                &mut self.cfg.keep_awake_keep_screen_on,
+            );
+            theme::setting_row(ui, "Stay awake for a while", "", |ui| {
+                for (mins, label) in [
+                    (240usize, "4 hours"),
+                    (120, "2 hours"),
+                    (60, "1 hour"),
+                    (30, "30 min"),
+                ] {
+                    if ui.button(label).clicked() {
+                        // The tray process turns "never sleep" off for a timer.
+                        self.cfg.keep_awake_always_on = false;
+                        ipc::notify_daemon(self.msgs.awake_timed, mins, 0);
+                        self.status = format!("Awake for {label}");
+                    }
+                }
+            });
+            if changed {
+                let _ = self.cfg.save();
+                ipc::notify_daemon(
+                    self.msgs.awake_toggle,
+                    self.cfg.keep_awake_always_on as usize,
+                    0,
+                );
+                self.status = "Saved".to_string();
+            }
+        });
+
+        ui.add_space(12.0);
+
+        theme::card_frame().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 14.0;
+            theme::section(ui, "Display shortcuts");
+            for (target, title, detail) in [
+                (
+                    RecordTarget::Cycle,
+                    "Next preset",
+                    "Switches between your presets",
+                ),
+                (
+                    RecordTarget::QuickToggle,
+                    "Toggle selected monitors",
+                    "Turns the monitors ticked under Displays on or off",
+                ),
+            ] {
+                let (mods, vk) = match target {
+                    RecordTarget::Cycle => {
+                        (self.cfg.cycle_hotkey_modifiers, self.cfg.cycle_hotkey_vk)
+                    }
+                    _ => (self.cfg.hotkey_modifiers, self.cfg.hotkey_vk),
+                };
+                let recording = self.recording_for == Some(target);
+                let mut clear = false;
+                theme::setting_row(ui, title, detail, |ui| {
+                    if vk != 0 && theme::icon_button(ui, glyph::CLOSE, "Remove shortcut").clicked()
+                    {
+                        clear = true;
+                    }
+                    let text = if recording {
+                        "Press a key, or Esc".to_string()
+                    } else if vk == 0 {
+                        "Set shortcut".to_string()
+                    } else {
+                        format_hotkey(mods, vk)
+                    };
+                    if ui.button(text).clicked() {
+                        self.recording_for = Some(target);
+                    }
+                });
+                if clear {
+                    match target {
+                        RecordTarget::Cycle => {
+                            self.cfg.cycle_hotkey_modifiers = 0;
+                            self.cfg.cycle_hotkey_vk = 0;
+                        }
+                        _ => {
+                            self.cfg.hotkey_modifiers = 0;
+                            self.cfg.hotkey_vk = 0;
+                        }
+                    }
+                    self.save_and_reload("Shortcut removed");
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+
+        theme::card_frame().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 14.0;
+            theme::section(ui, "App");
+            if theme::toggle_row(ui, "Start with Windows", "", &mut self.autostart_on) {
+                if autostart::set_enabled(self.autostart_on) {
+                    self.status = "Saved".to_string();
+                } else {
+                    self.autostart_on = !self.autostart_on;
+                    self.status = "Couldn't change the startup setting".to_string();
+                }
+            }
+            let file = AppConfig::json_path().display().to_string();
+            theme::setting_row(
+                ui,
+                "Quit Keystone",
+                &format!("Settings are kept in {file}"),
+                |ui| {
+                    if theme::danger_button(ui, "Quit").clicked() {
+                        ipc::notify_daemon(self.msgs.quit, 0, 0);
+                        std::process::exit(0);
+                    }
+                },
+            );
+        });
+    }
+
+    fn draw_modals(&mut self, ctx: &egui::Context) {
+        // Process Picker Modal
+        if self.show_proc_picker {
+            let mut open = true;
+            egui::Window::new("Choose an app")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_size([520.0, 400.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.proc_search)
+                                .hint_text("Search exe or window title...")
+                                .desired_width(340.0),
+                        );
+                        if ui.button("Refresh").clicked() {
+                            self.proc_rows = launcher::list_running_apps();
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let q = self.proc_search.to_lowercase();
+                    let mut picked: Option<String> = None;
+                    egui::ScrollArea::vertical()
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            for row in &self.proc_rows {
+                                if !q.is_empty()
+                                    && !row.exe_name.to_lowercase().contains(&q)
+                                    && !row.title.to_lowercase().contains(&q)
+                                {
+                                    continue;
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&row.exe_name).strong());
+                                    ui.label(
+                                        RichText::new(&row.title)
+                                            .size(11.5)
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("Exclude").clicked() {
+                                                picked = Some(row.exe_name.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                        });
+                    if let Some(exe) = picked {
+                        let norm = normalize_exe_name(&exe);
+                        if !self
+                            .cfg
+                            .hyper_key_excluded_apps
+                            .iter()
+                            .any(|e| e.eq_ignore_ascii_case(&norm))
+                        {
+                            self.cfg.hyper_key_excluded_apps.push(norm.clone());
+                            self.save_and_reload(format!("Excluded {norm}"));
+                        }
+                    }
+                });
+            if !open {
+                self.show_proc_picker = false;
+            }
+        }
+
+        // Preset editor
+        if let Some(mut preset) = self.editing_preset.take() {
+            let mut keep_open = true;
+            let mut save = false;
+            let mut cancel_preset = false;
+            egui::Window::new("Display Preset")
+                .open(&mut keep_open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(440.0)
+                .show(ctx, |ui| {
+                    ui.label("Preset name");
+                    ui.text_edit_singleline(&mut preset.name);
+                    ui.add_space(6.0);
+                    ui.label("Checked = ON in this preset");
+                    for m in &self.monitors {
+                        let mut on = preset
+                            .find_monitor_state(&m.stable_id)
+                            .map(|s| s.enabled)
+                            .unwrap_or(m.is_active);
+                        if ui.checkbox(&mut on, &m.friendly_name).changed() {
+                            preset.set_monitor_state(&m.stable_id, on);
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut preset.include_in_cycle, "Include in Cycle shortcut");
+                    ui.checkbox(
+                        &mut preset.disable_unlisted,
+                        "Turn off other displays not listed above",
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Hotkey:");
+                        theme::pill(
+                            ui,
+                            &format_hotkey(preset.hotkey_modifiers, preset.hotkey_vk),
+                            theme::CYAN,
+                            theme::ACCENT_SOFT,
+                        );
+                        if ui
+                            .button(if self.recording_for == Some(RecordTarget::Preset) {
+                                "Press key..."
+                            } else {
+                                "Set Key"
+                            })
+                            .clicked()
+                        {
+                            self.recording_for = Some(RecordTarget::Preset);
+                        }
+                        if ui.button("Clear").clicked() {
+                            preset.hotkey_modifiers = 0;
+                            preset.hotkey_vk = 0;
+                        }
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if theme::primary_button(ui, "Save Preset").clicked() {
+                            save = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            save = false;
+                            cancel_preset = true;
+                        }
+                    });
+                });
+            if save {
+                self.cfg.upsert_preset(preset);
+                self.save_and_reload("Saved preset");
+            } else if keep_open && !cancel_preset {
+                self.editing_preset = Some(preset);
+            }
+        }
+
+        // App Shortcut Editor Modal
+        if let Some(mut app) = self.editing_app.take() {
+            let mut keep_open = true;
+            let mut save = false;
+            let mut cancel_app = false;
+            egui::Window::new("App Shortcut")
+                .open(&mut keep_open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(480.0)
+                .show(ctx, |ui| {
+                    ui.label("App Name");
+                    ui.text_edit_singleline(&mut app.name);
+                    ui.label("Executable, Folder, URL, or URI");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut app.target).desired_width(340.0));
+                        if ui.button("Browse...").clicked() {
+                            if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                app.target = path.to_string_lossy().to_string();
+                                if app.name.trim().is_empty() {
+                                    app.name = path
+                                        .file_stem()
+                                        .map(|s| s.to_string_lossy().to_string())
+                                        .unwrap_or_default();
+                                }
+                            }
+                        }
+                    });
+                    ui.label("Arguments (optional)");
+                    ui.text_edit_singleline(&mut app.arguments);
+                    ui.checkbox(
+                        &mut app.focus_if_running,
+                        "Focus existing window if already running",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Hotkey:");
+                        theme::pill(
+                            ui,
+                            &format_hotkey(app.hotkey_modifiers, app.hotkey_vk),
+                            theme::CYAN,
+                            theme::ACCENT_SOFT,
+                        );
+                        if ui
+                            .button(if self.recording_for == Some(RecordTarget::App) {
+                                "Press key..."
+                            } else {
+                                "Set Key"
+                            })
+                            .clicked()
+                        {
+                            self.recording_for = Some(RecordTarget::App);
+                        }
+                        if ui.button("Clear").clicked() {
+                            app.hotkey_modifiers = 0;
+                            app.hotkey_vk = 0;
+                        }
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if theme::primary_button(ui, "Save Shortcut").clicked() {
+                            save = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            save = false;
+                            cancel_app = true;
+                        }
+                    });
+                });
+            if save && !app.target.trim().is_empty() {
+                if app.name.trim().is_empty() {
+                    app.name = app.target.clone();
+                }
+                self.cfg.upsert_app(app);
+                self.save_and_reload("Saved app shortcut");
+            } else if keep_open && !cancel_app {
+                self.editing_app = Some(app);
+            }
+        }
+    }
+}
+
+fn egui_key_to_vk(key: egui::Key) -> Option<u32> {
+    use egui::Key::*;
+    Some(match key {
+        A => 0x41,
+        B => 0x42,
+        C => 0x43,
+        D => 0x44,
+        E => 0x45,
+        F => 0x46,
+        G => 0x47,
+        H => 0x48,
+        I => 0x49,
+        J => 0x4A,
+        K => 0x4B,
+        L => 0x4C,
+        M => 0x4D,
+        N => 0x4E,
+        O => 0x4F,
+        P => 0x50,
+        Q => 0x51,
+        R => 0x52,
+        S => 0x53,
+        T => 0x54,
+        U => 0x55,
+        V => 0x56,
+        W => 0x57,
+        X => 0x58,
+        Y => 0x59,
+        Z => 0x5A,
+        Num0 => 0x30,
+        Num1 => 0x31,
+        Num2 => 0x32,
+        Num3 => 0x33,
+        Num4 => 0x34,
+        Num5 => 0x35,
+        Num6 => 0x36,
+        Num7 => 0x37,
+        Num8 => 0x38,
+        Num9 => 0x39,
+        F1 => 0x70,
+        F2 => 0x71,
+        F3 => 0x72,
+        F4 => 0x73,
+        F5 => 0x74,
+        F6 => 0x75,
+        F7 => 0x76,
+        F8 => 0x77,
+        F9 => 0x78,
+        F10 => 0x79,
+        F11 => 0x7A,
+        F12 => 0x7B,
+        Space => 0x20,
+        Enter => 0x0D,
+        Tab => 0x09,
+        Backspace => 0x08,
+        Delete => 0x2E,
+        Insert => 0x2D,
+        Home => 0x24,
+        End => 0x23,
+        PageUp => 0x21,
+        PageDown => 0x22,
+        ArrowLeft => 0x25,
+        ArrowUp => 0x26,
+        ArrowRight => 0x27,
+        ArrowDown => 0x28,
+        Minus => 0xBD,
+        Equals => 0xBB,
+        OpenBracket => 0xDB,
+        CloseBracket => 0xDD,
+        Backslash => 0xDC,
+        Semicolon => 0xBA,
+        Quote => 0xDE,
+        Comma => 0xBC,
+        Period => 0xBE,
+        Slash => 0xBF,
+        Backtick => 0xC0,
+        _ => return None,
+    })
+}
