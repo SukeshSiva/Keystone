@@ -48,6 +48,8 @@ pub mod glyph {
     pub const EXPAND: &str = "\u{E740}";
     pub const POP_OUT: &str = "\u{E8A7}";
     pub const ARCHIVE: &str = "\u{E7B8}";
+    pub const COPY: &str = "\u{E8C8}";
+    pub const NOTE: &str = "\u{E70B}";
     pub const BACK: &str = "\u{E72B}";
 }
 
@@ -268,6 +270,17 @@ pub fn toggle_row(ui: &mut egui::Ui, title: &str, detail: &str, on: &mut bool) -
         changed = toggle(ui, on, title).changed();
     });
     changed
+}
+
+/// A one-line text field as tall as the buttons next to it.
+pub fn text_field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) -> egui::Response {
+    let hint = RichText::new(hint).color(TEXT_MUTED);
+    ui.add(
+        egui::TextEdit::singleline(text)
+            .hint_text(hint)
+            .margin(Margin::symmetric(10, 7))
+            .desired_width(width),
+    )
 }
 
 /// Mutually exclusive options in one control, for `setting_row`. Returns the option clicked.

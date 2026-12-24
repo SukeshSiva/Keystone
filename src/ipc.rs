@@ -1,7 +1,11 @@
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows_sys::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_MOUSE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, PostMessageW, RegisterWindowMessageW, HWND_BROADCAST,
+    BringWindowToTop, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, PostMessageW,
+    RegisterWindowMessageW, SendMessageTimeoutW, SetForegroundWindow, HWND_BROADCAST,
+    SMTO_ABORTIFHUNG, WM_COPYDATA,
 };
 
 pub const DAEMON_WINDOW_CLASS: &str = "KeystoneRs_DaemonWindow_v1";
@@ -17,7 +21,8 @@ pub struct Messages {
     pub show_ui: u32,
     pub hyper_toggle: u32,
     pub awake_toggle: u32,
-    pub awake_timed: u32,
+    /// The full app is waiting for a shortcut (wparam 1) or is done (0).
+    pub recording: u32,
     pub quit: u32,
     pub note_new: u32,
     pub note_open: u32,
@@ -34,7 +39,7 @@ impl Messages {
                 show_ui: RegisterWindowMessageW(wide("KeystoneRs_ShowUi_v1").as_ptr()),
                 hyper_toggle: RegisterWindowMessageW(wide("KeystoneRs_HyperToggle_v1").as_ptr()),
                 awake_toggle: RegisterWindowMessageW(wide("KeystoneRs_AwakeToggle_v1").as_ptr()),
-                awake_timed: RegisterWindowMessageW(wide("KeystoneRs_AwakeTimed_v1").as_ptr()),
+                recording: RegisterWindowMessageW(wide("KeystoneRs_Recording_v1").as_ptr()),
                 note_new: RegisterWindowMessageW(wide("KeystoneRs_NoteNew_v1").as_ptr()),
                 note_open: RegisterWindowMessageW(wide("KeystoneRs_NoteOpen_v1").as_ptr()),
                 note_cmd: RegisterWindowMessageW(wide("KeystoneRs_NoteCmd_v1").as_ptr()),
@@ -60,6 +65,31 @@ pub fn acquire_single_instance() -> Option<HANDLE> {
     }
 }
 
+/// Brings a window to the front even when the key press that asked for it was
+/// swallowed by the Hyper Key hook, which Windows doesn't count as our input.
+pub fn force_foreground(hwnd: HWND) {
+    unsafe {
+        // An empty mouse event: whoever sent the last input may take the front.
+        let nudge = INPUT {
+            r#type: INPUT_MOUSE,
+            ..std::mem::zeroed()
+        };
+        SendInput(1, &nudge, std::mem::size_of::<INPUT>() as i32);
+        SetForegroundWindow(hwnd);
+        let front = GetForegroundWindow();
+        if front == hwnd || front.is_null() {
+            return;
+        }
+        let me = GetCurrentThreadId();
+        let other = GetWindowThreadProcessId(front, std::ptr::null_mut());
+        if other != 0 && other != me && AttachThreadInput(me, other, 1) != 0 {
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            AttachThreadInput(me, other, 0);
+        }
+    }
+}
+
 pub fn find_daemon_window() -> HWND {
     unsafe { FindWindowW(wide(DAEMON_WINDOW_CLASS).as_ptr(), std::ptr::null()) }
 }
@@ -77,4 +107,33 @@ pub fn notify_daemon(msg: u32, wparam: usize, lparam: isize) {
         };
         PostMessageW(target, msg, wparam, lparam);
     }
+}
+
+/// Asks the tray process something and waits briefly for its answer.
+pub fn ask_daemon(msg: u32, wparam: usize, lparam: isize) -> Option<usize> {
+    let mut answer = 0usize;
+    let hwnd = find_daemon_window();
+    let ok = !hwnd.is_null()
+        && unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                msg,
+                wparam,
+                lparam,
+                SMTO_ABORTIFHUNG,
+                1000,
+                &mut answer,
+            )
+        } != 0;
+    ok.then_some(answer)
+}
+
+/// Hands the tray process the new text of a note. Returns whether it was saved.
+pub fn send_note_text(id: u32, text: &str) -> bool {
+    let data = COPYDATASTRUCT {
+        dwData: id as usize,
+        cbData: text.len() as u32,
+        lpData: text.as_ptr() as *mut _,
+    };
+    ask_daemon(WM_COPYDATA, 0, &data as *const _ as isize) == Some(1)
 }

@@ -1,11 +1,14 @@
 use crate::ipc::wide;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+    RegCloseKey, RegDeleteKeyValueW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+    RRF_RT_REG_BINARY,
 };
 
 const RUN_KEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
+const APPROVED_KEY: &str =
+    "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 const VALUE_NAME: &str = "KeystoneRs";
 
 pub fn is_enabled() -> bool {
@@ -32,7 +35,22 @@ pub fn is_enabled() -> bool {
             &mut len,
         );
         RegCloseKey(hkey);
-        rc == ERROR_SUCCESS && len > 2
+        if rc != ERROR_SUCCESS || len <= 2 {
+            return false;
+        }
+        // Task Manager's switch: an odd first byte means turned off there.
+        let mut approved = [0u8; 12];
+        let mut len = approved.len() as u32;
+        let rc = RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(APPROVED_KEY).as_ptr(),
+            wide(VALUE_NAME).as_ptr(),
+            RRF_RT_REG_BINARY,
+            std::ptr::null_mut(),
+            approved.as_mut_ptr() as *mut _,
+            &mut len,
+        );
+        rc != ERROR_SUCCESS || approved[0] & 1 == 0
     }
 }
 
@@ -57,6 +75,11 @@ pub fn set_enabled(enable: bool) -> bool {
                     return false;
                 }
             };
+            RegDeleteKeyValueW(
+                HKEY_CURRENT_USER,
+                wide(APPROVED_KEY).as_ptr(),
+                wide(VALUE_NAME).as_ptr(),
+            );
             let cmd = wide(&format!("\"{exe}\" --tray"));
             RegSetValueExW(
                 hkey,

@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct SavedMonitorProfile {
     pub stable_id: String,
@@ -102,9 +102,9 @@ impl DisplayPreset {
         if on == 0 && off == 0 {
             "Empty".to_string()
         } else if off == 0 {
-            format!("{on} ON")
+            format!("{on} on")
         } else {
-            format!("{on} ON, {off} OFF")
+            format!("{on} on, {off} off")
         }
     }
 }
@@ -172,6 +172,14 @@ pub struct AppConfig {
     // Keep Awake / Caffeinate
     pub keep_awake_always_on: bool,
     pub keep_awake_keep_screen_on: bool,
+    /// End of a timed session in seconds since 1970, or 0.
+    pub keep_awake_until: u64,
+
+    // Sticky notes
+    pub note_hotkey_modifiers: u32,
+    pub note_hotkey_vk: u32,
+    pub notes_toggle_hotkey_modifiers: u32,
+    pub notes_toggle_hotkey_vk: u32,
 }
 
 impl Default for AppConfig {
@@ -201,8 +209,20 @@ impl Default for AppConfig {
             app_shortcuts: Vec::new(),
             keep_awake_always_on: false,
             keep_awake_keep_screen_on: true,
+            keep_awake_until: 0,
+            note_hotkey_modifiers: 0,
+            note_hotkey_vk: 0,
+            notes_toggle_hotkey_modifiers: 0,
+            notes_toggle_hotkey_vk: 0,
         }
     }
+}
+
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 pub fn new_id() -> String {
@@ -261,14 +281,54 @@ impl AppConfig {
     }
 
     /// Loads `keystone.json`; if missing, automatically imports legacy `config.xml` from C# Keystone.
-    pub fn load() -> (Self, bool) {
-        let json_path = Self::json_path();
-        if json_path.exists() {
-            if let Ok(raw) = fs::read_to_string(&json_path) {
-                if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
-                    cfg.normalize();
-                    return (cfg, false);
+    /// The saved settings. `Ok(None)` means there are none yet.
+    pub fn read() -> std::io::Result<Option<Self>> {
+        let mut tries = 0;
+        let raw = loop {
+            match fs::read_to_string(Self::json_path()) {
+                Ok(raw) => break raw,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                // Another Keystone process may be replacing it right now.
+                Err(e) if tries == 5 => return Err(e),
+                Err(_) => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
+            }
+        };
+        let mut cfg: Self = serde_json::from_str(&raw)?;
+        cfg.normalize();
+        Ok(Some(cfg))
+    }
+
+    /// Changes the settings without undoing what another process saved.
+    pub fn update(change: impl FnOnce(&mut Self)) -> std::io::Result<Self> {
+        let mut cfg = Self::read()?.unwrap_or_default();
+        change(&mut cfg);
+        cfg.save()?;
+        Ok(cfg)
+    }
+
+    /// When the settings were last saved, by any process.
+    pub fn saved_at() -> Option<SystemTime> {
+        fs::metadata(Self::json_path())
+            .and_then(|m| m.modified())
+            .ok()
+    }
+
+    pub fn load() -> (Self, bool) {
+        match Self::read() {
+            Ok(Some(cfg)) => return (cfg, false),
+            Ok(None) => {}
+            Err(e) => {
+                // Keep the unusable file rather than overwrite it on the next save.
+                let bad =
+                    Self::config_dir().join(format!("keystone.unreadable-{}.json", unix_now()));
+                let _ = fs::rename(Self::json_path(), &bad);
+                Self::log(&format!(
+                    "Settings couldn't be read ({e}), kept as {}",
+                    bad.display()
+                ));
             }
         }
 
@@ -314,14 +374,15 @@ impl AppConfig {
         let dir = Self::config_dir();
         fs::create_dir_all(&dir)?;
         let path = Self::json_path();
-        let tmp = dir.join("keystone.json.tmp");
-        let data = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let tmp = dir.join(format!("keystone.json.{}.tmp", std::process::id()));
+        let data = serde_json::to_string_pretty(self).map_err(|e| std::io::Error::other(e))?;
         fs::write(&tmp, data)?;
-        if path.exists() {
-            let _ = fs::remove_file(&path);
+        // Replaces the old file in one step, so there is always a complete one.
+        let saved = fs::rename(&tmp, &path);
+        if saved.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        fs::rename(&tmp, &path)
+        saved
     }
 
     pub fn hyper_modifier_flags(&self) -> u32 {
@@ -362,6 +423,16 @@ impl AppConfig {
         }
     }
 
+    /// A shortcut for display, shortened to "Hyper" where Caps Lock can send it.
+    pub fn format_hotkey(&self, mods: u32, vk: u32) -> String {
+        let hyper = self.hyper_modifier_flags();
+        if vk != 0 && self.hyper_key_enabled && mods == hyper && hyper.count_ones() > 1 {
+            format!("Hyper + {}", format_vk(vk))
+        } else {
+            format_hotkey(mods, vk)
+        }
+    }
+
     pub fn get_display_label(&self, stable_id: &str, fallback: &str) -> String {
         if let Some(p) = self.find_profile(stable_id) {
             if !p.custom_label.is_empty() {
@@ -384,9 +455,10 @@ impl AppConfig {
             .find(|p| p.stable_id.eq_ignore_ascii_case(stable_id))
     }
 
-    pub fn upsert_profile(&mut self, mut profile: SavedMonitorProfile) {
+    /// Returns whether anything changed.
+    pub fn upsert_profile(&mut self, mut profile: SavedMonitorProfile) -> bool {
         if profile.stable_id.is_empty() {
-            return;
+            return false;
         }
         if let Some(existing) = self
             .saved_monitors
@@ -396,9 +468,12 @@ impl AppConfig {
             if profile.custom_label.is_empty() && !existing.custom_label.is_empty() {
                 profile.custom_label = existing.custom_label.clone();
             }
+            let changed = *existing != profile;
             *existing = profile;
+            changed
         } else {
             self.saved_monitors.push(profile);
+            true
         }
     }
 

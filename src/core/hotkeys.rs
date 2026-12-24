@@ -5,128 +5,115 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT,
 };
 
-pub const HOTKEY_CYCLE_ID: i32 = 1001;
-pub const HOTKEY_QUICK_TOGGLE_ID: i32 = 1002;
-pub const HOTKEY_PRESET_BASE_ID: i32 = 2000;
-pub const HOTKEY_APP_BASE_ID: i32 = 3000;
+const FIRST_ID: i32 = 1000;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyAction {
     CyclePreset,
     QuickToggle,
+    NewNote,
+    ToggleNotes,
     ApplyPreset(String),
     LaunchApp(String),
 }
 
-pub struct HotkeyManager {
-    registered_ids: Vec<i32>,
-    by_id: HashMap<i32, HotkeyAction>,
-    by_chord: HashMap<u32, HotkeyAction>,
+pub struct Binding {
+    pub action: HotkeyAction,
+    pub mods: u32,
+    pub vk: u32,
+    pub label: String,
 }
 
-impl Default for HotkeyManager {
-    fn default() -> Self {
-        Self {
-            registered_ids: Vec::new(),
-            by_id: HashMap::new(),
-            by_chord: HashMap::new(),
+/// Every shortcut that is set.
+pub fn bindings(cfg: &AppConfig) -> Vec<Binding> {
+    let mut list = Vec::new();
+    let mut add = |action, mods, vk, label: &str| {
+        if vk != 0 {
+            let label = label.to_owned();
+            list.push(Binding {
+                action,
+                mods,
+                vk,
+                label,
+            });
         }
+    };
+    add(
+        HotkeyAction::CyclePreset,
+        cfg.cycle_hotkey_modifiers,
+        cfg.cycle_hotkey_vk,
+        "Next preset",
+    );
+    add(
+        HotkeyAction::QuickToggle,
+        cfg.hotkey_modifiers,
+        cfg.hotkey_vk,
+        "Toggle selected monitors",
+    );
+    add(
+        HotkeyAction::NewNote,
+        cfg.note_hotkey_modifiers,
+        cfg.note_hotkey_vk,
+        "New note",
+    );
+    add(
+        HotkeyAction::ToggleNotes,
+        cfg.notes_toggle_hotkey_modifiers,
+        cfg.notes_toggle_hotkey_vk,
+        "Show or hide notes",
+    );
+    for p in &cfg.presets {
+        let action = HotkeyAction::ApplyPreset(p.id.clone());
+        add(action, p.hotkey_modifiers, p.hotkey_vk, &p.name);
     }
+    for a in &cfg.app_shortcuts {
+        let action = HotkeyAction::LaunchApp(a.id.clone());
+        add(action, a.hotkey_modifiers, a.hotkey_vk, &a.name);
+    }
+    list
 }
 
 pub fn make_chord_key(mods: u32, vk: u32) -> u32 {
     ((mods & 0x0F) << 16) | (vk & 0xFFFF)
 }
 
+/// Whether Windows would still hand out this shortcut.
+pub fn is_free(mods: u32, vk: u32) -> bool {
+    unsafe {
+        let ok = RegisterHotKey(std::ptr::null_mut(), 1, mods | MOD_NOREPEAT, vk) != 0;
+        if ok {
+            UnregisterHotKey(std::ptr::null_mut(), 1);
+        }
+        ok
+    }
+}
+
+#[derive(Default)]
+pub struct HotkeyManager {
+    by_id: HashMap<i32, HotkeyAction>,
+    by_chord: HashMap<u32, HotkeyAction>,
+}
+
 impl HotkeyManager {
     pub fn unregister_all(&mut self, hwnd: HWND) {
-        if !hwnd.is_null() {
-            for id in self.registered_ids.drain(..) {
-                unsafe {
-                    UnregisterHotKey(hwnd, id);
-                }
-            }
-        } else {
-            self.registered_ids.clear();
+        for (id, _) in self.by_id.drain() {
+            unsafe { UnregisterHotKey(hwnd, id) };
         }
-        self.by_id.clear();
         self.by_chord.clear();
     }
 
     pub fn register_all(&mut self, hwnd: HWND, cfg: &AppConfig) {
         self.unregister_all(hwnd);
-
-        if cfg.cycle_hotkey_vk != 0 {
-            let act = HotkeyAction::CyclePreset;
-            self.by_chord.insert(
-                make_chord_key(cfg.cycle_hotkey_modifiers, cfg.cycle_hotkey_vk),
-                act.clone(),
-            );
-            self.try_reg(
-                hwnd,
-                HOTKEY_CYCLE_ID,
-                cfg.cycle_hotkey_modifiers,
-                cfg.cycle_hotkey_vk,
-                act,
-            );
-        }
-
-        if cfg.hotkey_vk != 0 {
-            let act = HotkeyAction::QuickToggle;
-            self.by_chord.insert(
-                make_chord_key(cfg.hotkey_modifiers, cfg.hotkey_vk),
-                act.clone(),
-            );
-            self.try_reg(
-                hwnd,
-                HOTKEY_QUICK_TOGGLE_ID,
-                cfg.hotkey_modifiers,
-                cfg.hotkey_vk,
-                act,
-            );
-        }
-
-        for (i, p) in cfg.presets.iter().enumerate() {
-            if p.hotkey_vk == 0 {
-                continue;
-            }
-            let act = HotkeyAction::ApplyPreset(p.id.clone());
+        for (i, b) in bindings(cfg).into_iter().enumerate() {
+            let id = FIRST_ID + i as i32;
+            let chord = make_chord_key(b.mods, b.vk);
             self.by_chord
-                .insert(make_chord_key(p.hotkey_modifiers, p.hotkey_vk), act.clone());
-            self.try_reg(
-                hwnd,
-                HOTKEY_PRESET_BASE_ID + i as i32,
-                p.hotkey_modifiers,
-                p.hotkey_vk,
-                act,
-            );
-        }
-
-        for (i, a) in cfg.app_shortcuts.iter().enumerate() {
-            if a.hotkey_vk == 0 {
-                continue;
-            }
-            let act = HotkeyAction::LaunchApp(a.id.clone());
-            self.by_chord
-                .insert(make_chord_key(a.hotkey_modifiers, a.hotkey_vk), act.clone());
-            self.try_reg(
-                hwnd,
-                HOTKEY_APP_BASE_ID + i as i32,
-                a.hotkey_modifiers,
-                a.hotkey_vk,
-                act,
-            );
-        }
-    }
-
-    fn try_reg(&mut self, hwnd: HWND, id: i32, mods: u32, vk: u32, act: HotkeyAction) {
-        if hwnd.is_null() {
-            return;
-        }
-        unsafe {
-            if RegisterHotKey(hwnd, id, mods | MOD_NOREPEAT, vk) != 0 {
-                self.registered_ids.push(id);
-                self.by_id.insert(id, act);
+                .entry(chord)
+                .or_insert_with(|| b.action.clone());
+            if unsafe { RegisterHotKey(hwnd, id, b.mods | MOD_NOREPEAT, b.vk) } != 0 {
+                self.by_id.insert(id, b.action);
+            } else {
+                AppConfig::log(&format!("Shortcut for '{}' is taken", b.label));
             }
         }
     }

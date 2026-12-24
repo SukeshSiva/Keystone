@@ -86,7 +86,7 @@ impl HyperSettings {
 pub type DirectChordCallback = Arc<dyn Fn(u32, u32) -> bool + Send + Sync + 'static>;
 
 struct HookState {
-    settings: RwLock<HyperSettings>,
+    settings: RwLock<Arc<HyperSettings>>,
     direct_cb: RwLock<Option<DirectChordCallback>>,
     own_pid: u32,
     caps_held: Mutex<CapsState>,
@@ -114,7 +114,7 @@ pub struct HyperKeyEngine {
 
 impl HyperKeyEngine {
     pub fn new(cfg: &AppConfig) -> Self {
-        let settings = HyperSettings::from_config(cfg);
+        let settings = Arc::new(HyperSettings::from_config(cfg));
         let own_pid = unsafe { GetCurrentProcessId() };
         let state = GLOBAL_STATE
             .get_or_init(|| {
@@ -149,7 +149,7 @@ impl HyperKeyEngine {
         let new_settings = HyperSettings::from_config(cfg);
         let enable = new_settings.enabled;
         if let Ok(mut w) = self.state.settings.write() {
-            *w = new_settings;
+            *w = Arc::new(new_settings);
         }
         if enable {
             self.start();
@@ -288,7 +288,7 @@ fn uninstall_hook(state: &HookState) {
 fn reset_key_state(state: &HookState) {
     if let Ok(mut cs) = state.caps_held.lock() {
         if cs.hyper_down && !cs.active_hyper_vks.is_empty() {
-            let vks: Vec<u16> = cs.active_hyper_vks.drain(..).collect();
+            let vks = std::mem::take(&mut cs.active_hyper_vks);
             send_modifiers_up(&vks);
         }
         cs.hyper_down = false;
@@ -306,15 +306,6 @@ unsafe extern "system" fn hook_callback(n_code: i32, w_param: WPARAM, l_param: L
     };
 
     if n_code < 0 {
-        return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param);
-    }
-
-    let settings = match state.settings.read() {
-        Ok(g) => g.clone(),
-        Err(_) => return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param),
-    };
-
-    if !settings.enabled {
         return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param);
     }
 
@@ -337,6 +328,15 @@ unsafe extern "system" fn hook_callback(n_code: i32, w_param: WPARAM, l_param: L
         Err(_) => return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param),
     };
     let hook_id = cs.hook_id as HHOOK;
+
+    // Ordinary typing: nothing to do, and this runs for every key press.
+    if kb.vkCode != VK_CAPITAL as u32 && !cs.caps_held && cs.swallowed_keys.is_empty() {
+        return CallNextHookEx(hook_id, n_code, w_param, l_param);
+    }
+    let settings = match state.settings.read() {
+        Ok(g) if g.enabled => g.clone(),
+        _ => return CallNextHookEx(hook_id, n_code, w_param, l_param),
+    };
 
     // Swallow key-ups/repeats for direct chords already handled in-process
     if is_up && cs.swallowed_keys.remove(&kb.vkCode) {
@@ -368,7 +368,7 @@ unsafe extern "system" fn hook_callback(n_code: i32, w_param: WPARAM, l_param: L
             }
             cs.caps_held = false;
             if cs.hyper_down {
-                let vks: Vec<u16> = cs.active_hyper_vks.drain(..).collect();
+                let vks = std::mem::take(&mut cs.active_hyper_vks);
                 cs.hyper_down = false;
                 cs.caps_used_as_hyper = false;
                 drop(cs);
@@ -403,7 +403,7 @@ unsafe extern "system" fn hook_callback(n_code: i32, w_param: WPARAM, l_param: L
 
         if should_bypass_foreground(&settings, state.own_pid) {
             if cs.hyper_down && !cs.active_hyper_vks.is_empty() {
-                let vks: Vec<u16> = cs.active_hyper_vks.drain(..).collect();
+                let vks = std::mem::take(&mut cs.active_hyper_vks);
                 cs.hyper_down = false;
                 send_modifiers_up(&vks);
             }

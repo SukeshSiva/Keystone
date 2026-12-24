@@ -60,6 +60,21 @@ impl MonitorInfo {
         meta.push(state.to_string());
         format!("{}  ({})", self.friendly_name, meta.join(" · "))
     }
+
+    /// Connection and mode, for next to the name and state.
+    pub fn details(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.connection_type.is_empty() {
+            parts.push(self.connection_type.clone());
+        }
+        if self.width > 0 && self.height > 0 {
+            parts.push(format!("{}×{}", self.width, self.height));
+        }
+        if self.refresh_hz > 1.0 {
+            parts.push(format!("{:.0} Hz", self.refresh_hz));
+        }
+        parts.join(" · ")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -311,7 +326,7 @@ pub fn get_monitors(cfg: &mut AppConfig, update_profiles: bool) -> Vec<MonitorIn
                 }
             }
             if update_profiles {
-                cfg.upsert_profile(SavedMonitorProfile {
+                changed |= cfg.upsert_profile(SavedMonitorProfile {
                     stable_id: mi.stable_id.clone(),
                     friendly_name: mi.hardware_name.clone(),
                     custom_label: String::new(),
@@ -329,7 +344,6 @@ pub fn get_monitors(cfg: &mut AppConfig, update_profiles: bool) -> Vec<MonitorIn
                     scan_line_ordering: r.path.targetInfo.scanLineOrdering as u32,
                     ..Default::default()
                 });
-                changed = true;
             }
         } else if let Some(saved) = cfg.find_profile(&r.stable_id) {
             mi.width = saved.width;
@@ -412,13 +426,13 @@ pub fn build_preset_summary(cfg: &AppConfig, preset: &DisplayPreset) -> String {
     }
     let mut parts = Vec::new();
     if !on_names.is_empty() {
-        parts.push(format!("ON: {}", on_names.join(", ")));
+        parts.push(format!("On: {}", on_names.join(", ")));
     }
     if !off_names.is_empty() {
-        parts.push(format!("OFF: {}", off_names.join(", ")));
+        parts.push(format!("Off: {}", off_names.join(", ")));
     }
     if preset.disable_unlisted {
-        parts.push("Strict".to_string());
+        parts.push("All others off".to_string());
     }
     parts.join(" · ")
 }
@@ -487,7 +501,7 @@ pub fn set_monitors_enabled(cfg: &mut AppConfig, ids: &[String], enable: bool) -
 pub fn cycle_preset(cfg: &mut AppConfig) -> DisplayResult {
     let cycle: Vec<DisplayPreset> = cfg.cycle_presets().into_iter().cloned().collect();
     if cycle.is_empty() {
-        return DisplayResult::fail("No presets are marked 'Include in cycle'.");
+        return DisplayResult::fail("No presets to switch between.");
     }
     let mut next_idx = 0;
     if !cfg.last_applied_preset_id.is_empty() {

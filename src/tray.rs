@@ -1,6 +1,6 @@
 use crate::config::AppConfig;
 use crate::core::display;
-use crate::core::hotkeys::{HotkeyAction, HotkeyManager};
+use crate::core::hotkeys::{self, HotkeyAction, HotkeyManager};
 use crate::core::hyperkey::HyperKeyEngine;
 use crate::core::keep_awake::{KeepAwakeEngine, KeepAwakeMode};
 use crate::core::launcher;
@@ -8,27 +8,39 @@ use crate::icon;
 use crate::ipc::{wide, Messages, DAEMON_WINDOW_CLASS};
 use crate::notes;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::CreateBitmap;
+use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::RemoteDesktop::WTSRegisterSessionNotification;
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DispatchMessageW, FindWindowW, GetMessageW, GetSystemMetrics, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SetTimer, TranslateMessage, HICON, ICONINFO, MSG,
-    SM_CXSMICON, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    DispatchMessageW, FindWindowW, GetMessageW, GetSystemMetrics, KillTimer, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer, TranslateMessage, HICON,
+    ICONINFO, MSG, SM_CXSMICON, WM_APP, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_ENDSESSION,
+    WM_HOTKEY, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSW,
 };
 
 const WM_TRAY_ICON: u32 = WM_APP + 42;
-const TIMER_AWAKE_EXPIRY: usize = 1;
+const TIMER_TICK: usize = 1;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
+
+/// The Hyper Key shortcut pressed while one is being recorded.
+static RECORDED: AtomicU32 = AtomicU32::new(0);
+
+/// Ends a shortcut recording whose window went away.
+const TIMER_RECORDING: usize = 2;
+const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+const WTS_SESSION_UNLOCK: usize = 8;
 
 const WM_DIRECT_CHORD: u32 = WM_APP + 43;
 
@@ -47,6 +59,7 @@ struct DaemonState {
     panel: Option<(std::process::Child, bool)>,
     panel_closed_at: Option<(Instant, bool)>,
     taskbar_created: u32,
+    tip: String,
 }
 
 thread_local! {
@@ -89,26 +102,11 @@ pub fn run_daemon(cfg: AppConfig, msgs: Messages, open_ui_on_start: bool) {
         // Explorer broadcasts this when it (re)starts, which drops all tray icons.
         let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
 
-        let mut hyper = HyperKeyEngine::new(&cfg);
-        let awake = KeepAwakeEngine::new(cfg.keep_awake_always_on, cfg.keep_awake_keep_screen_on);
-        let mut hotkeys = HotkeyManager::default();
-        hotkeys.register_all(hwnd, &cfg);
-
-        // Register direct chord table with hook thread for zero-latency swallowing
-        let direct_table: std::collections::HashSet<u32> = build_direct_set(&cfg);
-        let direct_hwnd = hwnd as usize;
-        hyper.set_direct_chord_handler(Arc::new(move |mods, vk| {
-            let packed = ((mods & 0x0F) << 16) | (vk & 0xFFFF);
-            if direct_table.contains(&packed) {
-                PostMessageW(direct_hwnd as HWND, WM_DIRECT_CHORD, packed as usize, 0);
-                true
-            } else {
-                false
-            }
-        }));
-        hyper.sync_config(&cfg);
-
-        SetTimer(hwnd, TIMER_AWAKE_EXPIRY, 1000, None);
+        let hyper = HyperKeyEngine::new(&cfg);
+        let awake = KeepAwakeEngine::new(&cfg);
+        let hotkeys = HotkeyManager::default();
+        // Tells when the PC is unlocked.
+        WTSRegisterSessionNotification(hwnd, 0);
 
         DAEMON.with(|slot| {
             *slot.borrow_mut() = Some(DaemonState {
@@ -125,9 +123,17 @@ pub fn run_daemon(cfg: AppConfig, msgs: Messages, open_ui_on_start: bool) {
                 panel: None,
                 panel_closed_at: None,
                 taskbar_created,
+                tip: String::new(),
             });
         });
-        with_state(|st| ensure_tray_icon(st));
+        with_state(|st| {
+            set_shortcuts(st, true);
+            st.hyper.sync_config(&st.cfg);
+            ensure_tray_icon(st);
+            if !open_ui_on_start {
+                apply_startup_preset(st);
+            }
+        });
         notes::init();
 
         AppConfig::log("Keystone daemon started (headless tray mode)");
@@ -158,29 +164,83 @@ pub fn run_daemon(cfg: AppConfig, msgs: Messages, open_ui_on_start: bool) {
     }
 }
 
-fn build_direct_set(cfg: &AppConfig) -> std::collections::HashSet<u32> {
-    use crate::core::hotkeys::make_chord_key;
-    let mut set = std::collections::HashSet::new();
-    if cfg.cycle_hotkey_vk != 0 {
-        set.insert(make_chord_key(
-            cfg.cycle_hotkey_modifiers,
-            cfg.cycle_hotkey_vk,
-        ));
+/// Turns all shortcuts on, or off while a new one is being recorded.
+fn set_shortcuts(st: &mut DaemonState, on: bool) {
+    let mut direct = std::collections::HashSet::new();
+    if on {
+        st.hotkeys.register_all(st.hwnd, &st.cfg);
+        let chords = hotkeys::bindings(&st.cfg);
+        direct.extend(chords.iter().map(|b| hotkeys::make_chord_key(b.mods, b.vk)));
+    } else {
+        st.hotkeys.unregister_all(st.hwnd);
     }
-    if cfg.hotkey_vk != 0 {
-        set.insert(make_chord_key(cfg.hotkey_modifiers, cfg.hotkey_vk));
+    // Hyper chords are answered from the hook itself, so no app sees them first.
+    let hwnd = st.hwnd as usize;
+    st.hyper.set_direct_chord_handler(Arc::new(move |mods, vk| {
+        let chord = hotkeys::make_chord_key(mods, vk);
+        direct.contains(&chord)
+            && unsafe { PostMessageW(hwnd as HWND, WM_DIRECT_CHORD, chord as usize, 0) } != 0
+    }));
+}
+
+/// Takes over what other Keystone processes saved.
+fn refresh_config(st: &mut DaemonState) {
+    match AppConfig::read() {
+        Ok(Some(cfg)) => st.cfg = cfg,
+        Ok(None) => {}
+        Err(e) => AppConfig::log(&format!("Reading the settings failed: {e}")),
     }
-    for p in &cfg.presets {
-        if p.hotkey_vk != 0 {
-            set.insert(make_chord_key(p.hotkey_modifiers, p.hotkey_vk));
+}
+
+fn apply_startup_preset(st: &mut DaemonState) {
+    if st.cfg.startup_preset_id.is_empty() {
+        return;
+    }
+    if let Some(p) = st.cfg.find_preset(&st.cfg.startup_preset_id).cloned() {
+        let r = display::apply_preset(&mut st.cfg, &p);
+        report(st, r);
+    }
+}
+
+fn report(st: &DaemonState, r: display::DisplayResult) {
+    AppConfig::log(&r.message);
+    if !r.ok {
+        notify(st, "Displays", &r.message);
+    }
+}
+
+/// Shows a Windows notification.
+fn notify(st: &DaemonState, title: &str, text: &str) {
+    if !st.cfg.show_notifications {
+        return;
+    }
+    unsafe {
+        let mut nid = icon_data(st);
+        nid.uFlags |= NIF_INFO;
+        nid.dwInfoFlags = NIIF_NOSOUND;
+        copy_text(&mut nid.szInfoTitle, title);
+        copy_text(&mut nid.szInfo, text);
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+fn copy_text(to: &mut [u16], text: &str) {
+    let room = to.len() - 1;
+    for (slot, c) in to[..room].iter_mut().zip(text.encode_utf16()) {
+        *slot = c;
+    }
+}
+
+/// The timer only runs while there is something to wait for.
+fn update_timer(st: &DaemonState) {
+    let needed = !st.icon_added || matches!(st.awake.mode(), KeepAwakeMode::Until(_));
+    unsafe {
+        if needed {
+            SetTimer(st.hwnd, TIMER_TICK, 1000, None);
+        } else {
+            KillTimer(st.hwnd, TIMER_TICK);
         }
     }
-    for a in &cfg.app_shortcuts {
-        if a.hotkey_vk != 0 {
-            set.insert(make_chord_key(a.hotkey_modifiers, a.hotkey_vk));
-        }
-    }
-    set
 }
 
 fn spawn_ui_process() {
@@ -219,12 +279,8 @@ fn toggle_panel(st: &mut DaemonState, controls: bool) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg(if controls { "--controls" } else { "--panel" });
-    if st.awake.is_active() {
-        cmd.env("KEYSTONE_AWAKE", st.awake.status_text());
-    }
-    match cmd.spawn() {
+    let arg = if controls { "--controls" } else { "--panel" };
+    match std::process::Command::new(exe).arg(arg).spawn() {
         Ok(child) => {
             unsafe { AllowSetForegroundWindow(child.id()) };
             st.panel = Some((child, controls));
@@ -261,11 +317,52 @@ unsafe extern "system" fn daemon_wnd_proc(
             return 0;
         }
     }
+    if msg == WM_COPYDATA && lparam != 0 {
+        let data = &*(lparam as *const COPYDATASTRUCT);
+        if data.lpData.is_null() || data.cbData == 0 {
+            return notes::set_text(data.dwData as u32, String::new()) as LRESULT;
+        }
+        let bytes = std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize);
+        return match std::str::from_utf8(bytes) {
+            Ok(text) => notes::set_text(data.dwData as u32, text.to_owned()) as LRESULT,
+            Err(_) => 0,
+        };
+    }
+    if with_state(|st| msg == st.msgs.recording && wparam == 2) == Some(true) {
+        return RECORDED.swap(0, Ordering::SeqCst) as LRESULT;
+    }
+    if with_state(|st| msg == st.msgs.panel_closed) == Some(true) {
+        notes::sync_all(); // Saves what was typed in the panel to its file.
+    }
     if msg == WM_ENDSESSION {
         notes::sync_all();
     }
     if msg == WM_TRAY_ICON && lparam as u32 == WM_LBUTTONUP {
         notes::sync_all(); // Picks up files edited elsewhere before the panel reads them.
+    }
+
+    // Notes open windows too, so they run after the state is free again.
+    let action = with_state(|st| match msg {
+        WM_HOTKEY => st.hotkeys.lookup_id(wparam as i32),
+        WM_DIRECT_CHORD => st
+            .hotkeys
+            .lookup_chord(wparam as u32 >> 16, wparam as u32 & 0xFFFF),
+        _ => None,
+    });
+    match action.flatten() {
+        Some(HotkeyAction::NewNote) => {
+            notes::create();
+            return 0;
+        }
+        Some(HotkeyAction::ToggleNotes) => {
+            notes::toggle_all();
+            return 0;
+        }
+        Some(act) => {
+            with_state(|st| execute_action(st, act));
+            return 0;
+        }
+        None => {}
     }
 
     let handled = with_state(|st| {
@@ -292,33 +389,26 @@ unsafe extern "system" fn daemon_wnd_proc(
             return false;
         }
 
-        if msg == WM_HOTKEY {
-            if let Some(act) = st.hotkeys.lookup_id(wparam as i32) {
-                execute_action(st, act);
-            }
-            return true;
-        }
-
-        if msg == WM_DIRECT_CHORD {
-            let packed = wparam as u32;
-            let mods = (packed >> 16) & 0x0F;
-            let vk = packed & 0xFFFF;
-            if let Some(act) = st.hotkeys.lookup_chord(mods, vk) {
-                execute_action(st, act);
-            }
-            return true;
-        }
-
-        if msg == WM_TIMER && wparam == TIMER_AWAKE_EXPIRY {
+        if msg == WM_TIMER && wparam == TIMER_TICK {
             // The taskbar may not be ready yet right after sign-in.
             if !st.icon_added {
                 ensure_tray_icon(st);
             }
-            if st.awake.check_expiry() {
-                st.cfg.keep_awake_always_on = false;
-                let _ = st.cfg.save();
-                update_tray_icon(st);
+            if st.awake.expired() {
+                if let Ok(cfg) = AppConfig::update(|c| c.keep_awake_until = 0) {
+                    st.cfg = cfg;
+                } else {
+                    st.cfg.keep_awake_until = 0;
+                }
+                st.awake.sync(&st.cfg);
+                notify(
+                    st,
+                    "Keep Awake is off",
+                    "The timer ended, so your PC can sleep again.",
+                );
             }
+            update_tray_icon(st);
+            update_timer(st);
             return true;
         }
 
@@ -327,7 +417,31 @@ unsafe extern "system" fn daemon_wnd_proc(
         {
             AppConfig::log("Power resume: reinstalling HyperKey hook & hotkeys");
             st.hyper.reinstall();
-            st.hotkeys.register_all(st.hwnd, &st.cfg);
+            set_shortcuts(st, true);
+            return true;
+        }
+        // Windows can drop the keyboard hook while the PC is locked.
+        if msg == WM_WTSSESSION_CHANGE && wparam == WTS_SESSION_UNLOCK {
+            st.hyper.reinstall();
+            return true;
+        }
+        if msg == st.msgs.recording && wparam < 2 {
+            set_shortcuts(st, wparam == 0);
+            RECORDED.store(0, Ordering::SeqCst);
+            if wparam == 1 {
+                st.hyper.set_direct_chord_handler(Arc::new(|mods, vk| {
+                    RECORDED.store(hotkeys::make_chord_key(mods, vk), Ordering::SeqCst);
+                    true
+                }));
+                SetTimer(st.hwnd, TIMER_RECORDING, 30_000, None);
+            } else {
+                KillTimer(st.hwnd, TIMER_RECORDING);
+            }
+            return true;
+        }
+        if msg == WM_TIMER && wparam == TIMER_RECORDING {
+            KillTimer(st.hwnd, TIMER_RECORDING);
+            set_shortcuts(st, true);
             return true;
         }
 
@@ -340,34 +454,16 @@ unsafe extern "system" fn daemon_wnd_proc(
             return true;
         }
         if msg == st.msgs.hyper_toggle {
-            let (fresh, _) = AppConfig::load();
-            st.cfg.hyper_key_enabled = fresh.hyper_key_enabled;
+            refresh_config(st);
             st.hyper.sync_config(&st.cfg);
             update_tray_icon(st);
             return true;
         }
         if msg == st.msgs.awake_toggle {
-            let (fresh, _) = AppConfig::load();
-            st.cfg.keep_awake_always_on = fresh.keep_awake_always_on;
-            st.cfg.keep_awake_keep_screen_on = fresh.keep_awake_keep_screen_on;
-            st.awake
-                .set_keep_screen_on(st.cfg.keep_awake_keep_screen_on);
-            if st.cfg.keep_awake_always_on {
-                st.awake.set_indefinite();
-            } else {
-                st.awake.set_off();
-            }
+            refresh_config(st);
+            st.awake.sync(&st.cfg);
             update_tray_icon(st);
-            return true;
-        }
-        if msg == st.msgs.awake_timed {
-            let mins = wparam as u64;
-            st.cfg.keep_awake_always_on = false;
-            let _ = st.cfg.save();
-            st.awake.set_timed(Duration::from_secs(mins * 60));
-            unsafe {
-                update_tray_icon(st);
-            }
+            update_timer(st);
             return true;
         }
         if msg == st.msgs.quit || msg == WM_CLOSE || msg == WM_DESTROY {
@@ -387,57 +483,41 @@ unsafe extern "system" fn daemon_wnd_proc(
 }
 
 fn reload_daemon_config(st: &mut DaemonState) {
-    let (fresh, _) = AppConfig::load();
-    st.cfg = fresh;
-    st.awake
-        .set_keep_screen_on(st.cfg.keep_awake_keep_screen_on);
-    if st.cfg.keep_awake_always_on && st.awake.mode() != KeepAwakeMode::Timed {
-        st.awake.set_indefinite();
-    } else if !st.cfg.keep_awake_always_on && st.awake.mode() == KeepAwakeMode::Indefinite {
-        st.awake.set_off();
-    }
-    st.hotkeys.register_all(st.hwnd, &st.cfg);
-    let direct_table = build_direct_set(&st.cfg);
-    let direct_hwnd = st.hwnd as usize;
-    st.hyper.set_direct_chord_handler(Arc::new(move |mods, vk| {
-        let packed = ((mods & 0x0F) << 16) | (vk & 0xFFFF);
-        if direct_table.contains(&packed) {
-            unsafe {
-                PostMessageW(direct_hwnd as HWND, WM_DIRECT_CHORD, packed as usize, 0);
-            }
-            true
-        } else {
-            false
-        }
-    }));
+    refresh_config(st);
+    st.awake.sync(&st.cfg);
+    set_shortcuts(st, true);
     st.hyper.sync_config(&st.cfg);
-    unsafe {
-        update_tray_icon(st);
-    }
+    unsafe { update_tray_icon(st) };
+    update_timer(st);
 }
 
 fn execute_action(st: &mut DaemonState, act: HotkeyAction) {
+    refresh_config(st);
     match act {
+        HotkeyAction::NewNote | HotkeyAction::ToggleNotes => {}
         HotkeyAction::CyclePreset => {
             let r = display::cycle_preset(&mut st.cfg);
-            AppConfig::log(&format!("Cycle preset: {}", r.message));
+            report(st, r);
         }
         HotkeyAction::QuickToggle => {
             let ids = st.cfg.selected_monitor_ids.clone();
             let r = display::toggle_monitors(&mut st.cfg, &ids);
-            AppConfig::log(&format!("Quick toggle: {}", r.message));
+            report(st, r);
         }
         HotkeyAction::ApplyPreset(id) => {
             if let Some(p) = st.cfg.find_preset(&id).cloned() {
                 let r = display::apply_preset(&mut st.cfg, &p);
-                AppConfig::log(&format!("Apply preset: {}", r.message));
+                report(st, r);
             }
         }
         HotkeyAction::LaunchApp(id) => {
             if let Some(a) = st.cfg.find_app(&id).cloned() {
                 match launcher::execute_shortcut(&a) {
                     Ok(m) => AppConfig::log(&m),
-                    Err(e) => AppConfig::log(&e),
+                    Err(e) => {
+                        AppConfig::log(&e);
+                        notify(st, &a.name, &e);
+                    }
                 }
             }
         }
@@ -445,12 +525,15 @@ fn execute_action(st: &mut DaemonState, act: HotkeyAction) {
 }
 
 fn tip_text(cfg: &AppConfig, awake: &KeepAwakeEngine) -> String {
-    let h = if cfg.hyper_key_enabled { "ON" } else { "OFF" };
-    if awake.is_active() {
-        format!("Keystone · Hyper {h} · {}", awake.status_text())
-    } else {
-        format!("Keystone · Hyper {h}")
+    let hyper = if cfg.hyper_key_enabled { "on" } else { "off" };
+    let mut tip = format!("Keystone\nHyper Key: {hyper}");
+    if awake.mode() != KeepAwakeMode::Off {
+        tip += &format!(
+            "\nKeep Awake: {}",
+            awake.mode().status_text().to_lowercase()
+        );
     }
+    tip
 }
 
 unsafe fn ensure_tray_icon(st: &mut DaemonState) {
@@ -460,6 +543,7 @@ unsafe fn ensure_tray_icon(st: &mut DaemonState) {
     st.icon_added = Shell_NotifyIconW(NIM_ADD, &nid) != 0
         // Already there, for example after a call that timed out.
         || Shell_NotifyIconW(NIM_MODIFY, &nid) != 0;
+    update_timer(st);
 }
 
 unsafe fn icon_data(st: &DaemonState) -> NOTIFYICONDATAW {
@@ -473,14 +557,16 @@ unsafe fn icon_data(st: &DaemonState) -> NOTIFYICONDATAW {
     } else {
         st.icon_paused
     };
-    let tip = wide(&tip_text(&st.cfg, &st.awake));
-    let n = tip.len().min(nid.szTip.len());
-    nid.szTip[..n].copy_from_slice(&tip[..n]);
+    copy_text(&mut nid.szTip, &tip_text(&st.cfg, &st.awake));
     nid
 }
 
-unsafe fn update_tray_icon(st: &DaemonState) {
-    Shell_NotifyIconW(NIM_MODIFY, &icon_data(st));
+unsafe fn update_tray_icon(st: &mut DaemonState) {
+    let tip = tip_text(&st.cfg, &st.awake);
+    if tip != st.tip {
+        st.tip = tip;
+        Shell_NotifyIconW(NIM_MODIFY, &icon_data(st));
+    }
 }
 
 /// Switches between the white and the dark mark when the taskbar theme changes.
@@ -492,7 +578,7 @@ unsafe fn refresh_icon_theme(st: &mut DaemonState) {
     let old = (st.icon_active, st.icon_paused);
     st.light_mark = light_mark;
     (st.icon_active, st.icon_paused) = create_icons(light_mark);
-    update_tray_icon(st);
+    Shell_NotifyIconW(NIM_MODIFY, &icon_data(st));
     DestroyIcon(old.0);
     DestroyIcon(old.1);
 }

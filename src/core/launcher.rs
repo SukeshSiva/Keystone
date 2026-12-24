@@ -1,17 +1,20 @@
 use crate::config::AppShortcut;
-use crate::ipc::wide;
+use crate::ipc::{force_foreground, wide};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
+use windows_sys::Win32::Storage::Packaging::Appx::{
+    GetPackagePathByFullName, GetPackagesByPackageFamily,
+};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    IsWindowVisible, ShowWindow, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
 };
 
 #[derive(Debug, Clone)]
@@ -39,6 +42,15 @@ pub fn execute_shortcut(item: &AppShortcut) -> Result<String, String> {
         }
     }
 
+    let current = current_package_path(target);
+    let target = current.as_deref().unwrap_or(target);
+    let target = &with_scheme(target);
+    // Programs expect to start in their own folder, not in Keystone's.
+    let dir = Path::new(target)
+        .parent()
+        .filter(|p| p.is_absolute())
+        .map(|p| wide(&p.to_string_lossy()));
+
     let op = wide("open");
     let file = wide(target);
     let args = if item.arguments.trim().is_empty() {
@@ -54,7 +66,7 @@ pub fn execute_shortcut(item: &AppShortcut) -> Result<String, String> {
             args.as_ref()
                 .map(|a| a.as_ptr())
                 .unwrap_or(std::ptr::null()),
-            std::ptr::null(),
+            dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
             SW_SHOWNORMAL,
         )
     };
@@ -62,9 +74,85 @@ pub fn execute_shortcut(item: &AppShortcut) -> Result<String, String> {
         Ok(format!("Launched {}", item.name))
     } else {
         Err(format!(
-            "Failed to launch '{}' (code {})",
-            item.name, res as isize
+            "Couldn't open {}. Check its path under Apps.",
+            item.name
         ))
+    }
+}
+
+pub fn open_folder(path: &Path) {
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+}
+
+/// Adds https:// to addresses typed without it, like github.com/me.
+fn with_scheme(target: &str) -> String {
+    let host = target.split('/').next().unwrap_or("");
+    let file = host.to_lowercase();
+    let is_file = [".exe", ".lnk", ".bat", ".cmd", ".msc", ".cpl"]
+        .iter()
+        .any(|e| file.ends_with(e));
+    let is_host = host.contains('.')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && host
+            .chars()
+            .all(|c| c.is_alphanumeric() || ".-".contains(c));
+    if is_host && !is_file && !Path::new(target).exists() {
+        format!("https://{target}")
+    } else {
+        target.to_owned()
+    }
+}
+
+/// Store apps live in a folder named after their version, which an update replaces.
+/// Finds the current one for a path that is gone.
+fn current_package_path(target: &str) -> Option<String> {
+    if Path::new(target).exists() {
+        return None;
+    }
+    let at = target.to_lowercase().find("\\windowsapps\\")?;
+    let (package, inside) = target.get(at + 13..)?.split_once('\\')?;
+    // Name_Version_Architecture_Resource_PublisherId
+    let family = format!(
+        "{}_{}",
+        package.split('_').next()?,
+        package.rsplit('_').next()?
+    );
+    unsafe {
+        let family = wide(&family);
+        let (mut count, mut len) = (0u32, 0u32);
+        GetPackagesByPackageFamily(
+            family.as_ptr(),
+            &mut count,
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+        );
+        if count == 0 {
+            return None;
+        }
+        let mut names = vec![std::ptr::null_mut(); count as usize];
+        let mut buf = vec![0u16; len as usize];
+        let rc = GetPackagesByPackageFamily(
+            family.as_ptr(),
+            &mut count,
+            names.as_mut_ptr(),
+            &mut len,
+            buf.as_mut_ptr(),
+        );
+        if rc != 0 {
+            return None;
+        }
+        names.iter().find_map(|&name| {
+            let mut path = [0u16; 1024];
+            let mut len = path.len() as u32;
+            if GetPackagePathByFullName(name, &mut len, path.as_mut_ptr()) != 0 || len == 0 {
+                return None;
+            }
+            let root = String::from_utf16_lossy(&path[..len as usize - 1]);
+            let full = format!("{root}\\{inside}");
+            Path::new(&full).exists().then_some(full)
+        })
     }
 }
 
@@ -108,7 +196,7 @@ unsafe extern "system" fn focus_enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
             } else {
                 ShowWindow(hwnd, SW_SHOW);
             }
-            SetForegroundWindow(hwnd);
+            force_foreground(hwnd);
             ctx.found = true;
             return 0;
         }
@@ -196,4 +284,23 @@ unsafe fn query_process_path(pid: u32) -> Option<String> {
             .to_string_lossy()
             .to_string(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_addresses_get_a_scheme() {
+        assert_eq!(with_scheme("github.com/me"), "https://github.com/me");
+        for same in [
+            "notepad.exe",
+            "https://a.b",
+            "C:\\a.b\\c",
+            "ms-settings:",
+            "calc",
+        ] {
+            assert_eq!(with_scheme(same), same);
+        }
+    }
 }

@@ -1,17 +1,24 @@
-use crate::config::{format_hotkey, normalize_exe_name, AppConfig, AppShortcut, DisplayPreset};
+use crate::config::{
+    format_vk, normalize_exe_name, unix_now, AppConfig, AppShortcut, DisplayPreset,
+};
 use crate::core::autostart;
 use crate::core::display::{self, MonitorInfo};
+use crate::core::hotkeys::{self, HotkeyAction};
+use crate::core::keep_awake::KeepAwakeMode;
 use crate::core::launcher::{self, RunningProcess};
 use crate::ipc::{self, Messages};
 use crate::note_files;
 use crate::ui::theme::{self, glyph};
 use eframe::egui::{self, Margin, RichText, Vec2};
+use std::time::{Duration, Instant, SystemTime};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LWIN, VK_RWIN};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Displays,
     HyperKey,
     Apps,
+    Notes,
     Settings,
 }
 
@@ -33,18 +40,26 @@ pub struct KeystoneUi {
     msgs: Messages,
     tab: Tab,
     status: String,
+    /// Puts back what was just deleted.
+    undo: Option<Box<dyn FnOnce(&mut AppConfig)>>,
+    cfg_seen: Option<SystemTime>,
     monitors: Vec<MonitorInfo>,
     manual_exe: String,
     autostart_on: bool,
 
     // Modals
     show_proc_picker: bool,
+    /// Whether the picker fills in the app shortcut being edited.
+    pick_target: bool,
+    renaming: Option<(String, String, String)>,
     proc_search: String,
     proc_rows: Vec<RunningProcess>,
 
     editing_preset: Option<DisplayPreset>,
     editing_app: Option<AppShortcut>,
     recording_for: Option<RecordTarget>,
+    /// What the tray process was told is being recorded, and since when.
+    recording: Option<(RecordTarget, Instant)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +68,8 @@ enum RecordTarget {
     App,
     Cycle,
     QuickToggle,
+    NewNote,
+    ToggleNotes,
 }
 
 impl KeystoneUi {
@@ -66,23 +83,48 @@ impl KeystoneUi {
             msgs,
             tab: Tab::Displays,
             status: String::new(),
+            undo: None,
+            cfg_seen: AppConfig::saved_at(),
             monitors,
             manual_exe: String::new(),
             autostart_on,
             show_proc_picker: false,
+            pick_target: false,
+            renaming: None,
             proc_search: String::new(),
             proc_rows: Vec::new(),
             editing_preset: None,
             editing_app: None,
             recording_for: None,
+            recording: None,
         }
     }
 
+    /// Takes over what the tray or its panels saved, so that saving here keeps it.
+    fn refresh_config(&mut self) {
+        let saved = AppConfig::saved_at();
+        if saved != self.cfg_seen {
+            if let Ok(Some(mut cfg)) = AppConfig::read() {
+                cfg.window_width = self.cfg.window_width;
+                cfg.window_height = self.cfg.window_height;
+                self.cfg = cfg;
+                self.cfg_seen = saved;
+            }
+        }
+    }
+
+    fn deleted(&mut self, what: String, undo: impl FnOnce(&mut AppConfig) + 'static) {
+        self.save_and_reload(what);
+        self.undo = Some(Box::new(undo));
+    }
+
     fn save_and_reload(&mut self, status_msg: impl Into<String>) {
+        self.undo = None;
         if let Err(e) = self.cfg.save() {
             self.status = format!("Save failed: {e}");
             return;
         }
+        self.cfg_seen = AppConfig::saved_at();
         ipc::notify_daemon(self.msgs.reload, 0, 0);
         self.status = status_msg.into();
     }
@@ -92,79 +134,203 @@ impl KeystoneUi {
         self.status = format!("Detected {} display(s)", self.monitors.len());
     }
 
+    fn slot(&mut self, target: RecordTarget) -> Option<(&mut u32, &mut u32)> {
+        let c = &mut self.cfg;
+        Some(match target {
+            RecordTarget::Cycle => (&mut c.cycle_hotkey_modifiers, &mut c.cycle_hotkey_vk),
+            RecordTarget::QuickToggle => (&mut c.hotkey_modifiers, &mut c.hotkey_vk),
+            RecordTarget::NewNote => (&mut c.note_hotkey_modifiers, &mut c.note_hotkey_vk),
+            RecordTarget::ToggleNotes => (
+                &mut c.notes_toggle_hotkey_modifiers,
+                &mut c.notes_toggle_hotkey_vk,
+            ),
+            RecordTarget::Preset => {
+                let p = self.editing_preset.as_mut()?;
+                (&mut p.hotkey_modifiers, &mut p.hotkey_vk)
+            }
+            RecordTarget::App => {
+                let a = self.editing_app.as_mut()?;
+                (&mut a.hotkey_modifiers, &mut a.hotkey_vk)
+            }
+        })
+    }
+
+    fn action_of(&self, target: RecordTarget) -> Option<HotkeyAction> {
+        Some(match target {
+            RecordTarget::Cycle => HotkeyAction::CyclePreset,
+            RecordTarget::QuickToggle => HotkeyAction::QuickToggle,
+            RecordTarget::NewNote => HotkeyAction::NewNote,
+            RecordTarget::ToggleNotes => HotkeyAction::ToggleNotes,
+            RecordTarget::Preset => {
+                HotkeyAction::ApplyPreset(self.editing_preset.as_ref()?.id.clone())
+            }
+            RecordTarget::App => HotkeyAction::LaunchApp(self.editing_app.as_ref()?.id.clone()),
+        })
+    }
+
+    /// Why this can't be the shortcut for `target`.
+    fn shortcut_problem(&self, target: RecordTarget, mods: u32, vk: u32) -> Option<String> {
+        const SHIFT: u32 = 0x0004;
+        let function_key = (0x70..=0x87).contains(&vk);
+        if mods & !SHIFT == 0 && !function_key {
+            return Some(format!(
+                "{} alone would stop working everywhere. Add Ctrl, Alt or the Hyper Key.",
+                format_vk(vk)
+            ));
+        }
+        let own = self.action_of(target);
+        let chord = hotkeys::make_chord_key(mods, vk);
+        let used = hotkeys::bindings(&self.cfg).into_iter().find(|b| {
+            hotkeys::make_chord_key(b.mods, b.vk) == chord && Some(&b.action) != own.as_ref()
+        });
+        if let Some(b) = used {
+            return Some(format!("Already used for {}. Try another.", b.label));
+        }
+        // The Hyper Key works even where another app has the same keys.
+        let hyper = self.cfg.hyper_key_enabled && mods == self.cfg.hyper_modifier_flags();
+        if !hyper && !hotkeys::is_free(mods, vk) {
+            return Some("Windows or another app already uses that. Try another.".into());
+        }
+        None
+    }
+
     fn capture_hotkey(&mut self, ctx: &egui::Context) {
+        let gone = match self.recording_for {
+            Some(RecordTarget::Preset) => self.editing_preset.is_none(),
+            Some(RecordTarget::App) => self.editing_app.is_none(),
+            _ => false,
+        };
+        let expired = self
+            .recording
+            .is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(25));
+        let away = ctx.input(|i| i.viewport().focused == Some(false));
+        if gone || expired || away {
+            self.recording_for = None;
+        }
+        // The tray process pauses its shortcuts meanwhile, so they can be pressed here.
+        if self.recording_for != self.recording.map(|(t, _)| t) {
+            let on = self.recording_for.is_some();
+            ipc::ask_daemon(self.msgs.recording, on as usize, 0);
+            self.recording = self.recording_for.map(|t| (t, Instant::now()));
+            if on {
+                self.status.clear();
+            }
+        }
         let Some(target) = self.recording_for else {
             return;
         };
-        let mut captured: Option<(u32, u32)> = None;
+        ctx.request_repaint_after(Duration::from_millis(50));
+
+        let mut captured = None;
         let mut cancel = false;
-
-        ctx.input(|i| {
-            for ev in &i.events {
-                if let egui::Event::Key {
-                    key,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                    ..
-                } = ev
-                {
-                    if *key == egui::Key::Escape {
-                        cancel = true;
-                        break;
-                    }
-                    if let Some(vk) = egui_key_to_vk(*key) {
-                        let mut m = 0u32;
-                        if modifiers.alt {
-                            m |= 0x0001;
-                        }
-                        if modifiers.ctrl {
-                            m |= 0x0002;
-                        }
-                        if modifiers.shift {
-                            m |= 0x0004;
-                        }
-                        if modifiers.mac_cmd || modifiers.command {
-                            // keep Windows cmd separate
-                        }
-                        captured = Some((m, vk));
-                        break;
-                    }
-                }
-            }
+        // Taken out, so that Space or Tab don't also press a button.
+        let events = ctx.input_mut(|i| {
+            let (keys, rest) = std::mem::take(&mut i.events)
+                .into_iter()
+                .partition::<Vec<_>, _>(|e| matches!(e, egui::Event::Key { .. }));
+            i.events = rest;
+            keys
         });
-
+        for ev in events {
+            let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } = ev
+            else {
+                continue;
+            };
+            if key == egui::Key::Escape && modifiers.is_none() {
+                cancel = true;
+                break;
+            }
+            if let Some(vk) = egui_key_to_vk(key) {
+                let win =
+                    unsafe { GetKeyState(VK_LWIN as i32) < 0 || GetKeyState(VK_RWIN as i32) < 0 };
+                let mods = modifiers.alt as u32
+                    | (modifiers.ctrl as u32) << 1
+                    | (modifiers.shift as u32) << 2
+                    | (win as u32) << 3;
+                captured = Some((mods, vk));
+                break;
+            }
+        }
+        // Hyper Key shortcuts never reach this window: the tray process has them.
+        if let Some(chord) = ipc::ask_daemon(self.msgs.recording, 2, 0).filter(|&c| c != 0) {
+            captured = Some((chord as u32 >> 16, chord as u32 & 0xFFFF));
+        }
         if cancel {
             self.recording_for = None;
+            self.status.clear();
             return;
         }
-        if let Some((mods, vk)) = captured {
-            match target {
-                RecordTarget::Preset => {
-                    if let Some(ref mut p) = self.editing_preset {
-                        p.hotkey_modifiers = mods;
-                        p.hotkey_vk = vk;
-                    }
-                }
-                RecordTarget::App => {
-                    if let Some(ref mut a) = self.editing_app {
-                        a.hotkey_modifiers = mods;
-                        a.hotkey_vk = vk;
-                    }
-                }
-                RecordTarget::Cycle => {
-                    self.cfg.cycle_hotkey_modifiers = mods;
-                    self.cfg.cycle_hotkey_vk = vk;
-                    self.save_and_reload("Updated Cycle shortcut");
-                }
-                RecordTarget::QuickToggle => {
-                    self.cfg.hotkey_modifiers = mods;
-                    self.cfg.hotkey_vk = vk;
-                    self.save_and_reload("Updated Quick Toggle shortcut");
-                }
-            }
-            self.recording_for = None;
+        let Some((mods, vk)) = captured else {
+            return;
+        };
+        if let Some(problem) = self.shortcut_problem(target, mods, vk) {
+            self.status = problem;
+            return;
         }
+        if let Some((m, k)) = self.slot(target) {
+            (*m, *k) = (mods, vk);
+        }
+        self.recording_for = None;
+        self.status.clear();
+        if !matches!(target, RecordTarget::Preset | RecordTarget::App) {
+            self.save_and_reload("Shortcut saved");
+        }
+    }
+
+    fn shortcut_text(&self, target: RecordTarget, mods: u32, vk: u32) -> String {
+        if self.recording_for == Some(target) {
+            "Press keys, or Esc".into()
+        } else if vk == 0 {
+            "Set shortcut".into()
+        } else {
+            self.cfg.format_hotkey(mods, vk)
+        }
+    }
+
+    fn shortcut_row(&mut self, ui: &mut egui::Ui, target: RecordTarget, title: &str, detail: &str) {
+        let Some((mods, vk)) = self.slot(target).map(|(m, k)| (*m, *k)) else {
+            return;
+        };
+        let text = self.shortcut_text(target, mods, vk);
+        let mut clear = false;
+        theme::setting_row(ui, title, detail, |ui| {
+            if vk != 0 && theme::icon_button(ui, glyph::CLOSE, "Remove shortcut").clicked() {
+                clear = true;
+            }
+            if ui.button(text).clicked() {
+                self.recording_for = Some(target);
+            }
+        });
+        if clear {
+            if let Some((m, k)) = self.slot(target) {
+                (*m, *k) = (0, 0);
+            }
+            self.save_and_reload("Shortcut removed");
+        }
+    }
+
+    fn exclude(&mut self, exe: &str) {
+        let norm = normalize_exe_name(exe);
+        let list = &mut self.cfg.hyper_key_excluded_apps;
+        if list.iter().any(|e| e.eq_ignore_ascii_case(&norm)) {
+            self.status = format!("{norm} is already in the list");
+        } else {
+            list.push(norm.clone());
+            self.save_and_reload(format!("Off in {norm}"));
+        }
+    }
+
+    fn pick_app(&mut self, for_shortcut: bool) {
+        self.proc_rows = launcher::list_running_apps();
+        self.proc_search.clear();
+        self.pick_target = for_shortcut;
+        self.show_proc_picker = true;
     }
 }
 
@@ -174,11 +340,19 @@ impl eframe::App for KeystoneUi {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.refresh_config();
         self.capture_hotkey(ctx);
+        if self.cfg.keep_awake_until > unix_now() {
+            ctx.request_repaint_after(Duration::from_secs(5)); // The time left is shown.
+        }
 
         // Remember window geometry
         ctx.input(|i| {
-            if let Some(rect) = i.viewport().inner_rect {
+            let v = i.viewport();
+            if v.maximized == Some(true) || v.minimized == Some(true) {
+                return;
+            }
+            if let Some(rect) = v.inner_rect {
                 let w = rect.width();
                 let h = rect.height();
                 if (w - self.cfg.window_width).abs() > 2.0
@@ -211,14 +385,22 @@ impl eframe::App for KeystoneUi {
                     (Tab::Displays, glyph::DISPLAY, "Displays"),
                     (Tab::HyperKey, glyph::KEYBOARD, "Hyper Key"),
                     (Tab::Apps, glyph::APPS, "Apps"),
+                    (Tab::Notes, glyph::NOTE, "Sticky notes"),
                     (Tab::Settings, glyph::SETTINGS, "Settings"),
                 ] {
                     if theme::nav_item(ui, icon, label, self.tab == tab).clicked() {
                         self.tab = tab;
                         self.status.clear();
+                        self.undo = None;
                     }
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    if self.undo.is_some() && ui.button("Undo").clicked() {
+                        if let Some(undo) = self.undo.take() {
+                            undo(&mut self.cfg);
+                            self.save_and_reload("Restored");
+                        }
+                    }
                     ui.label(
                         RichText::new(&self.status)
                             .size(12.0)
@@ -248,6 +430,7 @@ impl eframe::App for KeystoneUi {
                             Tab::Displays => self.draw_displays_tab(ui),
                             Tab::HyperKey => self.draw_hyper_tab(ui),
                             Tab::Apps => self.draw_apps_tab(ui),
+                            Tab::Notes => self.draw_notes_tab(ui),
                             Tab::Settings => self.draw_settings_tab(ui),
                         }
                     });
@@ -266,10 +449,11 @@ impl eframe::App for KeystoneUi {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Only the window size: the rest was saved when it changed, and the tray
         // or the widget panel may have changed it since.
-        let (mut fresh, _) = AppConfig::load();
-        fresh.window_width = self.cfg.window_width;
-        fresh.window_height = self.cfg.window_height;
-        let _ = fresh.save();
+        if self.recording.is_some() {
+            ipc::notify_daemon(self.msgs.recording, 0, 0);
+        }
+        let (w, h) = (self.cfg.window_width, self.cfg.window_height);
+        let _ = AppConfig::update(|c| (c.window_width, c.window_height) = (w, h));
     }
 }
 
@@ -345,7 +529,9 @@ impl KeystoneUi {
                                     if p.hotkey_vk != 0 {
                                         theme::pill(
                                             ui,
-                                            &format_hotkey(p.hotkey_modifiers, p.hotkey_vk),
+                                            &self
+                                                .cfg
+                                                .format_hotkey(p.hotkey_modifiers, p.hotkey_vk),
                                             theme::TEXT_SECONDARY,
                                             theme::CARD_HOVER,
                                         );
@@ -386,8 +572,17 @@ impl KeystoneUi {
                     self.editing_preset = Some(p);
                 }
                 if let Some(id) = delete_id {
-                    self.cfg.delete_preset(&id);
-                    self.save_and_reload("Deleted preset");
+                    if let Some(i) = self.cfg.presets.iter().position(|p| p.id == id) {
+                        let p = self.cfg.presets[i].clone();
+                        let startup = self.cfg.startup_preset_id == id;
+                        self.cfg.delete_preset(&id);
+                        self.deleted(format!("Deleted {}", p.name), move |c| {
+                            if startup {
+                                c.startup_preset_id = p.id.clone();
+                            }
+                            c.presets.insert(i.min(c.presets.len()), p);
+                        });
+                    }
                 }
             }
         });
@@ -411,6 +606,10 @@ impl KeystoneUi {
 
             let mut changed_sel = false;
             let mut forget_id: Option<String> = None;
+            if !self.monitors.is_empty() {
+                let text = "Tick the monitors that \"Toggle selected\" turns on or off.";
+                ui.label(RichText::new(text).size(12.0).color(theme::TEXT_MUTED));
+            }
 
             for m in &self.monitors {
                 let mut checked = self.cfg.is_selected(&m.stable_id);
@@ -438,21 +637,23 @@ impl KeystoneUi {
                                 }
                             });
                             ui.label(
-                                RichText::new(m.summary())
+                                RichText::new(m.details())
                                     .size(11.5)
                                     .color(theme::TEXT_MUTED),
                             );
                         });
-                        if !m.is_connected {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("Forget").clicked() {
-                                        forget_id = Some(m.stable_id.clone());
-                                    }
-                                },
-                            );
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !m.is_connected && ui.button("Forget").clicked() {
+                                forget_id = Some(m.stable_id.clone());
+                            }
+                            if ui.button("Rename").clicked() {
+                                self.renaming = Some((
+                                    m.stable_id.clone(),
+                                    m.hardware_name.clone(),
+                                    m.friendly_name.clone(),
+                                ));
+                            }
+                        });
                     });
                 });
             }
@@ -464,6 +665,44 @@ impl KeystoneUi {
                 self.cfg.forget_monitor(&id);
                 self.save_and_reload("Forgot offline monitor");
                 self.monitors = display::get_monitors(&mut self.cfg, false);
+            }
+        });
+
+        ui.add_space(12.0);
+        theme::card_frame().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 14.0;
+            theme::section(ui, "Shortcuts and startup");
+            self.shortcut_row(
+                ui,
+                RecordTarget::Cycle,
+                "Next preset",
+                "Switches between your presets",
+            );
+            self.shortcut_row(
+                ui,
+                RecordTarget::QuickToggle,
+                "Toggle selected monitors",
+                "Turns the ticked monitors on or off",
+            );
+            let before = self.cfg.startup_preset_id.clone();
+            theme::setting_row(ui, "When Keystone starts", "", |ui| {
+                let current = self.cfg.find_preset(&before);
+                let text = current
+                    .map_or("Leave displays alone", |p| &p.name)
+                    .to_owned();
+                let chosen = &mut self.cfg.startup_preset_id;
+                egui::ComboBox::from_id_salt("startup preset")
+                    .selected_text(text)
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(chosen, String::new(), "Leave displays alone");
+                        for p in &self.cfg.presets {
+                            ui.selectable_value(chosen, p.id.clone(), format!("Apply {}", p.name));
+                        }
+                    });
+            });
+            if self.cfg.startup_preset_id != before {
+                self.save_and_reload("Saved");
             }
         });
     }
@@ -555,48 +794,24 @@ impl KeystoneUi {
                     ui.menu_button("Common games", |ui| {
                         for (label, exe) in COMMON_GAMES {
                             if ui.button(format!("{label} ({exe})")).clicked() {
-                                let norm = normalize_exe_name(exe);
-                                if !self
-                                    .cfg
-                                    .hyper_key_excluded_apps
-                                    .iter()
-                                    .any(|e| e.eq_ignore_ascii_case(&norm))
-                                {
-                                    self.cfg.hyper_key_excluded_apps.push(norm);
-                                    self.save_and_reload(format!("Excluded {exe}"));
-                                }
+                                self.exclude(exe);
                                 ui.close_menu();
                             }
                         }
                     });
                     if theme::primary_button(ui, "Choose app").clicked() {
-                        self.proc_rows = launcher::list_running_apps();
-                        self.proc_search.clear();
-                        self.show_proc_picker = true;
+                        self.pick_app(false);
                     }
                 });
             });
             ui.add_space(6.0);
 
             ui.horizontal(|ui| {
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.manual_exe)
-                        .hint_text("e.g. cs2.exe")
-                        .desired_width(260.0),
-                );
+                let resp = theme::text_field(ui, &mut self.manual_exe, "e.g. cs2.exe", 260.0);
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if (ui.button("Add").clicked() || enter) && !self.manual_exe.trim().is_empty() {
-                    let norm = normalize_exe_name(&self.manual_exe);
-                    if !self
-                        .cfg
-                        .hyper_key_excluded_apps
-                        .iter()
-                        .any(|e| e.eq_ignore_ascii_case(&norm))
-                    {
-                        self.cfg.hyper_key_excluded_apps.push(norm.clone());
-                        self.save_and_reload(format!("Excluded {norm}"));
-                    }
-                    self.manual_exe.clear();
+                    let exe = std::mem::take(&mut self.manual_exe);
+                    self.exclude(&exe);
                 }
             });
 
@@ -613,8 +828,11 @@ impl KeystoneUi {
                 });
             }
             if let Some(i) = remove_idx {
-                self.cfg.hyper_key_excluded_apps.remove(i);
-                self.save_and_reload("Removed exclusion");
+                let exe = self.cfg.hyper_key_excluded_apps.remove(i);
+                self.deleted(format!("Removed {exe}"), move |c| {
+                    let list = &mut c.hyper_key_excluded_apps;
+                    list.insert(i.min(list.len()), exe);
+                });
             }
         });
     }
@@ -635,7 +853,12 @@ impl KeystoneUi {
 
         theme::card_frame().show(ui, |ui| {
             if self.cfg.app_shortcuts.is_empty() {
-                ui.label(RichText::new("No shortcuts yet.").color(theme::TEXT_MUTED));
+                ui.label(
+                    RichText::new(
+                        "No shortcuts yet. Add an app, folder or website to open it with a key.",
+                    )
+                    .color(theme::TEXT_MUTED),
+                );
             } else {
                 let mut run_item: Option<AppShortcut> = None;
                 let mut edit_item: Option<AppShortcut> = None;
@@ -651,7 +874,9 @@ impl KeystoneUi {
                                     if a.hotkey_vk != 0 {
                                         theme::pill(
                                             ui,
-                                            &format_hotkey(a.hotkey_modifiers, a.hotkey_vk),
+                                            &self
+                                                .cfg
+                                                .format_hotkey(a.hotkey_modifiers, a.hotkey_vk),
                                             theme::CYAN,
                                             theme::ACCENT_SOFT,
                                         );
@@ -704,130 +929,140 @@ impl KeystoneUi {
                     self.editing_app = Some(a);
                 }
                 if let Some(id) = delete_id {
-                    self.cfg.delete_app(&id);
-                    self.save_and_reload("Deleted app shortcut");
+                    if let Some(i) = self.cfg.app_shortcuts.iter().position(|a| a.id == id) {
+                        let a = self.cfg.app_shortcuts[i].clone();
+                        self.cfg.delete_app(&id);
+                        self.deleted(format!("Deleted {}", a.name), move |c| {
+                            c.app_shortcuts.insert(i.min(c.app_shortcuts.len()), a);
+                        });
+                    }
                 }
             }
         });
     }
 
-    fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
-        theme::page_title(ui, "Settings", "Keep Awake, display shortcuts and startup.");
-        ui.add_space(12.0);
-
-        theme::card_frame().show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 14.0;
-            theme::section(ui, "Keep Awake");
-            let mut changed = theme::toggle_row(
-                ui,
-                "Never sleep",
-                "Stays on after a restart",
-                &mut self.cfg.keep_awake_always_on,
-            );
-            changed |= theme::toggle_row(
-                ui,
-                "Keep the screen on too",
-                "",
-                &mut self.cfg.keep_awake_keep_screen_on,
-            );
-            theme::setting_row(ui, "Stay awake for a while", "", |ui| {
-                for (mins, label) in [
-                    (240usize, "4 hours"),
-                    (120, "2 hours"),
-                    (60, "1 hour"),
-                    (30, "30 min"),
-                ] {
-                    if ui.button(label).clicked() {
-                        // The tray process turns "never sleep" off for a timer.
-                        self.cfg.keep_awake_always_on = false;
-                        ipc::notify_daemon(self.msgs.awake_timed, mins, 0);
-                        self.status = format!("Awake for {label}");
-                    }
+    fn draw_notes_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                theme::page_title(
+                    ui,
+                    "Sticky notes",
+                    "Left-click the tray icon to see them all.",
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::primary_button(ui, "New note").clicked() {
+                    ipc::notify_daemon(self.msgs.note_new, 0, 0);
                 }
             });
-            if changed {
-                let _ = self.cfg.save();
-                ipc::notify_daemon(
-                    self.msgs.awake_toggle,
-                    self.cfg.keep_awake_always_on as usize,
-                    0,
-                );
-                self.status = "Saved".to_string();
-            }
         });
-
         ui.add_space(12.0);
 
         theme::card_frame().show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
-            theme::section(ui, "Display shortcuts");
-            for (target, title, detail) in [
-                (
-                    RecordTarget::Cycle,
-                    "Next preset",
-                    "Switches between your presets",
-                ),
-                (
-                    RecordTarget::QuickToggle,
-                    "Toggle selected monitors",
-                    "Turns the monitors ticked under Displays on or off",
-                ),
-            ] {
-                let (mods, vk) = match target {
-                    RecordTarget::Cycle => {
-                        (self.cfg.cycle_hotkey_modifiers, self.cfg.cycle_hotkey_vk)
-                    }
-                    _ => (self.cfg.hotkey_modifiers, self.cfg.hotkey_vk),
-                };
-                let recording = self.recording_for == Some(target);
-                let mut clear = false;
-                theme::setting_row(ui, title, detail, |ui| {
-                    if vk != 0 && theme::icon_button(ui, glyph::CLOSE, "Remove shortcut").clicked()
-                    {
-                        clear = true;
-                    }
-                    let text = if recording {
-                        "Press a key, or Esc".to_string()
-                    } else if vk == 0 {
-                        "Set shortcut".to_string()
-                    } else {
-                        format_hotkey(mods, vk)
-                    };
-                    if ui.button(text).clicked() {
-                        self.recording_for = Some(target);
-                    }
-                });
-                if clear {
-                    match target {
-                        RecordTarget::Cycle => {
-                            self.cfg.cycle_hotkey_modifiers = 0;
-                            self.cfg.cycle_hotkey_vk = 0;
-                        }
-                        _ => {
-                            self.cfg.hotkey_modifiers = 0;
-                            self.cfg.hotkey_vk = 0;
-                        }
-                    }
-                    self.save_and_reload("Shortcut removed");
-                }
-            }
-        });
-
-        ui.add_space(12.0);
-
-        theme::card_frame().show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 14.0;
-            theme::section(ui, "Sticky notes");
             let folder = note_files::folder();
             let detail = match &folder {
-                Some(f) => f.display().to_string(),
+                Some(f) if f.is_dir() => f.display().to_string(),
+                Some(f) => format!("Can't find {}", f.display()),
                 None => "Not chosen yet".to_owned(),
             };
             theme::setting_row(ui, "Save notes in", &detail, |ui| {
                 if ui.button("Choose folder").clicked() {
                     self.ask_notes_folder = true;
                 }
+                if let Some(f) = folder.filter(|f| f.is_dir()) {
+                    if ui.button("Open").clicked() {
+                        launcher::open_folder(&f);
+                    }
+                }
             });
+            self.shortcut_row(
+                ui,
+                RecordTarget::NewNote,
+                "New note",
+                "From anywhere in Windows",
+            );
+            self.shortcut_row(
+                ui,
+                RecordTarget::ToggleNotes,
+                "Show or hide notes",
+                "Clears your desktop without closing them",
+            );
+        });
+        ui.add_space(12.0);
+
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::section(ui, "Keys inside a note");
+            ui.add_space(4.0);
+            egui::Grid::new("note keys")
+                .num_columns(2)
+                .spacing([28.0, 8.0])
+                .show(ui, |ui| {
+                    for (keys, what) in [
+                        ("Ctrl + N", "New note"),
+                        ("Ctrl + W", "Take the note off the desktop"),
+                        ("Ctrl + L", "Make a line a task, tick it, or turn it back"),
+                        ("Ctrl + plus, minus or 0", "Text size"),
+                        ("Enter", "Continues a list; on an empty item, ends it"),
+                    ] {
+                        ui.label(RichText::new(keys).color(theme::TEXT_SECONDARY));
+                        ui.label(what);
+                        ui.end_row();
+                    }
+                });
+        });
+    }
+
+    fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
+        theme::page_title(ui, "Settings", "Keep Awake, startup and notifications.");
+        ui.add_space(12.0);
+
+        theme::card_frame().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 14.0;
+            let mode = KeepAwakeMode::from_config(&self.cfg);
+            ui.horizontal(|ui| {
+                theme::section(ui, "Keep Awake");
+                if mode != KeepAwakeMode::Off {
+                    theme::pill(ui, &mode.status_text(), theme::GREEN, theme::GREEN_SOFT);
+                }
+            });
+            let mut changed = theme::toggle_row(
+                ui,
+                "Never sleep",
+                "Stays on after a restart",
+                &mut self.cfg.keep_awake_always_on,
+            );
+            if changed {
+                self.cfg.keep_awake_until = 0;
+            }
+            theme::setting_row(ui, "Stay awake for a while", "", |ui| {
+                for (mins, label) in [
+                    (240u64, "4 hours"),
+                    (120, "2 hours"),
+                    (60, "1 hour"),
+                    (30, "30 min"),
+                ] {
+                    if ui.button(label).clicked() {
+                        self.cfg.keep_awake_always_on = false;
+                        self.cfg.keep_awake_until = unix_now() + mins * 60;
+                        changed = true;
+                    }
+                }
+                if matches!(mode, KeepAwakeMode::Until(_)) && ui.button("Stop").clicked() {
+                    self.cfg.keep_awake_until = 0;
+                    changed = true;
+                }
+            });
+            changed |= theme::toggle_row(
+                ui,
+                "Keep the screen on too",
+                "While Keep Awake is on",
+                &mut self.cfg.keep_awake_keep_screen_on,
+            );
+            if changed {
+                self.save_and_reload("Saved");
+            }
         });
 
         ui.add_space(12.0);
@@ -843,22 +1078,63 @@ impl KeystoneUi {
                     self.status = "Couldn't change the startup setting".to_string();
                 }
             }
-            let file = AppConfig::json_path().display().to_string();
-            theme::setting_row(
+            if theme::toggle_row(
                 ui,
-                "Quit Keystone",
-                &format!("Settings are kept in {file}"),
-                |ui| {
-                    if theme::danger_button(ui, "Quit").clicked() {
-                        ipc::notify_daemon(self.msgs.quit, 0, 0);
-                        std::process::exit(0);
-                    }
-                },
-            );
+                "Notifications",
+                "When a timer ends or a shortcut fails",
+                &mut self.cfg.show_notifications,
+            ) {
+                self.save_and_reload("Saved");
+            }
+            let dir = AppConfig::config_dir();
+            theme::setting_row(ui, "Settings folder", &dir.display().to_string(), |ui| {
+                if ui.button("Open").clicked() {
+                    launcher::open_folder(&dir);
+                }
+            });
+            let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+            theme::setting_row(ui, "Keystone", version, |ui| {
+                if theme::danger_button(ui, "Quit").clicked() {
+                    ipc::notify_daemon(self.msgs.quit, 0, 0);
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
         });
     }
 
     fn draw_modals(&mut self, ctx: &egui::Context) {
+        if let Some((id, hardware, mut name)) = self.renaming.take() {
+            let mut open = true;
+            let (mut save, mut cancel) = (false, false);
+            egui::Window::new("Rename monitor")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    let r = theme::text_field(ui, &mut name, &hardware, 280.0);
+                    save = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.label(
+                        RichText::new("Leave it empty to use the monitor's own name.")
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        save |= theme::primary_button(ui, "Save").clicked();
+                        cancel = ui.button("Cancel").clicked();
+                    });
+                });
+            if save {
+                let name = name.trim();
+                let label = if name == hardware { "" } else { name };
+                self.cfg.set_custom_label(&id, &hardware, label);
+                self.save_and_reload("Saved");
+                self.monitors = display::get_monitors(&mut self.cfg, false);
+            } else if open && !cancel {
+                self.renaming = Some((id, hardware, name));
+            }
+        }
+
         // Process Picker Modal
         if self.show_proc_picker {
             let mut open = true;
@@ -869,18 +1145,14 @@ impl KeystoneUi {
                 .default_size([520.0, 400.0])
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.proc_search)
-                                .hint_text("Search exe or window title...")
-                                .desired_width(340.0),
-                        );
+                        theme::text_field(ui, &mut self.proc_search, "Search open apps", 340.0);
                         if ui.button("Refresh").clicked() {
                             self.proc_rows = launcher::list_running_apps();
                         }
                     });
                     ui.add_space(6.0);
                     let q = self.proc_search.to_lowercase();
-                    let mut picked: Option<String> = None;
+                    let mut picked: Option<RunningProcess> = None;
                     egui::ScrollArea::vertical()
                         .max_height(300.0)
                         .show(ui, |ui| {
@@ -901,28 +1173,28 @@ impl KeystoneUi {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui.small_button("Exclude").clicked() {
-                                                picked = Some(row.exe_name.clone());
+                                            if ui.small_button("Choose").clicked() {
+                                                picked = Some(row.clone());
                                             }
                                         },
                                     );
                                 });
                             }
                         });
-                    if let Some(exe) = picked {
-                        let norm = normalize_exe_name(&exe);
-                        if !self
-                            .cfg
-                            .hyper_key_excluded_apps
-                            .iter()
-                            .any(|e| e.eq_ignore_ascii_case(&norm))
-                        {
-                            self.cfg.hyper_key_excluded_apps.push(norm.clone());
-                            self.save_and_reload(format!("Excluded {norm}"));
+                    if let Some(row) = picked {
+                        if !self.pick_target {
+                            self.exclude(&row.exe_name);
+                        } else if let Some(app) = &mut self.editing_app {
+                            if app.name.trim().is_empty() {
+                                let exe = &row.exe_name;
+                                app.name = exe.rsplit_once('.').map_or(&**exe, |e| e.0).to_owned();
+                            }
+                            app.target = row.full_path;
                         }
+                        self.show_proc_picker = false;
                     }
                 });
-            if !open {
+            if !open || (self.pick_target && self.editing_app.is_none()) {
                 self.show_proc_picker = false;
             }
         }
@@ -932,16 +1204,16 @@ impl KeystoneUi {
             let mut keep_open = true;
             let mut save = false;
             let mut cancel_preset = false;
-            egui::Window::new("Display Preset")
+            egui::Window::new("Display preset")
                 .open(&mut keep_open)
                 .collapsible(false)
                 .resizable(false)
                 .default_width(440.0)
                 .show(ctx, |ui| {
-                    ui.label("Preset name");
-                    ui.text_edit_singleline(&mut preset.name);
+                    ui.label("Name");
+                    theme::text_field(ui, &mut preset.name, "", 380.0);
                     ui.add_space(6.0);
-                    ui.label("Checked = ON in this preset");
+                    ui.label("Monitors to turn on");
                     for m in &self.monitors {
                         let mut on = preset
                             .find_monitor_state(&m.stable_id)
@@ -952,38 +1224,30 @@ impl KeystoneUi {
                         }
                     }
                     ui.add_space(6.0);
-                    ui.checkbox(&mut preset.include_in_cycle, "Include in Cycle shortcut");
+                    ui.checkbox(
+                        &mut preset.include_in_cycle,
+                        "Include when switching to the next preset",
+                    );
                     ui.checkbox(
                         &mut preset.disable_unlisted,
-                        "Turn off other displays not listed above",
+                        "Turn off monitors that aren't listed here",
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label("Hotkey:");
-                        theme::pill(
-                            ui,
-                            &format_hotkey(preset.hotkey_modifiers, preset.hotkey_vk),
-                            theme::CYAN,
-                            theme::ACCENT_SOFT,
-                        );
-                        if ui
-                            .button(if self.recording_for == Some(RecordTarget::Preset) {
-                                "Press key..."
-                            } else {
-                                "Set Key"
-                            })
-                            .clicked()
-                        {
+                        ui.label("Shortcut");
+                        let (mods, vk) = (preset.hotkey_modifiers, preset.hotkey_vk);
+                        let text = self.shortcut_text(RecordTarget::Preset, mods, vk);
+                        if ui.button(text).clicked() {
                             self.recording_for = Some(RecordTarget::Preset);
                         }
-                        if ui.button("Clear").clicked() {
+                        if vk != 0 && ui.button("Remove").clicked() {
                             preset.hotkey_modifiers = 0;
                             preset.hotkey_vk = 0;
                         }
                     });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if theme::primary_button(ui, "Save Preset").clicked() {
+                        if theme::primary_button(ui, "Save").clicked() {
                             save = true;
                         }
                         if ui.button("Cancel").clicked() {
@@ -993,6 +1257,9 @@ impl KeystoneUi {
                     });
                 });
             if save {
+                if preset.name.trim().is_empty() {
+                    preset.name = "Preset".into();
+                }
                 self.cfg.upsert_preset(preset);
                 self.save_and_reload("Saved preset");
             } else if keep_open && !cancel_preset {
@@ -1005,18 +1272,23 @@ impl KeystoneUi {
             let mut keep_open = true;
             let mut save = false;
             let mut cancel_app = false;
-            egui::Window::new("App Shortcut")
+            let mut pick = false;
+            egui::Window::new("App shortcut")
                 .open(&mut keep_open)
                 .collapsible(false)
                 .resizable(false)
                 .default_width(480.0)
                 .show(ctx, |ui| {
-                    ui.label("App Name");
-                    ui.text_edit_singleline(&mut app.name);
-                    ui.label("Executable, Folder, URL, or URI");
+                    ui.label("Name");
+                    theme::text_field(ui, &mut app.name, "", 440.0);
+                    ui.label("App, folder or website");
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut app.target).desired_width(340.0));
-                        if ui.button("Browse...").clicked() {
+                        let hint = "C:\\... or github.com";
+                        theme::text_field(ui, &mut app.target, hint, 240.0);
+                        if ui.button("Open apps").clicked() {
+                            pick = true;
+                        }
+                        if ui.button("Browse").clicked() {
                             if let Some(path) = rfd::FileDialog::new().pick_file() {
                                 app.target = path.to_string_lossy().to_string();
                                 if app.name.trim().is_empty() {
@@ -1029,37 +1301,26 @@ impl KeystoneUi {
                         }
                     });
                     ui.label("Arguments (optional)");
-                    ui.text_edit_singleline(&mut app.arguments);
+                    theme::text_field(ui, &mut app.arguments, "", 440.0);
                     ui.checkbox(
                         &mut app.focus_if_running,
-                        "Focus existing window if already running",
+                        "Switch to it if it's already open",
                     );
                     ui.horizontal(|ui| {
-                        ui.label("Hotkey:");
-                        theme::pill(
-                            ui,
-                            &format_hotkey(app.hotkey_modifiers, app.hotkey_vk),
-                            theme::CYAN,
-                            theme::ACCENT_SOFT,
-                        );
-                        if ui
-                            .button(if self.recording_for == Some(RecordTarget::App) {
-                                "Press key..."
-                            } else {
-                                "Set Key"
-                            })
-                            .clicked()
-                        {
+                        ui.label("Shortcut");
+                        let (mods, vk) = (app.hotkey_modifiers, app.hotkey_vk);
+                        let text = self.shortcut_text(RecordTarget::App, mods, vk);
+                        if ui.button(text).clicked() {
                             self.recording_for = Some(RecordTarget::App);
                         }
-                        if ui.button("Clear").clicked() {
+                        if vk != 0 && ui.button("Remove").clicked() {
                             app.hotkey_modifiers = 0;
                             app.hotkey_vk = 0;
                         }
                     });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if theme::primary_button(ui, "Save Shortcut").clicked() {
+                        if theme::primary_button(ui, "Save").clicked() {
                             save = true;
                         }
                         if ui.button("Cancel").clicked() {
@@ -1068,12 +1329,19 @@ impl KeystoneUi {
                         }
                     });
                 });
-            if save && !app.target.trim().is_empty() {
+            if pick {
+                self.pick_app(true);
+            }
+            if save && app.target.trim().is_empty() {
+                self.status = "Choose what to open first".into();
+                save = false;
+            }
+            if save {
                 if app.name.trim().is_empty() {
                     app.name = app.target.clone();
                 }
                 self.cfg.upsert_app(app);
-                self.save_and_reload("Saved app shortcut");
+                self.save_and_reload("Shortcut saved");
             } else if keep_open && !cancel_app {
                 self.editing_app = Some(app);
             }

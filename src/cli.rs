@@ -1,6 +1,22 @@
 use crate::config::AppConfig;
+use crate::core::keep_awake::KeepAwakeMode;
 use crate::core::{display, launcher};
 use crate::ipc::{self, Messages};
+
+const HELP: &str = "\
+Keystone
+  --tray                 Start in the tray
+  --ui                   Open the full app
+  --new-note             Add a sticky note
+  --launch NAME          Open one of your apps
+  --list                 List monitors
+  --list-presets         List display presets
+  --preset NAME          Apply a display preset
+  --cycle                Apply the next preset
+  --toggle, --on, --off  Switch the selected monitors
+  --awake-on, --awake-off, --awake-toggle
+  --awake-for MINUTES    Stay awake for a while
+  --hyper-on, --hyper-off, --hyper-toggle";
 
 #[derive(Debug, Default)]
 pub struct CliArgs {
@@ -20,6 +36,9 @@ pub struct CliArgs {
     pub awake_on: bool,
     pub awake_off: bool,
     pub awake_toggle: bool,
+    pub new_note: bool,
+    pub awake_for: Option<u64>,
+    pub help: bool,
     pub preset: Option<String>,
     pub launch: Option<String>,
 }
@@ -47,6 +66,9 @@ impl CliArgs {
                 "--awake" | "--awake-on" => out.awake_on = true,
                 "--awake-off" => out.awake_off = true,
                 "--awake-toggle" => out.awake_toggle = true,
+                "--new-note" => out.new_note = true,
+                "--awake-for" => out.awake_for = it.next().and_then(|m| m.parse().ok()),
+                "--help" | "-h" | "/?" => out.help = true,
                 "--preset" => out.preset = it.next(),
                 "--launch" => out.launch = it.next(),
                 _ if raw.to_lowercase().starts_with("--preset=") => {
@@ -74,6 +96,9 @@ impl CliArgs {
             || self.awake_on
             || self.awake_off
             || self.awake_toggle
+            || self.new_note
+            || self.awake_for.is_some()
+            || self.help
             || self.preset.is_some()
             || self.launch.is_some()
     }
@@ -84,9 +109,24 @@ pub fn run_cli(args: &CliArgs, cfg: &mut AppConfig, msgs: &Messages) -> i32 {
         windows_sys::Win32::System::Console::AttachConsole(u32::MAX);
     }
 
+    if args.help {
+        println!("{HELP}");
+        return 0;
+    }
+
+    if args.new_note {
+        let daemon = ipc::find_daemon_window();
+        if daemon.is_null() {
+            eprintln!("Keystone isn't running in the tray.");
+            return 1;
+        }
+        ipc::notify_daemon(msgs.note_new, 0, 0);
+        return 0;
+    }
+
     if args.list {
         let mons = display::get_monitors(cfg, false);
-        println!("Keystone (Rust) - Detected Displays:");
+        println!("Keystone - Detected Displays:");
         for m in &mons {
             let mark = if cfg.is_selected(&m.stable_id) {
                 "[x]"
@@ -100,7 +140,7 @@ pub fn run_cli(args: &CliArgs, cfg: &mut AppConfig, msgs: &Messages) -> i32 {
     }
 
     if args.list_presets {
-        println!("Keystone (Rust) - Saved Presets:");
+        println!("Keystone - Saved Presets:");
         if cfg.presets.is_empty() {
             println!("  (none)");
         } else {
@@ -161,8 +201,12 @@ pub fn run_cli(args: &CliArgs, cfg: &mut AppConfig, msgs: &Messages) -> i32 {
         return if r.ok { 0 } else { 1 };
     }
 
-    if args.awake_on || args.awake_off || args.awake_toggle {
-        if args.awake_on {
+    if args.awake_on || args.awake_off || args.awake_toggle || args.awake_for.is_some() {
+        cfg.keep_awake_until = 0;
+        if let Some(mins) = args.awake_for {
+            cfg.keep_awake_always_on = false;
+            cfg.keep_awake_until = crate::config::unix_now() + mins.min(7 * 24 * 60) * 60;
+        } else if args.awake_on {
             cfg.keep_awake_always_on = true;
         } else if args.awake_off {
             cfg.keep_awake_always_on = false;
@@ -171,14 +215,8 @@ pub fn run_cli(args: &CliArgs, cfg: &mut AppConfig, msgs: &Messages) -> i32 {
         }
         let _ = cfg.save();
         ipc::notify_daemon(msgs.awake_toggle, cfg.keep_awake_always_on as usize, 0);
-        println!(
-            "Keep Awake: {}",
-            if cfg.keep_awake_always_on {
-                "Always Awake"
-            } else {
-                "Off"
-            }
-        );
+        let mode = KeepAwakeMode::from_config(cfg);
+        println!("Keep Awake: {}", mode.status_text());
         return 0;
     }
 
