@@ -4,12 +4,12 @@ A small Windows 11 tray app for sticky notes, a Hyper Key, keep-awake, app short
 
 ## Using it
 
-- **Left-click the tray icon** for your sticky notes. Add one with **+**, or click a note to open it on the desktop.
+- **Left-click the tray icon** for your sticky notes. Add one with **+**. Point at a note for icons to read it in the panel or put it on the desktop, and right-click it to archive or delete it.
 - **Right-click the tray icon** for the controls: Hyper Key, Keep Awake, your apps and display presets, and **Open Keystone** for the full app.
 
 ## Features
 
-- **Sticky notes**: frosted-glass notes in six colours. They save as you type, can stay on top, and open notes come back after a restart.
+- **Sticky notes**: frosted-glass notes in six colours. They save as you type, can stay on top, and open notes come back after a restart. Keystone asks for a folder and keeps each note there as a `.md` file, with archived ones in `Archive`. Edits made to those files elsewhere are picked up, and deleted notes go to the Recycle Bin.
 - **Hyper Key**: hold Caps Lock for any mix of Ctrl, Alt, Shift and Win. A quick tap can still be Caps Lock, Escape or nothing. It can pause in fullscreen or in chosen apps.
 - **Keep Awake**: always, or for 30 minutes to 4 hours, with or without the screen.
 - **Apps**: shortcuts, including Hyper + key, that open or switch to programs, folders and links.
@@ -36,9 +36,10 @@ The tray process runs all the time and only uses Win32, so it stays at a few MB 
 |---|---|
 | `src/tray.rs` | Tray icon, messages, shortcuts |
 | `src/notes.rs` | Sticky note windows and storage |
+| `src/note_files.rs` | The `.md` file of each note |
 | `src/glass.rs` | Frosted glass backgrounds |
 | `src/icon.rs` | Draws the icon, also used by `build.rs` |
 | `src/core/` | Hyper Key, displays, launcher, keep-awake, autostart |
 | `src/ui/` | Tray panels, full app and theme |
 
-Settings are in `%APPDATA%\Keystone\keystone.json` and notes in `%APPDATA%\Keystone\notes.json`. A `config.xml` from the old C# version is imported on the first run.
+Settings are in `%APPDATA%\Keystone\keystone.json` and Keystone's own copy of the notes in `%APPDATA%\Keystone\notes.json`. A `config.xml` from the old C# version is imported on the first run.

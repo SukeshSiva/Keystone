@@ -21,6 +21,8 @@ pub struct Messages {
     pub quit: u32,
     pub note_new: u32,
     pub note_open: u32,
+    /// wparam is the note, lparam one of the `notes::CMD_` values.
+    pub note_cmd: u32,
     pub panel_closed: u32,
 }
 
@@ -35,6 +37,7 @@ impl Messages {
                 awake_timed: RegisterWindowMessageW(wide("KeystoneRs_AwakeTimed_v1").as_ptr()),
                 note_new: RegisterWindowMessageW(wide("KeystoneRs_NoteNew_v1").as_ptr()),
                 note_open: RegisterWindowMessageW(wide("KeystoneRs_NoteOpen_v1").as_ptr()),
+                note_cmd: RegisterWindowMessageW(wide("KeystoneRs_NoteCmd_v1").as_ptr()),
                 panel_closed: RegisterWindowMessageW(wide("KeystoneRs_PanelClosed_v1").as_ptr()),
                 quit: RegisterWindowMessageW(wide("KeystoneRs_Quit_v1").as_ptr()),
             }

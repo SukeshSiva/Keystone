@@ -141,7 +141,7 @@ pub fn run_daemon(cfg: AppConfig, msgs: Messages, open_ui_on_start: bool) {
             DispatchMessageW(&msg);
         }
 
-        notes::flush();
+        notes::sync_all();
         DAEMON.with(|slot| {
             if let Some(mut st) = slot.borrow_mut().take() {
                 st.hotkeys.unregister_all(st.hwnd);
@@ -256,9 +256,16 @@ unsafe extern "system" fn daemon_wnd_proc(
             notes::open(wparam as u32);
             return 0;
         }
+        if msg == m.note_cmd {
+            notes::command(wparam as u32, lparam);
+            return 0;
+        }
     }
     if msg == WM_ENDSESSION {
-        notes::flush();
+        notes::sync_all();
+    }
+    if msg == WM_TRAY_ICON && lparam as u32 == WM_LBUTTONUP {
+        notes::sync_all(); // Picks up files edited elsewhere before the panel reads them.
     }
 
     let handled = with_state(|st| {

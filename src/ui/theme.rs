@@ -45,6 +45,10 @@ pub mod glyph {
     pub const ADD: &str = "\u{E710}";
     pub const AWAKE: &str = "\u{E706}";
     pub const CLOSE: &str = "\u{E711}";
+    pub const EXPAND: &str = "\u{E740}";
+    pub const POP_OUT: &str = "\u{E8A7}";
+    pub const ARCHIVE: &str = "\u{E7B8}";
+    pub const BACK: &str = "\u{E72B}";
 }
 
 fn semibold() -> FontFamily {

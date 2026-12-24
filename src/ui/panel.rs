@@ -5,9 +5,11 @@ use crate::config::AppConfig;
 use crate::core::{display, launcher};
 use crate::glass;
 use crate::ipc::{self, Messages};
+use crate::note_files;
 use crate::notes::{self, Note};
 use crate::ui::theme::{self, glyph};
 use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, RichText, Sense, Vec2};
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::Graphics::Gdi::{
@@ -42,6 +44,20 @@ pub struct Panel {
     had_focus: bool,
     closing: bool,
     error: Option<String>,
+    /// Where the notes are saved, once the user has said so.
+    folder: Option<PathBuf>,
+    ask_folder: bool,
+    /// The note being read in the panel.
+    reading: Option<u32>,
+    show_archive: bool,
+}
+
+/// What can be done with a note from the panel.
+#[derive(Clone, Copy)]
+enum Action {
+    Read,
+    PopOut,
+    Command(isize),
 }
 
 impl Panel {
@@ -62,6 +78,10 @@ impl Panel {
             had_focus: false,
             closing: false,
             error: None,
+            folder: note_files::folder(),
+            ask_folder: false,
+            reading: None,
+            show_archive: false,
         };
         panel.refresh_notes();
         panel
@@ -99,6 +119,23 @@ impl Panel {
             self.closing = true;
             ipc::notify_daemon(self.msgs.panel_closed, self.controls as usize, 0);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn act(&mut self, ctx: &egui::Context, id: u32, action: Action) {
+        match action {
+            Action::Read => self.reading = Some(id),
+            Action::PopOut => self.note_request(ctx, self.msgs.note_open, id),
+            Action::Command(cmd) => {
+                if ipc::find_daemon_window().is_null() {
+                    self.error = Some("Keystone isn't running in the tray.".into());
+                    return;
+                }
+                ipc::notify_daemon(self.msgs.note_cmd, id as usize, cmd);
+                if self.reading == Some(id) && cmd != notes::CMD_PUT_AWAY {
+                    self.reading = None;
+                }
+            }
         }
     }
 
@@ -196,12 +233,75 @@ fn tile(ui: &mut egui::Ui, width: f32, g: &str, title: &str, detail: &str, on: b
     resp.clicked()
 }
 
-fn note_card(ui: &mut egui::Ui, width: f32, note: &Note) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 92.0), Sense::click());
+fn note_colors(note: &Note) -> (Color32, Color32) {
     let ([r, g, b], [tr, tg, tb], _) = notes::PALETTE[note.color % notes::PALETTE.len()];
     // Lifted a little, since the panel behind it is dark too.
     let lift = |c: u8| c.saturating_add(18);
-    let bg = Color32::from_rgb(lift(r), lift(g), lift(b));
+    (
+        Color32::from_rgb(lift(r), lift(g), lift(b)),
+        Color32::from_rgb(tr, tg, tb),
+    )
+}
+
+/// Set while a note menu is shown, for the Escape key.
+fn menu_shown() -> egui::Id {
+    egui::Id::new("note menu shown")
+}
+
+/// The right-click menu of a note.
+fn note_menu(resp: &egui::Response, note: &Note) -> Option<Action> {
+    let mut action = None;
+    // Deleting takes a second click, forgotten when the menu closes.
+    let confirm = resp.id.with("confirm delete");
+    resp.context_menu(|ui| {
+        ui.set_min_width(170.0);
+        let mut item = |ui: &mut egui::Ui, label: &str, a: Action| {
+            if ui.button(label).clicked() {
+                action = Some(a);
+                ui.close_menu();
+            }
+        };
+        item(ui, "Read here", Action::Read);
+        if note.archived {
+            item(ui, "Restore", Action::Command(notes::CMD_RESTORE));
+        } else {
+            if note.open {
+                item(ui, "Take off desktop", Action::Command(notes::CMD_PUT_AWAY));
+            } else {
+                item(ui, "Put on desktop", Action::PopOut);
+            }
+            item(ui, "Archive", Action::Command(notes::CMD_ARCHIVE));
+        }
+        ui.separator();
+        let sure = ui.data(|d| d.get_temp::<bool>(confirm)).unwrap_or(false);
+        let label = if sure {
+            "Click again to delete"
+        } else {
+            "Delete"
+        };
+        if theme::danger_button(ui, label).clicked() {
+            if sure {
+                action = Some(Action::Command(notes::CMD_DELETE));
+                ui.close_menu();
+            } else {
+                ui.data_mut(|d| d.insert_temp(confirm, true));
+            }
+        }
+    });
+    let shown = resp.context_menu_opened();
+    resp.ctx.data_mut(|d| {
+        if !shown {
+            d.remove::<bool>(confirm);
+        } else {
+            d.insert_temp(menu_shown(), true);
+        }
+    });
+    action
+}
+
+fn note_card(ui: &mut egui::Ui, width: f32, note: &Note) -> Option<Action> {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 92.0), Sense::click());
+    let (bg, fg) = note_colors(note);
     let p = ui.painter_at(rect);
     p.rect_filled(rect, CornerRadius::same(10), bg);
     let text = note.text.trim();
@@ -209,27 +309,56 @@ fn note_card(ui: &mut egui::Ui, width: f32, note: &Note) -> bool {
     let mut job = egui::text::LayoutJob::simple(
         shown.to_owned(),
         FontId::proportional(12.5),
-        Color32::from_rgb(tr, tg, tb),
+        fg,
         width - 22.0,
     );
     job.wrap.max_rows = 4;
-    job.wrap.break_anywhere = false;
     let galley = ui.fonts(|f| f.layout_job(job));
     p.galley(
         rect.min + Vec2::new(11.0, 10.0),
         galley,
         Color32::PLACEHOLDER,
     );
-    if resp.hovered() || resp.has_focus() {
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, shown));
+
+    let mut action = note_menu(&resp, note);
+    if resp.clicked() {
+        action = Some(Action::Read);
+    }
+    let menu_open = resp.context_menu_opened();
+    if ui.rect_contains_pointer(rect) || resp.has_focus() || menu_open {
         p.rect_stroke(
             rect,
             CornerRadius::same(10),
-            egui::Stroke::new(2.0_f32, Color32::from_white_alpha(170)),
+            egui::Stroke::new(1.5_f32, Color32::from_white_alpha(110)),
             egui::StrokeKind::Inside,
         );
+        let mut buttons = vec![(glyph::EXPAND, "Expand", Action::Read)];
+        if !note.archived {
+            buttons.push((glyph::POP_OUT, "Put on desktop", Action::PopOut));
+        }
+        for (i, (g, tip, a)) in buttons.into_iter().enumerate() {
+            let size = 28.0;
+            let min =
+                rect.right_bottom() - Vec2::new((size + 4.0) * (i + 1) as f32 + 2.0, size + 6.0);
+            let r = egui::Rect::from_min_size(min, Vec2::splat(size));
+            let b = ui.interact(r, resp.id.with(tip), Sense::click());
+            let fill = if b.hovered() { 70 } else { 12 };
+            p.rect_filled(r, CornerRadius::same(8), Color32::from_gray(fill));
+            p.text(
+                r.center(),
+                egui::Align2::CENTER_CENTER,
+                g,
+                FontId::new(13.0, egui::FontFamily::Name("icons".into())),
+                Color32::WHITE,
+            );
+            b.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+            if b.on_hover_text(tip).clicked() {
+                action = Some(a);
+            }
+        }
     }
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, shown));
-    resp.clicked()
+    action
 }
 
 impl eframe::App for Panel {
@@ -237,7 +366,7 @@ impl eframe::App for Panel {
         [0.0; 4]
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let placed = *self.placed.get_or_insert_with(|| {
             place_window(title(self.controls));
             Instant::now()
@@ -258,11 +387,25 @@ impl eframe::App for Panel {
             Some(false) if self.had_focus => self.close(ctx),
             _ => {}
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.close(ctx);
+        let menu = ctx
+            .data_mut(|d| d.remove_temp::<bool>(menu_shown()))
+            .is_some();
+        if !menu && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.reading.take().is_none() && !std::mem::take(&mut self.show_archive) {
+                self.close(ctx);
+            }
+        }
+        if std::mem::take(&mut self.ask_folder) {
+            match super::choose_notes_folder(frame, &self.msgs) {
+                Ok(_) => self.folder = note_files::folder(),
+                Err(e) => self.error = Some(e),
+            }
+            // The dialog had the focus: don't take that as a click elsewhere.
+            self.placed = Some(Instant::now());
+            self.had_focus = false;
         }
         self.refresh_notes();
-        ctx.request_repaint_after(Duration::from_millis(500));
+        ctx.request_repaint_after(Duration::from_millis(150));
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(Margin::same(16)))
@@ -413,13 +556,32 @@ impl Panel {
     }
 
     fn sticky_notes(&mut self, ui: &mut egui::Ui) {
+        if let Some(id) = self.reading {
+            if let Some(note) = self.notes.iter().find(|n| n.id == id).cloned() {
+                return self.read_note(ui, &note);
+            }
+            self.reading = None;
+        }
+
+        let archived = self.notes.iter().filter(|n| n.archived).count();
+        let active = self.notes.len() - archived;
         ui.horizontal(|ui| {
+            if self.show_archive {
+                if theme::icon_button(ui, glyph::BACK, "Back").clicked() {
+                    self.show_archive = false;
+                }
+                ui.label(theme::bold("Archive", 16.0));
+                return;
+            }
             ui.label(theme::bold("Sticky notes", 16.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::icon_button(ui, glyph::ADD, "New note").clicked() {
                     self.note_request(ui.ctx(), self.msgs.note_new, 0);
                 }
-                if self.notes.len() > 1 && ui.button("Show all").clicked() {
+                if theme::icon_button(ui, glyph::ARCHIVE, "Archive").clicked() {
+                    self.show_archive = true;
+                }
+                if active > 1 && ui.button("Show all").clicked() {
                     self.note_request(ui.ctx(), self.msgs.note_open, 0);
                 }
             });
@@ -428,10 +590,23 @@ impl Panel {
             ui.label(RichText::new(e).size(12.0).color(theme::RED));
         }
         ui.add_space(4.0);
+        if !self.show_archive {
+            self.folder_prompt(ui);
+        }
 
-        if self.notes.is_empty() {
+        let shown: Vec<Note> = self
+            .notes
+            .iter()
+            .filter(|n| n.archived == self.show_archive)
+            .cloned()
+            .collect();
+        if shown.is_empty() {
             theme::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                if self.show_archive {
+                    ui.label("Nothing archived. Right-click a note to archive it.");
+                    return;
+                }
                 ui.label("Jot something down and it stays on your desktop.");
                 ui.add_space(4.0);
                 if theme::primary_button(ui, "New note").clicked() {
@@ -441,23 +616,91 @@ impl Panel {
             return;
         }
 
-        let mut open = None;
+        let mut picked = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let width = (ui.available_width() - 8.0) / 2.0;
-                for pair in self.notes.chunks(2) {
+                for pair in shown.chunks(2) {
                     ui.horizontal(|ui| {
                         for n in pair {
-                            if note_card(ui, width, n) {
-                                open = Some(n.id);
-                            }
+                            let action = ui.push_id(n.id, |ui| note_card(ui, width, n)).inner;
+                            picked = picked.or(action.map(|a| (n.id, a)));
                         }
                     });
                 }
             });
-        if let Some(id) = open {
-            self.note_request(ui.ctx(), self.msgs.note_open, id);
+        if let Some((id, action)) = picked {
+            self.act(ui.ctx(), id, action);
+        }
+    }
+
+    /// Asks where to save the notes, or says that the folder is gone.
+    fn folder_prompt(&mut self, ui: &mut egui::Ui) {
+        let (text, button) = match &self.folder {
+            Some(f) if f.is_dir() => return,
+            Some(f) => (
+                format!(
+                    "Can't find {}. Your notes are still in Keystone.",
+                    f.display()
+                ),
+                "Choose another folder",
+            ),
+            None => (
+                "Where should your notes be saved? Each one becomes a .md file there.".to_owned(),
+                "Choose folder",
+            ),
+        };
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(text);
+            ui.add_space(4.0);
+            if theme::primary_button(ui, button).clicked() {
+                self.ask_folder = true;
+                ui.ctx().request_repaint();
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    /// The whole note, inside the panel.
+    fn read_note(&mut self, ui: &mut egui::Ui, note: &Note) {
+        let mut action = None;
+        ui.horizontal(|ui| {
+            if theme::icon_button(ui, glyph::BACK, "Back").clicked() {
+                self.reading = None;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if note.archived {
+                    if ui.button("Restore").clicked() {
+                        action = Some(Action::Command(notes::CMD_RESTORE));
+                    }
+                    return;
+                }
+                if theme::icon_button(ui, glyph::POP_OUT, "Put on desktop").clicked() {
+                    action = Some(Action::PopOut);
+                }
+                if theme::icon_button(ui, glyph::ARCHIVE, "Archive this note").clicked() {
+                    action = Some(Action::Command(notes::CMD_ARCHIVE));
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let (bg, fg) = note_colors(note);
+        let frame = egui::Frame::new()
+            .fill(bg)
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(16));
+        frame.show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let text = RichText::new(note.text.trim()).size(14.0).color(fg);
+                    ui.add(egui::Label::new(text).wrap().selectable(true));
+                });
+        });
+        if let Some(a) = action {
+            self.act(ui.ctx(), note.id, a);
         }
     }
 }

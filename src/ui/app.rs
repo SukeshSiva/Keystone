@@ -3,6 +3,7 @@ use crate::core::autostart;
 use crate::core::display::{self, MonitorInfo};
 use crate::core::launcher::{self, RunningProcess};
 use crate::ipc::{self, Messages};
+use crate::note_files;
 use crate::ui::theme::{self, glyph};
 use eframe::egui::{self, Margin, RichText, Vec2};
 
@@ -27,6 +28,7 @@ const COMMON_GAMES: &[(&str, &str)] = &[
 
 pub struct KeystoneUi {
     logo: egui::TextureHandle,
+    ask_notes_folder: bool,
     cfg: AppConfig,
     msgs: Messages,
     tab: Tab,
@@ -59,6 +61,7 @@ impl KeystoneUi {
         let autostart_on = autostart::is_enabled();
         Self {
             logo: theme::logo(ctx),
+            ask_notes_folder: false,
             cfg,
             msgs,
             tab: Tab::Displays,
@@ -170,7 +173,7 @@ impl eframe::App for KeystoneUi {
         [0.0; 4]
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.capture_hotkey(ctx);
 
         // Remember window geometry
@@ -250,6 +253,13 @@ impl eframe::App for KeystoneUi {
                     });
             });
 
+        if std::mem::take(&mut self.ask_notes_folder) {
+            match super::choose_notes_folder(frame, &self.msgs) {
+                Ok(true) => self.status = "Saved".to_string(),
+                Ok(false) => {}
+                Err(e) => self.status = e,
+            }
+        }
         self.draw_modals(ctx);
     }
 
@@ -801,6 +811,23 @@ impl KeystoneUi {
                     self.save_and_reload("Shortcut removed");
                 }
             }
+        });
+
+        ui.add_space(12.0);
+
+        theme::card_frame().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 14.0;
+            theme::section(ui, "Sticky notes");
+            let folder = note_files::folder();
+            let detail = match &folder {
+                Some(f) => f.display().to_string(),
+                None => "Not chosen yet".to_owned(),
+            };
+            theme::setting_row(ui, "Save notes in", &detail, |ui| {
+                if ui.button("Choose folder").clicked() {
+                    self.ask_notes_folder = true;
+                }
+            });
         });
 
         ui.add_space(12.0);

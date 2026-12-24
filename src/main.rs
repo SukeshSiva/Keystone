@@ -6,6 +6,7 @@ mod core;
 mod glass;
 mod icon;
 mod ipc;
+mod note_files;
 mod notes;
 mod tray;
 mod ui;

@@ -8,6 +8,7 @@
 use crate::config::AppConfig;
 use crate::glass;
 use crate::ipc::wide;
+use crate::note_files;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -28,7 +29,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Note {
     pub id: u32,
@@ -40,24 +41,12 @@ pub struct Note {
     pub h: i32,
     pub open: bool,
     pub pinned: bool,
+    pub archived: bool,
     pub updated: u64,
-}
-
-impl Default for Note {
-    fn default() -> Self {
-        Self {
-            id: 0,
-            text: String::new(),
-            color: 0,
-            x: 0,
-            y: 0,
-            w: 0,
-            h: 0,
-            open: false,
-            pinned: false,
-            updated: 0,
-        }
-    }
+    /// Its Markdown file, relative to the notes folder.
+    pub file: String,
+    /// Hash of the text that file had when it was last read or written.
+    pub synced: u64,
 }
 
 /// Glass tint, text and button colours, as RGB. GDI doesn't write alpha, so on glass
@@ -71,6 +60,9 @@ pub const PALETTE: [([u8; 3], [u8; 3], [u8; 3]); 6] = [
     ([50, 38, 82], [240, 234, 255], [172, 158, 212]),
     ([30, 30, 33], [244, 244, 246], [166, 166, 174]),
 ];
+
+/// New notes are gray.
+const DEFAULT_COLOR: usize = 5;
 
 /// How much of the tint covers the blur. High enough to read over a white window.
 const TINT: u8 = 196;
@@ -101,6 +93,7 @@ struct Store {
     wins: HashMap<u32, Win>,
     confirm_delete: Option<u32>,
     dirty: bool,
+    folder: Option<PathBuf>,
 }
 
 thread_local! {
@@ -110,14 +103,25 @@ thread_local! {
 const CLASS: &str = "KeystoneRs_Note_v1";
 const TIMER_SAVE: usize = 1;
 const TIMER_CONFIRM: usize = 2;
+const TIMER_FILE: usize = 3;
 const HEADER: i32 = 34;
 const BUTTON: i32 = 32;
+
+/// What the panel can ask for with `Messages::note_cmd`.
+pub const CMD_DELETE: isize = 1;
+pub const CMD_ARCHIVE: isize = 2;
+pub const CMD_RESTORE: isize = 3;
+/// Take it off the desktop, but keep it.
+pub const CMD_PUT_AWAY: isize = 4;
+/// The notes folder was changed.
+pub const CMD_FOLDER: isize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Button {
     New,
     Color,
     Pin,
+    Archive,
     Delete,
     Close,
 }
@@ -169,7 +173,11 @@ pub fn init() {
         Vec::new()
     });
     let open: Vec<u32> = notes.iter().filter(|n| n.open).map(|n| n.id).collect();
-    with(|s| s.notes = notes);
+    with(|s| {
+        s.notes = notes;
+        s.folder = note_files::folder();
+    });
+    sync_all();
     for id in open {
         show(id, false);
     }
@@ -193,6 +201,107 @@ pub fn flush() {
     }
 }
 
+/// Brings one note's file up to date.
+fn sync(id: u32) {
+    let synced = with(|s| {
+        let folder = s.folder.clone()?;
+        let n = s.notes.iter_mut().find(|n| n.id == id)?;
+        let before = (n.file.clone(), n.synced);
+        let result = note_files::sync(n, &folder);
+        s.dirty |= before != (n.file.clone(), n.synced);
+        let edit = s.wins.get(&id).map(|w| w.edit);
+        Some((result, n.text.clone(), edit))
+    });
+    match synced {
+        Some((Ok(true), text, Some(edit))) => unsafe {
+            // Edited elsewhere while it is on the desktop.
+            SetWindowTextW(edit as HWND, wide(&text.replace('\n', "\r\n")).as_ptr());
+        },
+        Some((Err(e), ..)) => AppConfig::log(&format!("Saving a note file failed: {e}")),
+        _ => {}
+    }
+    flush();
+}
+
+pub fn sync_all() {
+    let ids: Vec<u32> = with(|s| s.notes.iter().map(|n| n.id).collect());
+    for id in ids {
+        sync(id);
+    }
+    flush();
+}
+
+pub fn command(id: u32, cmd: isize) {
+    match cmd {
+        CMD_DELETE => remove(id),
+        CMD_ARCHIVE => archive(id, true),
+        CMD_RESTORE => archive(id, false),
+        CMD_PUT_AWAY => put_away(id),
+        CMD_FOLDER => {
+            let new = note_files::folder();
+            with(|s| {
+                if let (Some(from), Some(to)) = (&s.folder, &new) {
+                    if from != to {
+                        for n in &mut s.notes {
+                            note_files::relocate(n, from, to);
+                        }
+                        s.dirty = true;
+                    }
+                }
+                s.folder = new;
+            });
+            sync_all();
+        }
+        _ => {}
+    }
+}
+
+fn close_window(id: u32) {
+    if let Some(hwnd) = with(|s| s.wins.get(&id).map(|w| w.hwnd as HWND)) {
+        unsafe { DestroyWindow(hwnd) };
+    }
+}
+
+/// Deletes a note for good; its file goes to the Recycle Bin.
+fn remove(id: u32) {
+    let file = with(|s| {
+        s.confirm_delete = s.confirm_delete.filter(|&c| c != id);
+        let i = s.notes.iter().position(|n| n.id == id)?;
+        let n = s.notes.remove(i);
+        s.dirty = true;
+        let folder = s.folder.as_ref()?;
+        (!n.file.is_empty()).then(|| folder.join(&n.file))
+    });
+    close_window(id);
+    flush();
+    if let Some(file) = file {
+        note_files::recycle(&file);
+    }
+}
+
+fn archive(id: u32, archived: bool) {
+    with_note(id, |n| {
+        n.archived = archived;
+        n.open &= !archived;
+    });
+    mark_dirty();
+    if archived {
+        close_window(id);
+    }
+    sync(id);
+}
+
+fn put_away(id: u32) {
+    // An empty note has nothing worth keeping.
+    if with_note(id, |n| n.text.trim().is_empty()) == Some(true) {
+        return remove(id);
+    }
+    with_note(id, |n| n.open = false);
+    mark_dirty();
+    close_window(id);
+    sync(id);
+}
+
 fn mark_dirty() {
     with(|s| s.dirty = true);
 }
@@ -200,13 +309,9 @@ fn mark_dirty() {
 pub fn create() {
     let id = with(|s| {
         let id = s.notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
-        let color = s
-            .notes
-            .last()
-            .map_or(0, |n| (n.color + 1) % (PALETTE.len() - 1));
         s.notes.push(Note {
             id,
-            color,
+            color: DEFAULT_COLOR,
             updated: now(),
             ..Default::default()
         });
@@ -227,7 +332,10 @@ pub fn open(id: u32) {
 }
 
 fn open_all() {
-    let ids: Vec<u32> = with(|s| s.notes.iter().map(|n| n.id).collect());
+    let ids: Vec<u32> = with(|s| {
+        let shown = s.notes.iter().filter(|n| !n.archived);
+        shown.map(|n| n.id).collect()
+    });
     for id in ids {
         show(id, true);
     }
@@ -407,7 +515,7 @@ unsafe fn layout(id: u32, hwnd: HWND) {
     );
 }
 
-unsafe fn buttons(hwnd: HWND) -> [(Button, RECT); 5] {
+unsafe fn buttons(hwnd: HWND) -> [(Button, RECT); 6] {
     let mut rc: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut rc);
     let (b, h, m) = (dp(hwnd, BUTTON), dp(hwnd, HEADER), dp(hwnd, 4));
@@ -419,8 +527,9 @@ unsafe fn buttons(hwnd: HWND) -> [(Button, RECT); 5] {
     };
     [
         (Button::New, at(m)),
-        (Button::Color, at(rc.right - m - b * 4)),
-        (Button::Pin, at(rc.right - m - b * 3)),
+        (Button::Color, at(rc.right - m - b * 5)),
+        (Button::Pin, at(rc.right - m - b * 4)),
+        (Button::Archive, at(rc.right - m - b * 3)),
         (Button::Delete, at(rc.right - m - b * 2)),
         (Button::Close, at(rc.right - m - b)),
     ]
@@ -455,6 +564,7 @@ unsafe fn paint(id: u32, hwnd: HWND) {
                 Button::Color => ("\u{E790}", dim),
                 Button::Pin if pinned => ("\u{E842}", text),
                 Button::Pin => ("\u{E718}", dim),
+                Button::Archive => ("\u{E7B8}", dim),
                 Button::Delete if confirm => ("\u{E74D}", [255, 104, 98]),
                 Button::Delete => ("\u{E74D}", dim),
                 Button::Close => ("\u{E711}", dim),
@@ -477,17 +587,14 @@ unsafe fn paint(id: u32, hwnd: HWND) {
 unsafe fn click(id: u32, hwnd: HWND, button: Button) {
     match button {
         Button::New => create(),
-        Button::Close => {
-            // An empty note has nothing worth keeping.
-            with(|s| {
-                s.notes.retain(|n| n.id != id || !n.text.trim().is_empty());
-                if let Some(n) = s.notes.iter_mut().find(|n| n.id == id) {
-                    n.open = false;
-                }
-                s.dirty = true;
-            });
-            DestroyWindow(hwnd);
-            flush();
+        Button::Close => put_away(id),
+        Button::Archive => {
+            let empty = with_note(id, |n| n.text.trim().is_empty()).unwrap_or(true);
+            if empty {
+                put_away(id);
+            } else {
+                archive(id, true);
+            }
         }
         Button::Color => {
             let color = with_note(id, |n| {
@@ -533,13 +640,7 @@ unsafe fn click(id: u32, hwnd: HWND, button: Button) {
                 InvalidateRect(hwnd, std::ptr::null(), 1);
                 return;
             }
-            with(|s| {
-                s.confirm_delete = None;
-                s.notes.retain(|n| n.id != id);
-                s.dirty = true;
-            });
-            DestroyWindow(hwnd);
-            flush();
+            remove(id);
         }
     }
 }
@@ -606,7 +707,7 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_GETMINMAXINFO => {
             let info = &mut *(lp as *mut MINMAXINFO);
             info.ptMinTrackSize = POINT {
-                x: dp(hwnd, 190),
+                x: dp(hwnd, 215),
                 y: dp(hwnd, 120),
             };
             return 0;
@@ -667,6 +768,7 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             if changed == Some(true) {
                 mark_dirty();
                 SetTimer(hwnd, TIMER_SAVE, 400, None);
+                SetTimer(hwnd, TIMER_FILE, 2000, None);
             }
             return 0;
         }
@@ -674,13 +776,15 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             KillTimer(hwnd, wp);
             if wp == TIMER_SAVE {
                 flush();
+            } else if wp == TIMER_FILE {
+                sync(id);
             } else if wp == TIMER_CONFIRM {
                 with(|s| s.confirm_delete = s.confirm_delete.filter(|&c| c != id));
                 InvalidateRect(hwnd, std::ptr::null(), 1);
             }
             return 0;
         }
-        WM_ENDSESSION => flush(),
+        WM_ACTIVATE if wp & 0xFFFF == 0 => sync(id), // Clicked away.
         WM_NCDESTROY => {
             if let Some(w) = with(|s| s.wins.remove(&id)) {
                 DeleteObject(w.font as _);

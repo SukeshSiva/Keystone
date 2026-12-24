@@ -5,7 +5,8 @@ pub mod theme;
 use crate::config::AppConfig;
 use crate::glass;
 use crate::icon;
-use crate::ipc::{wide, Messages};
+use crate::ipc::{self, wide, Messages};
+use crate::{note_files, notes};
 use eframe::egui;
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
 use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -14,6 +15,22 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const UI_TITLE: &str = "Keystone";
+
+/// Asks for the folder to keep sticky notes in. Returns whether one was picked.
+fn choose_notes_folder(frame: &eframe::Frame, msgs: &Messages) -> Result<bool, String> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Where should Keystone save your sticky notes?")
+        .set_parent(frame);
+    if let Some(current) = note_files::folder() {
+        dialog = dialog.set_directory(current);
+    }
+    let Some(folder) = dialog.pick_folder() else {
+        return Ok(false);
+    };
+    note_files::set_folder(&folder).map_err(|e| format!("Couldn't save: {e}"))?;
+    ipc::notify_daemon(msgs.note_cmd, 0, notes::CMD_FOLDER);
+    Ok(true)
+}
 
 /// `None` if another process already holds the name.
 fn single_instance(name: &str) -> Option<HANDLE> {
