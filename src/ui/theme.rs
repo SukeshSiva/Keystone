@@ -51,6 +51,12 @@ pub mod glyph {
     pub const COPY: &str = "\u{E8C8}";
     pub const NOTE: &str = "\u{E70B}";
     pub const BACK: &str = "\u{E72B}";
+    pub const COLOR: &str = "\u{E790}";
+    pub const MORE: &str = "\u{E712}";
+    pub const UNDO: &str = "\u{E7A7}";
+    pub const REDO: &str = "\u{E7A6}";
+    pub const PREVIOUS: &str = "\u{E76B}";
+    pub const NEXT: &str = "\u{E76C}";
 }
 
 fn semibold() -> FontFamily {
@@ -197,7 +203,11 @@ pub fn danger_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 pub fn icon_button(ui: &mut egui::Ui, g: &str, tip: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::click());
+    sized_icon_button(ui, g, tip, 30.0)
+}
+
+pub fn sized_icon_button(ui: &mut egui::Ui, g: &str, tip: &str, size: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
     if resp.hovered() || resp.has_focus() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(8), CARD_HOVER);
@@ -211,7 +221,7 @@ pub fn icon_button(ui: &mut egui::Ui, g: &str, tip: &str) -> egui::Response {
         rect.center(),
         egui::Align2::CENTER_CENTER,
         g,
-        FontId::new(14.0, icons()),
+        FontId::new((size * 0.47).round(), icons()),
         color,
     );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
@@ -370,4 +380,45 @@ pub fn checkbox(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
         ui.checkbox(on, "")
     })
     .inner
+}
+
+pub fn icon_text(g: &str) -> RichText {
+    RichText::new(g).font(FontId::new(14.0, icons()))
+}
+
+/// A choice that can be on or off next to others.
+pub fn chip(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
+    let (fg, bg) = match on {
+        true => (ON_ACCENT, ACCENT),
+        false => (TEXT_SECONDARY, INPUT_BG),
+    };
+    let r = ui.add(egui::Button::new(RichText::new(text).color(fg)).fill(bg));
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, text));
+    r
+}
+
+/// A round color to pick, with a dot under it when that color was edited.
+pub fn swatch(
+    ui: &mut egui::Ui,
+    name: &str,
+    color: Color32,
+    active: bool,
+    edited: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 30.0), egui::Sense::click());
+    let center = rect.center_top() + Vec2::new(0.0, 12.0);
+    ui.painter().circle_filled(center, 8.0, color);
+    if active || resp.hovered() || resp.has_focus() {
+        let ring = if active { ACCENT } else { TEXT_MUTED };
+        ui.painter()
+            .circle_stroke(center, 10.5, Stroke::new(1.5_f32, ring));
+    }
+    if edited {
+        let dot = rect.center_bottom() - Vec2::new(0.0, 3.0);
+        ui.painter().circle_filled(dot, 2.0, TEXT_PRIMARY);
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, active, name)
+    });
+    resp.on_hover_text(name)
 }

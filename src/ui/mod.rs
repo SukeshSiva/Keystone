@@ -1,5 +1,7 @@
 pub mod app;
+pub mod color;
 pub mod panel;
+pub mod slider;
 pub mod theme;
 
 use crate::config::AppConfig;
@@ -15,6 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const UI_TITLE: &str = "Keystone";
+const MIN_SIZE: [f32; 2] = [760.0, 540.0];
 
 /// Asks for the folder to keep sticky notes in. Returns whether one was picked.
 fn choose_notes_folder(frame: &eframe::Frame, msgs: &Messages) -> Result<bool, String> {
@@ -88,7 +91,7 @@ pub fn run_ui(cfg: AppConfig, msgs: Messages) -> eframe::Result<()> {
             .with_icon(window_icon())
             .with_transparent(true)
             .with_inner_size(size)
-            .with_min_inner_size([760.0, 540.0]),
+            .with_min_inner_size(MIN_SIZE),
         ..Default::default()
     };
     eframe::run_native(

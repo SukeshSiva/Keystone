@@ -8,6 +8,7 @@ use crate::core::keep_awake::KeepAwakeMode;
 use crate::core::launcher::{self, RunningProcess};
 use crate::ipc::{self, Messages};
 use crate::note_files;
+use crate::ui::color::ColorPage;
 use crate::ui::theme::{self, glyph};
 use eframe::egui::{self, Margin, RichText, Vec2};
 use std::time::{Duration, Instant, SystemTime};
@@ -16,6 +17,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LWIN, VK_R
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Displays,
+    Color,
     HyperKey,
     Apps,
     Notes,
@@ -46,6 +48,8 @@ pub struct KeystoneUi {
     monitors: Vec<MonitorInfo>,
     manual_exe: String,
     autostart_on: bool,
+    /// Made when its page is first opened, because it talks to the monitors.
+    color: Option<ColorPage>,
 
     // Modals
     show_proc_picker: bool,
@@ -88,6 +92,7 @@ impl KeystoneUi {
             monitors,
             manual_exe: String::new(),
             autostart_on,
+            color: None,
             show_proc_picker: false,
             pick_target: false,
             renaming: None,
@@ -342,14 +347,18 @@ impl eframe::App for KeystoneUi {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.refresh_config();
         self.capture_hotkey(ctx);
+        if self.update_color(ctx, frame) {
+            return; // The guide has the window to itself.
+        }
         if self.cfg.keep_awake_until > unix_now() {
             ctx.request_repaint_after(Duration::from_secs(5)); // The time left is shown.
         }
 
         // Remember window geometry
+        let small = self.color.as_ref().is_some_and(ColorPage::is_small);
         ctx.input(|i| {
             let v = i.viewport();
-            if v.maximized == Some(true) || v.minimized == Some(true) {
+            if v.maximized == Some(true) || v.minimized == Some(true) || small {
                 return;
             }
             if let Some(rect) = v.inner_rect {
@@ -383,6 +392,7 @@ impl eframe::App for KeystoneUi {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 for (tab, icon, label) in [
                     (Tab::Displays, glyph::DISPLAY, "Displays"),
+                    (Tab::Color, glyph::COLOR, "Color"),
                     (Tab::HyperKey, glyph::KEYBOARD, "Hyper Key"),
                     (Tab::Apps, glyph::APPS, "Apps"),
                     (Tab::Notes, glyph::NOTE, "Sticky notes"),
@@ -425,9 +435,20 @@ impl eframe::App for KeystoneUi {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         // A comfortable measure on wide windows, clear of the scroll bar.
-                        ui.set_max_width((ui.available_width() - 12.0).min(860.0));
+                        let most = if self.tab == Tab::Color {
+                            1500.0
+                        } else {
+                            860.0
+                        };
+                        ui.set_max_width((ui.available_width() - 12.0).min(most));
                         match self.tab {
                             Tab::Displays => self.draw_displays_tab(ui),
+                            Tab::Color => {
+                                let cfg = &self.cfg;
+                                self.color
+                                    .get_or_insert_with(|| ColorPage::new(ui.ctx(), cfg))
+                                    .draw(ui);
+                            }
                             Tab::HyperKey => self.draw_hyper_tab(ui),
                             Tab::Apps => self.draw_apps_tab(ui),
                             Tab::Notes => self.draw_notes_tab(ui),
@@ -443,6 +464,9 @@ impl eframe::App for KeystoneUi {
                 Err(e) => self.status = e,
             }
         }
+        if let Some(color) = &mut self.color {
+            color.draw_dialogs(ctx);
+        }
         self.draw_modals(ctx);
     }
 
@@ -452,12 +476,57 @@ impl eframe::App for KeystoneUi {
         if self.recording.is_some() {
             ipc::notify_daemon(self.msgs.recording, 0, 0);
         }
+        if let Some(color) = &mut self.color {
+            color.finish();
+        }
         let (w, h) = (self.cfg.window_width, self.cfg.window_height);
         let _ = AppConfig::update(|c| (c.window_width, c.window_height) = (w, h));
     }
 }
 
 impl KeystoneUi {
+    /// Keeps the monitors in step with the Color page. Returns whether the guide is open.
+    fn update_color(&mut self, ctx: &egui::Context, frame: &eframe::Frame) -> bool {
+        let Some(color) = &mut self.color else {
+            return false;
+        };
+        color.run_dialogs(frame);
+        color.tick(ctx, &self.cfg);
+        if let Some(m) = color.take_message() {
+            self.status = m;
+            self.undo = None;
+        }
+        if color.close_now() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if ctx.input(|i| i.viewport().close_requested()) && color.is_dirty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.tab = Tab::Color;
+            color.ask_before_closing();
+        }
+        if !color.is_guiding() {
+            return false;
+        }
+        let status = &self.status;
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::WINDOW_BG)
+                    .inner_margin(Margin::symmetric(24, 16)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_max_width((ui.available_width() - 12.0).min(640.0));
+                        color.draw_guide(ui);
+                        if !status.is_empty() {
+                            ui.label(RichText::new(status).size(12.0).color(theme::TEXT_MUTED));
+                        }
+                    });
+            });
+        true
+    }
+
     fn draw_displays_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {

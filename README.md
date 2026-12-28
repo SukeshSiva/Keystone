@@ -1,6 +1,6 @@
 # Keystone
 
-A small Windows 11 tray app for sticky notes, a Hyper Key, keep-awake, app shortcuts and monitor presets. Written in Rust with native Win32 and [egui](https://github.com/emilk/egui).
+A small Windows 11 tray app for sticky notes, a Hyper Key, keep-awake, app shortcuts, monitor presets and monitor color matching. Written in Rust with native Win32 and [egui](https://github.com/emilk/egui).
 
 ## Using it
 
@@ -14,6 +14,7 @@ A small Windows 11 tray app for sticky notes, a Hyper Key, keep-awake, app short
 - **Keep Awake**: always, or for 30 minutes to 4 hours, with or without the screen.
 - **Apps**: shortcuts, including Hyper + key, that open or switch to programs, folders and links.
 - **Displays**: save monitor layouts, switch between them, and apply one when Keystone starts.
+- **Color**: make your monitors look alike. A guided match starts with pure white, black, gray, red, green and blue on every screen, and can check a few pictures after that. Or use the sliders side by side, with more under **Advanced**: tones, red, green and blue for white and grays, and eight single colors. There are test screens, your own pictures, and a button that hides Keystone for a clear look. Looks are saved as named profiles that Windows uses everywhere, and can be exported as `.icc` files.
 - **Command line**: `--preset "Name"`, `--cycle`, `--toggle`, `--on`, `--off`, `--list`, `--list-presets`, `--launch "App"`, `--new-note`, `--awake-for MINUTES`, `--awake-on/off/toggle`, `--hyper-on/off/toggle`.
 
 ## Install
@@ -44,6 +45,7 @@ The tray process runs all the time and only uses Win32, so it stays at a few MB 
 | `src/glass.rs` | Frosted glass backgrounds |
 | `src/icon.rs` | Draws the icon, also used by `build.rs` |
 | `src/core/` | Hyper Key, displays, launcher, keep-awake, autostart |
+| `src/color/` | Color curves, profiles, test screens and the guided match |
 | `src/ui/` | Tray panels, full app and theme |
 
-Settings are in `%APPDATA%\Keystone\keystone.json` and Keystone's own copy of the notes in `%APPDATA%\Keystone\notes.json`. A `config.xml` from the old C# version is imported on the first run.
+Settings are in `%APPDATA%\Keystone\keystone.json` and Keystone's own copy of the notes in `%APPDATA%\Keystone\notes.json`. Color profiles are in `color.json` and the `color` folder there. A `config.xml` from the old C# version is imported on the first run.

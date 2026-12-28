@@ -1,0 +1,11 @@
+//! Color matching: per-monitor sliders, saved as Windows color profiles.
+
+pub mod engine;
+pub mod guide;
+pub mod icc;
+pub mod monitors;
+pub mod patch;
+pub mod screens;
+pub mod solve;
+pub mod store;
+pub mod worker;
