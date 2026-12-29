@@ -34,6 +34,8 @@ pub struct Monitor {
     pub adapter: (u32, i32),
     pub source: u32,
     pub hdr: bool,
+    /// Its place on the desktop.
+    pub origin: (i32, i32),
     pub reported: Option<[f64; 8]>,
 }
 
@@ -77,6 +79,7 @@ pub fn connected(label: impl Fn(&str, &str) -> String) -> Vec<Monitor> {
                 adapter: (o.adapter.LowPart, o.adapter.HighPart),
                 source: o.source_id,
                 hdr: o.hdr,
+                origin: (o.origin.x, o.origin.y),
             },
         ));
     }
@@ -84,6 +87,36 @@ pub fn connected(label: impl Fn(&str, &str) -> String) -> Vec<Monitor> {
     let mut list: Vec<_> = list.into_iter().map(|(_, m)| m).collect();
     number_twins(&mut list);
     list
+}
+
+/// Where a monitor is among the others, in words. Empty when that wouldn't be clear.
+pub fn side(id: &str, all: &[Monitor]) -> &'static str {
+    let spread = |axis: fn(&Monitor) -> i32| {
+        let v = || all.iter().map(axis);
+        v().max().unwrap_or(0) - v().min().unwrap_or(0)
+    };
+    let (x, y): (fn(&Monitor) -> i32, fn(&Monitor) -> i32) = (|m| m.origin.0, |m| m.origin.1);
+    let across = spread(x) >= spread(y);
+    let axis = if across { x } else { y };
+    let mut places: Vec<i32> = all.iter().map(axis).collect();
+    places.sort();
+    places.dedup();
+    let Some(m) = all.iter().find(|m| m.id == id) else {
+        return "";
+    };
+    // Two in the same place, or too many for words.
+    if places.len() != all.len() {
+        return "";
+    }
+    let at = places.iter().position(|p| *p == axis(m));
+    match (all.len(), at, across) {
+        (2 | 3, Some(0), true) => "Left screen",
+        (2 | 3, Some(0), false) => "Top screen",
+        (3, Some(1), _) => "Middle screen",
+        (2, Some(1), true) | (3, Some(2), true) => "Right screen",
+        (2, Some(1), false) | (3, Some(2), false) => "Bottom screen",
+        _ => "",
+    }
 }
 
 /// Two of the same model would be impossible to tell apart.
@@ -360,6 +393,14 @@ fn with_controls<T>(m: &Monitor, f: impl FnOnce(*mut core::ffi::c_void) -> T) ->
     }
 }
 
+/// Monitors now and then miss a question, so it is asked again.
+fn read_surely(h: *mut core::ffi::c_void, code: u8) -> Option<Control> {
+    read(h, code).or_else(|| {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        read(h, code)
+    })
+}
+
 fn read(h: *mut core::ffi::c_void, code: u8) -> Option<Control> {
     let (mut now, mut max) = (0, 0);
     let null = std::ptr::null_mut();
@@ -372,14 +413,25 @@ fn read(h: *mut core::ffi::c_void, code: u8) -> Option<Control> {
 
 pub fn read_controls(m: &Monitor) -> Vec<(u8, Control)> {
     with_controls(m, |h| {
-        CONTROLS
-            .into_iter()
-            .chain([PICTURE_MODE])
-            .filter(|&code| !ignores(&m.model, code))
-            .filter_map(|code| Some((code, read(h, code)?)))
-            .collect()
+        let mut out = Vec::new();
+        let codes = CONTROLS.into_iter().chain([PICTURE_MODE]);
+        for (i, code) in codes.filter(|&c| !ignores(&m.model, c)).enumerate() {
+            // Silence takes long, so don't go through all of them for it.
+            if i == 2 && out.is_empty() {
+                break;
+            }
+            out.extend(read_surely(h, code).map(|c| (code, c)));
+        }
+        out
     })
     .unwrap_or_default()
+}
+
+/// Whether these are all the controls that Keystone has sliders for.
+pub fn complete(m: &Monitor, known: impl Fn(u8) -> bool) -> bool {
+    CONTROLS
+        .into_iter()
+        .all(|c| known(c) || ignores(&m.model, c))
 }
 
 /// Sets one control and returns what the monitor made of it. `None` if it didn't say.
@@ -425,11 +477,46 @@ mod tests {
             adapter: (0, 0),
             source: 0,
             hdr: false,
+            origin: (0, 0),
             reported: None,
         };
         let mut l = [m("Dell"), m("BenQ"), m("Dell")];
         number_twins(&mut l);
         assert_eq!(l.map(|m| m.name), ["Dell (1)", "BenQ", "Dell (2)"]);
+    }
+
+    #[test]
+    fn sides_are_named_only_when_clear() {
+        let all = |at: &[(i32, i32)]| -> Vec<Monitor> {
+            let one = |(i, o): (usize, &(i32, i32))| Monitor {
+                id: i.to_string(),
+                name: String::new(),
+                model: String::new(),
+                device: String::new(),
+                adapter: (0, 0),
+                source: 0,
+                hdr: false,
+                origin: *o,
+                reported: None,
+            };
+            at.iter().enumerate().map(one).collect()
+        };
+        let sides = |at: &[(i32, i32)]| -> Vec<&str> {
+            let all = all(at);
+            all.iter().map(|m| side(&m.id, &all)).collect()
+        };
+        assert_eq!(
+            sides(&[(0, 0), (-2560, 40)]),
+            ["Right screen", "Left screen"]
+        );
+        assert_eq!(
+            sides(&[(100, 0), (0, 1440)]),
+            ["Top screen", "Bottom screen"]
+        );
+        let three = sides(&[(-9, 0), (0, 0), (9, 3)]);
+        assert_eq!(three, ["Left screen", "Middle screen", "Right screen"]);
+        assert_eq!(sides(&[(0, 0)]), [""]);
+        assert_eq!(sides(&[(0, 0), (9, 0), (9, 5)]), ["", "", ""]);
     }
 
     #[test]

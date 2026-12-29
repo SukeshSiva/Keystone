@@ -47,9 +47,60 @@ pub enum Event {
     MonitorsChanged,
 }
 
+/// What a monitor said about its own controls. They can be too busy to answer, for
+/// instance while waking up, and can be changed with the buttons on them.
+#[derive(Default)]
+struct Known {
+    now: BTreeMap<u8, u32>,
+    /// Values from before they were changed on the monitor itself. A wish for one of
+    /// these is only old news.
+    outdated: BTreeMap<u8, u32>,
+    /// How often it was asked for the ones that are missing.
+    asked: u32,
+}
+
+/// How often to ask, a few seconds apart, before believing that a monitor has no more.
+const ASK: u32 = 8;
+
+/// Whether the mouse button is down, as when a window or a slider is dragged. Reading
+/// from a monitor holds up the whole desktop for a moment, which shows then.
+fn dragging() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    unsafe { GetAsyncKeyState(VK_LBUTTON as i32) < 0 }
+}
+
+impl Known {
+    fn take(&mut self, list: &[(u8, Control)]) {
+        for (code, c) in list {
+            if let Some(old) = self.now.insert(*code, c.now).filter(|o| *o != c.now) {
+                self.outdated.insert(*code, old);
+            }
+        }
+    }
+
+    /// What has to be set to get to these values.
+    fn changes(&mut self, wanted: &BTreeMap<u8, u32>) -> Vec<(u8, u32)> {
+        let mut out = Vec::new();
+        for (&code, &value) in wanted {
+            let Some(now) = self.now.get(&code) else {
+                continue;
+            };
+            if *now == value {
+                self.outdated.remove(&code);
+            } else if self.outdated.get(&code) != Some(&value) {
+                self.outdated.remove(&code);
+                out.push((code, value));
+            }
+        }
+        out
+    }
+}
+
 #[derive(Default)]
 struct Inbox {
     wishes: Option<Vec<Wish>>,
+    /// Ask the monitors for their controls again.
+    ask: bool,
     stop: bool,
 }
 
@@ -89,6 +140,12 @@ impl Worker {
         self.inbox.1.notify_one();
     }
 
+    /// Reads the monitors' own controls again, as they can be changed on the monitor.
+    pub fn ask_again(&self) {
+        self.inbox.0.lock().unwrap().ask = true;
+        self.inbox.1.notify_one();
+    }
+
     /// Carries out these last wishes and waits for it. Returns what went wrong.
     pub fn finish(mut self, wishes: Vec<Wish>) -> Option<String> {
         {
@@ -115,7 +172,8 @@ fn layout() -> Vec<(String, i32, i32)> {
 }
 
 fn run(inbox: &(Mutex<Inbox>, Condvar), mut looks: HashMap<String, Look>, send: &dyn Fn(Event)) {
-    let mut controls: HashMap<String, BTreeMap<u8, u32>> = HashMap::new();
+    let mut controls: HashMap<String, Known> = HashMap::new();
+    let mut ask = false;
     let mut wishes: Vec<Wish> = Vec::new();
     let mut seen = layout();
     let mut stop = false;
@@ -124,10 +182,11 @@ fn run(inbox: &(Mutex<Inbox>, Condvar), mut looks: HashMap<String, Look>, send: 
         let news = {
             let (lock, bell) = inbox;
             let mut i = lock.lock().unwrap();
-            if i.wishes.is_none() && !i.stop {
+            if i.wishes.is_none() && !i.stop && !i.ask {
                 i = bell.wait_timeout(i, pause).unwrap().0;
             }
             stop |= i.stop;
+            ask |= std::mem::take(&mut i.ask);
             i.wishes.take()
         };
         let fresh = news.is_some();
@@ -150,11 +209,11 @@ fn run(inbox: &(Mutex<Inbox>, Condvar), mut looks: HashMap<String, Look>, send: 
             }
         }
         // Monitors are slow to answer, so wait for the slider to rest first.
-        let due = |known: &HashMap<String, BTreeMap<u8, u32>>| {
+        let due = |known: &HashMap<String, Known>| {
             wishes.iter().any(|w| {
                 known
                     .get(&w.monitor.id)
-                    .is_none_or(|k| w.controls.iter().any(|(c, v)| k.get(c) != Some(v)))
+                    .is_none_or(|k| w.controls.iter().any(|(c, v)| k.now.get(c) != Some(v)))
             })
         };
         if fresh && !stop && due(&controls) {
@@ -162,28 +221,43 @@ fn run(inbox: &(Mutex<Inbox>, Condvar), mut looks: HashMap<String, Look>, send: 
             continue;
         }
         pause = Duration::from_secs(2);
+        let mut done = !wishes.is_empty();
         for w in &wishes {
             // Something newer came in: the curves go first.
             if !stop && inbox.0.lock().unwrap().wishes.is_some() {
+                done = false;
                 break;
             }
             let id = &w.monitor.id;
-            let known = controls.entry(id.clone()).or_insert_with(|| {
+            let first = !controls.contains_key(id);
+            let known = controls.entry(id.clone()).or_default();
+            let missing = !monitors::complete(&w.monitor, |c| known.now.contains_key(&c));
+            let read = first || (!stop && (ask || (missing && known.asked < ASK && !fresh)));
+            if read && !stop && dragging() {
+                // Right after it.
+                pause = Duration::from_millis(250);
+                done = false;
+                if first {
+                    controls.remove(id);
+                    continue;
+                }
+            } else if read {
+                known.asked += 1;
                 let list = monitors::read_controls(&w.monitor);
-                let known = list.iter().map(|(c, v)| (*c, v.now)).collect();
-                send(Event::Controls(id.clone(), list));
-                known
-            });
-            for (&code, &value) in &w.controls {
-                if known.get(&code).is_some_and(|k| *k != value) {
-                    known.insert(code, value);
-                    let now = monitors::write_control(&w.monitor, code, value);
-                    if code != PICTURE_MODE {
-                        send(Event::Set(id.clone(), code, value, now));
-                    }
+                known.take(&list);
+                if !list.is_empty() || first {
+                    send(Event::Controls(id.clone(), list));
+                }
+            }
+            for (code, value) in known.changes(&w.controls) {
+                known.now.insert(code, value);
+                let now = monitors::write_control(&w.monitor, code, value);
+                if code != PICTURE_MODE {
+                    send(Event::Set(id.clone(), code, value, now));
                 }
             }
         }
+        ask &= !done;
         if stop {
             return;
         }
@@ -308,7 +382,6 @@ fn clear(m: &Monitor, send: &dyn Fn(Event)) {
         return;
     };
     note_found(m, Some(&other), send);
-    const NAME: &str = "Keystone neutral.icc";
     let tuning = Tuning {
         monitor: String::new(),
         model: String::new(),
@@ -316,7 +389,7 @@ fn clear(m: &Monitor, send: &dyn Fn(Event)) {
         sliders: Settings::default(),
     };
     let data = || Ok(icc::build("Keystone neutral", &tuning, None));
-    if let Err(e) = assign(m, NAME, data) {
+    if let Err(e) = assign(m, store::NEUTRAL, data) {
         send(Event::Failed(e));
     }
 }
@@ -327,6 +400,39 @@ mod tests {
     use super::super::store::Profile;
     use super::*;
     use std::time::Instant;
+
+    fn control(now: u32) -> Control {
+        Control { now, max: 100 }
+    }
+
+    #[test]
+    fn changes_made_on_the_monitor_are_not_undone() {
+        let mut k = Known::default();
+        let wish = |v| BTreeMap::from([(16, v)]);
+        assert!(
+            k.changes(&wish(50)).is_empty(),
+            "it has no such control yet"
+        );
+        k.take(&[(16, control(50))]);
+        assert_eq!(k.changes(&wish(60)), [(16, 60)]);
+        k.now.insert(16, 60);
+        // Someone sets 80 with the buttons, while the window still says 60.
+        k.take(&[(16, control(80))]);
+        assert!(k.changes(&wish(60)).is_empty());
+        assert!(k.changes(&wish(80)).is_empty());
+        // Now 60 is really wanted.
+        assert_eq!(k.changes(&wish(60)), [(16, 60)]);
+    }
+
+    #[test]
+    fn a_late_answer_adds_to_what_is_known() {
+        let mut k = Known::default();
+        k.take(&[]);
+        k.take(&[(16, control(50))]);
+        k.take(&[(18, control(70))]);
+        assert_eq!(k.now, BTreeMap::from([(16, 50), (18, 70)]));
+        assert!(k.outdated.is_empty());
+    }
 
     fn wait(w: &Worker, what: &str, mut done: impl FnMut() -> bool) -> Vec<Event> {
         let began = Instant::now();
@@ -423,7 +529,7 @@ mod tests {
                 sliders: s,
                 ..Default::default()
             };
-            part.install(false).unwrap();
+            part.install().unwrap();
             let look = |p: &Profile| Look::Profile(p.file.clone(), PathBuf::new());
             wish(look(&part), &[]);
             let current = || monitors::current_profile(m);
@@ -438,7 +544,7 @@ mod tests {
 
             // One that is kept in Windows stays there under others.
             let mut kept = part.clone();
-            kept.install(true).unwrap();
+            kept.install().unwrap();
             wish(look(&kept), &[]);
             wait(&w, "the kept profile", || {
                 current().as_ref() == Some(&kept.file)

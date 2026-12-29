@@ -30,13 +30,23 @@ const fn strength(band: usize) -> Knob {
     Knob::Slider(BAND + band * 3 + 1)
 }
 
+/// Of the picture. The monitor's own is set on white, and would change that again.
+const BRIGHTNESS: (Knob, &str, &str, &str) = (
+    Knob::Slider(engine::MIDTONES),
+    "Brightness",
+    "Darker",
+    "Lighter",
+);
+const CONTRAST: (Knob, &str, &str, &str) = (
+    Knob::Slider(engine::CONTRAST),
+    "Contrast",
+    "Flatter",
+    "Punchier",
+);
+
 const PICTURE_KNOBS: &[(Knob, &str, &str, &str)] = &[
-    (
-        Knob::Slider(engine::CONTRAST),
-        "Contrast",
-        "Flatter",
-        "Punchier",
-    ),
+    BRIGHTNESS,
+    CONTRAST,
     (
         Knob::Slider(engine::SHADOWS),
         "Shadows",
@@ -92,19 +102,17 @@ pub const STEPS: [Step; 10] = [
                 "Deeper",
                 "Lifted",
             ),
+            BRIGHTNESS,
+            CONTRAST,
         ],
     },
     Step {
-        screen: "Mid gray",
+        screen: "Gray and its shades",
         title: "Gray",
-        question: "Do both grays look the same?",
+        question: "Do all the grays look the same?",
         knobs: &[
-            (
-                Knob::Slider(engine::MIDTONES),
-                "Brightness",
-                "Darker",
-                "Lighter",
-            ),
+            BRIGHTNESS,
+            CONTRAST,
             (
                 Knob::Warmth(engine::GRAY_RGB),
                 "Blue or orange",
@@ -120,30 +128,36 @@ pub const STEPS: [Step; 10] = [
         ],
     },
     Step {
-        screen: "Red",
+        screen: "Red and its shades",
         title: "Red",
-        question: "Do both reds look the same?",
+        question: "Do all the reds look the same?",
         knobs: &[
             (hue(0), "Shade", "Toward pink", "Toward orange"),
             (strength(0), "Strength", "Paler", "Stronger"),
+            BRIGHTNESS,
+            CONTRAST,
         ],
     },
     Step {
-        screen: "Green",
+        screen: "Green and its shades",
         title: "Green",
-        question: "Do both greens look the same?",
+        question: "Do all the greens look the same?",
         knobs: &[
             (hue(3), "Shade", "Toward yellow", "Toward aqua"),
             (strength(3), "Strength", "Paler", "Stronger"),
+            BRIGHTNESS,
+            CONTRAST,
         ],
     },
     Step {
-        screen: "Blue",
+        screen: "Blue and its shades",
         title: "Blue",
-        question: "Do both blues look the same?",
+        question: "Do all the blues look the same?",
         knobs: &[
             (hue(5), "Shade", "Toward aqua", "Toward purple"),
             (strength(5), "Strength", "Paler", "Stronger"),
+            BRIGHTNESS,
+            CONTRAST,
         ],
     },
     Step {
@@ -259,8 +273,32 @@ mod tests {
         for s in &STEPS {
             // The photo comes with Windows 11, and is skipped where it is missing.
             assert!(names.iter().any(|n| n == s.screen) || s.title == "Photo");
-            assert!((2..=4).contains(&s.knobs.len()));
+            assert!((2..=5).contains(&s.knobs.len()));
         }
+    }
+
+    #[test]
+    fn brightness_and_contrast_can_be_seen_where_they_are_offered() {
+        for (n, s) in STEPS.iter().enumerate().filter(|(_, s)| s.title != "Photo") {
+            let px = screen(n).sample().unwrap();
+            for (knob, name, ..) in s.knobs {
+                let Knob::Slider(i @ (engine::MIDTONES | engine::CONTRAST)) = *knob else {
+                    continue;
+                };
+                for to in [80.0, 125.0] {
+                    let set = engine::set_all(&[(i, to)]);
+                    let change = |c: &engine::V3| {
+                        let v = engine::encode(c[1].max(c[0]).max(c[2]));
+                        (engine::curve(&set, 1, v) - v).abs()
+                    };
+                    let most = px.iter().map(change).fold(0.0, f64::max);
+                    assert!(most > 0.02, "{name} at {to} does nothing on {}", s.title);
+                }
+            }
+        }
+        // White has only the monitor's own.
+        let offered = |s: &&Step| s.knobs.contains(&BRIGHTNESS) && s.knobs.contains(&CONTRAST);
+        assert_eq!(STEPS.iter().filter(offered).count(), STEPS.len() - 1);
     }
 
     #[test]

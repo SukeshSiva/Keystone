@@ -1,6 +1,7 @@
 //! The windows that show a test screen on each monitor. They live on their own thread,
 //! so drawing a big picture never holds up the sliders.
 
+use super::badge::{self, Badge};
 use super::engine::{self, M3, V3};
 use super::screens::{self, Screen};
 use crate::ipc::wide;
@@ -31,6 +32,10 @@ pub struct Show {
     /// Off while the user takes an undisturbed look.
     /// What the keys and the mouse do, or nothing for an undisturbed look.
     pub caption: Option<&'static str>,
+    /// Goes up when the user picks a screen, which brings it to the front again.
+    pub picked: u32,
+    /// The names to show on the monitors.
+    pub badges: Vec<Badge>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -50,10 +55,13 @@ struct Window {
     shown: Vec<u32>,
     size: (usize, usize),
     caption: Option<String>,
+    /// Whether it has to come to the front.
+    raise: bool,
 }
 
 struct State {
     windows: Vec<Window>,
+    picked: u32,
     send: Sender<Event>,
     wake: Box<dyn Fn()>,
 }
@@ -81,6 +89,7 @@ impl Patches {
             STATE.with(|s| {
                 *s.borrow_mut() = Some(State {
                     windows: Vec::new(),
+                    picked: 0,
                     send,
                     wake: Box::new(wake),
                 })
@@ -92,6 +101,7 @@ impl Patches {
                     while PeekMessageW(&mut msg, -1isize as HWND, SYNC, SYNC, PM_REMOVE) != 0 {}
                     let show = theirs.lock().unwrap().clone();
                     sync(&show);
+                    badge::sync(&show.badges);
                 } else {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -130,6 +140,7 @@ fn sync(show: &Show) {
         Some(_) => &show.targets,
         None => &[],
     };
+    let again = std::mem::replace(&mut st.picked, show.picked) != show.picked;
     let mut gone = Vec::new();
     st.windows.retain(|w| {
         let keep = wanted
@@ -157,24 +168,34 @@ fn sync(show: &Show) {
                         shown: Vec::new(),
                         size: (0, 0),
                         caption: None,
+                        raise: true,
                     });
                     st.windows.len() - 1
                 }
             };
-            draw(&mut st.windows[i], screen, t, show.caption);
+            let w = &mut st.windows[i];
+            w.raise |= again || w.screen != screen.name;
+            draw(w, screen, t, show.caption);
         }
     }
     // Windows send messages while they appear or go, which need the state back.
-    let shown: Vec<HWND> = st.windows.iter().map(|w| w.hwnd).collect();
+    let shown: Vec<(HWND, bool)> = st
+        .windows
+        .iter_mut()
+        .map(|w| (w.hwnd, std::mem::take(&mut w.raise)))
+        .collect();
     STATE.with(|s| *s.borrow_mut() = Some(st));
     unsafe {
         gone.into_iter().for_each(|h| {
             DestroyWindow(h);
         });
-        for h in shown {
-            if IsWindowVisible(h) == 0 {
+        for (h, raise) in shown {
+            if raise {
+                // Other windows may have come over it on one of the monitors. Windows
+                // refuses a plain move to the top while another app is in use.
                 let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-                SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, flags);
+                SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
             }
             InvalidateRect(h, std::ptr::null(), 0);
             UpdateWindow(h);

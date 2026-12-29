@@ -3,6 +3,7 @@
 
 use super::slider::{self, Slider};
 use super::theme::{self, glyph};
+use crate::color::badge::Badge;
 use crate::color::engine::{self, Settings, BAND, BANDS, BAND_HUES, V3};
 use crate::color::guide::{Guide, Knob, PURE_STEPS, STEPS};
 use crate::color::monitors::{self, Control, Monitor};
@@ -26,12 +27,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 type Values = BTreeMap<String, Settings>;
 
+/// What the screens show: the test screen, its colors, the caption and the names.
+type Shown = (
+    String,
+    Vec<(String, engine::M3)>,
+    Option<&'static str>,
+    u32,
+    Vec<Badge>,
+);
+
 /// The parts that reach outside the window. Left out in tests.
 struct Outputs {
     worker: Worker,
     patches: Patches,
     looks: Vec<(String, Look, BTreeMap<u8, u32>)>,
-    shown: Option<(String, Vec<(String, engine::M3)>, Option<&'static str>)>,
+    shown: Option<Shown>,
 }
 
 enum Dialog {
@@ -108,12 +118,16 @@ pub struct ColorPage {
     controls: BTreeMap<String, BTreeMap<u8, Control>>,
     /// Controls the monitor didn't act on, for example because of its picture mode.
     locked: BTreeSet<(String, u8)>,
+    /// What the monitors last said about their controls.
+    heard: BTreeMap<(String, u8), u32>,
     strength: BTreeMap<String, f64>,
     /// Chosen color of the single-color sliders.
     band: usize,
     compare: bool,
     screens: Vec<Screen>,
     screen: Option<usize>,
+    /// How often a test screen was picked, also the same one again.
+    picked: u32,
     outputs: Option<Outputs>,
     /// Whether files are written. Not in tests.
     files: bool,
@@ -136,6 +150,12 @@ pub struct ColorPage {
     /// The message at the bottom, and since when.
     shown: Option<(String, Instant)>,
     tab: Tab,
+    /// The monitor whose column the mouse is in. Its screen shows its name.
+    pointing: Option<String>,
+    /// The same in the frame before.
+    pointing_before: Option<String>,
+    /// Until when every monitor shows its name.
+    naming: Option<Instant>,
     away: Arc<AtomicBool>,
     /// For how many monitors the window was made wide enough.
     fitted: usize,
@@ -149,21 +169,25 @@ const LABEL: f32 = 88.0;
 const GAP: f32 = 10.0;
 /// Keeps the scroll bar off the sliders.
 const BAR: f32 = 6.0;
-const HEIGHT: f32 = 412.0;
+/// The names over the columns.
+const HEAD: f32 = 42.0;
+const HEIGHT: f32 = 428.0;
+/// How long the monitors show their names when the window opens.
+const NAMING: Duration = Duration::from_secs(4);
 
 /// The size the window opens with. More monitors need more columns.
 pub fn window_size(monitors: usize) -> Vec2 {
-    let columns = monitors as f32 * (212.0 + GAP);
+    let columns = monitors as f32 * (232.0 + GAP);
     Vec2::new(
         (LABEL + BAR + 2.0 * EDGE as f32 + columns).max(MIN_WIDTH),
         HEIGHT,
     )
 }
 
-const MIN_WIDTH: f32 = 470.0;
+const MIN_WIDTH: f32 = 480.0;
 
 pub fn min_window_size(monitors: usize) -> Vec2 {
-    let columns = monitors as f32 * (186.0 + GAP);
+    let columns = monitors as f32 * (216.0 + GAP);
     Vec2::new(
         (LABEL + BAR + 2.0 * EDGE as f32 + columns).max(MIN_WIDTH),
         300.0,
@@ -222,7 +246,11 @@ const BASIC: [(What, &str, &str); 9] = [
 impl ColorPage {
     pub fn new(ctx: &egui::Context, cfg: &AppConfig) -> Self {
         let monitors = monitors::connected(|id, own| cfg.get_display_label(id, own));
-        let mut page = Self::with(Store::load(), monitors);
+        let mut store = Store::load();
+        for m in &monitors {
+            store.follow(&m.id, monitors::current_profile(m));
+        }
+        let mut page = Self::with(store, monitors);
         let wake = |ctx: &egui::Context| {
             let ctx = ctx.clone();
             move || ctx.request_repaint()
@@ -231,12 +259,32 @@ impl ColorPage {
         if let Err(e) = page.store.write_missing() {
             page.message = Some(e);
         }
+        // Profiles of version 3.2 weren't fully handed over to Windows yet.
+        let used: Vec<String> = page.store.active.values().cloned().collect();
+        for id in used {
+            let Some(mut p) = page.store.profile(&id).cloned() else {
+                continue;
+            };
+            if is_kept(&p.file) || page.monitor(&p.monitor_id).is_none() {
+                continue;
+            }
+            let old = p.file.clone();
+            match p.install() {
+                Ok(()) => {
+                    page.trash.push(old);
+                    page.store.put(p);
+                    page.save_store();
+                }
+                Err(e) => page.message = Some(e),
+            }
+        }
         page.outputs = Some(Outputs {
             worker: Worker::start(wake(ctx)),
             patches: Patches::start(wake(ctx)),
             looks: Vec::new(),
             shown: None,
         });
+        page.naming = Some(Instant::now() + NAMING);
         page
     }
 
@@ -248,11 +296,13 @@ impl ColorPage {
             values: Values::new(),
             controls: BTreeMap::new(),
             locked: BTreeSet::new(),
+            heard: BTreeMap::new(),
             strength: BTreeMap::new(),
             band: 0,
             compare: false,
             screens: screens::all(),
             screen: None,
+            picked: 0,
             outputs: None,
             files: false,
             undo: Vec::new(),
@@ -268,6 +318,9 @@ impl ColorPage {
             message: None,
             shown: None,
             tab: Tab::Tones,
+            pointing: None,
+            pointing_before: None,
+            naming: None,
             away: Arc::default(),
             fitted: 0,
             close_now: false,
@@ -327,6 +380,7 @@ impl ColorPage {
             *slot = id.to_owned();
         }
         self.store.pair = pair;
+        self.naming = Some(Instant::now() + NAMING);
         self.save_store();
     }
 
@@ -334,6 +388,30 @@ impl ColorPage {
     fn changed(&self, id: &str) -> bool {
         let saved = self.store.in_use(id).map(|p| p.sliders);
         !self.value(id).same(&saved.unwrap_or_default())
+    }
+
+    /// Whether its own controls differ from those in the selected profile. They stay that
+    /// way without saving, so there is no need to ask about them.
+    fn controls_changed(&self, id: &str) -> bool {
+        let now = self.control_values(id);
+        let differs = |(c, v): (&u8, &u32)| now.get(c).is_some_and(|n| n != v);
+        let saved = self.store.in_use(id);
+        saved.is_some_and(|p| p.controls.iter().any(differs))
+    }
+
+    fn has_controls(&self, id: &str) -> bool {
+        self.controls.get(id).is_some_and(|c| !c.is_empty())
+    }
+
+    /// What the sliders go back to: the selected profile, or neutral.
+    fn home(&self, id: &str) -> Settings {
+        let saved = self.store.in_use(id).map(|p| p.sliders);
+        saved.unwrap_or_default()
+    }
+
+    fn home_name(&self, id: &str) -> String {
+        let saved = self.store.in_use(id);
+        saved.map_or(String::new(), |p| p.name.clone())
     }
 
     /// Whether any monitor has, also one that isn't in the window now.
@@ -385,7 +463,7 @@ impl ColorPage {
         self.monitors.iter().map(wish).collect()
     }
 
-    fn push_outputs(&mut self) {
+    fn push_outputs(&mut self, ctx: &egui::Context) {
         let Some(out) = &self.outputs else {
             return;
         };
@@ -418,7 +496,8 @@ impl ColorPage {
             ),
         };
         let name = screen.as_ref().map_or(String::new(), |s| s.name.clone());
-        let shown = (name, mixes, caption);
+        let badges = self.badges();
+        let shown = (name, mixes, caption, self.picked, badges.clone());
         let send_looks = looks != out.looks;
         let send_show = out.shown.as_ref() != Some(&shown);
 
@@ -430,14 +509,17 @@ impl ColorPage {
             out.worker.wish(wishes);
         }
         if send_show {
+            let areas: Vec<_> = on.iter().map(|m| m.work_area()).collect();
+            let lost = areas.iter().any(|a| a.is_none());
             let targets = on
                 .iter()
                 .zip(&shown.1)
-                .filter_map(|(m, (_, mix))| {
+                .zip(areas)
+                .filter_map(|((m, (_, mix)), area)| {
                     Some(patch::Target {
                         id: m.id.clone(),
                         name: m.name.clone(),
-                        area: m.work_area()?,
+                        area: area?,
                         mix: *mix,
                     })
                 })
@@ -446,8 +528,47 @@ impl ColorPage {
                 screen,
                 targets,
                 caption,
+                picked: self.picked,
+                badges,
             });
-            out.shown = Some(shown);
+            // Windows can be too busy to say where a monitor is. Then try again.
+            out.shown = (!lost).then_some(shown);
+            if lost {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+    }
+
+    /// The names to show on the screens right now.
+    fn badges(&self) -> Vec<Badge> {
+        if self.away.load(Ordering::Relaxed) || self.dialog.is_some() {
+            return Vec::new();
+        }
+        let naming = self.naming.is_some_and(|t| t > Instant::now());
+        let on = |m: &&Monitor| naming || self.pointing.as_ref() == Some(&m.id);
+        self.chosen()
+            .iter()
+            .filter(on)
+            .filter_map(|m| {
+                Some(Badge {
+                    name: m.name.clone(),
+                    side: monitors::side(&m.id, &self.monitors).to_owned(),
+                    area: m.work_area()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Notes that the mouse is at something of this monitor. While a slider is held,
+    /// it stays with that one.
+    fn point_at(&mut self, ui: &egui::Ui, m: &Monitor, area: egui::Rect) {
+        let held = ui.input(|i| i.pointer.any_down()) && self.pointing_before.is_some();
+        let here = match held {
+            true => self.pointing_before.as_ref() == Some(&m.id),
+            false => ui.rect_contains_pointer(area),
+        };
+        if here {
+            self.pointing = Some(m.id.clone());
         }
     }
 
@@ -470,28 +591,45 @@ impl ColorPage {
         }
         self.keep_history(ctx);
         self.fit_window(ctx);
-        self.push_outputs();
+        self.push_outputs(ctx);
     }
 
     fn on_worker(&mut self, e: worker::Event, cfg: &AppConfig) {
         match e {
             worker::Event::Controls(id, list) => {
-                let first = !self.store.originals.contains_key(&id);
-                if first && !list.is_empty() {
-                    let now = list.iter().map(|(c, v)| (*c, v.now)).collect();
-                    self.store.originals.insert(id.clone(), now);
+                // Some can come later than others.
+                let original = self.store.originals.entry(id.clone()).or_default();
+                let before = original.len();
+                for (c, v) in &list {
+                    original.entry(*c).or_insert(v.now);
+                }
+                if original.len() != before {
                     self.save_store();
                 }
-                let usable = list
-                    .into_iter()
-                    .filter(|(c, _)| monitors::CONTROLS.contains(c));
-                self.controls.insert(id, usable.collect());
+                let known = self.controls.entry(id.clone()).or_default();
+                for (code, c) in list {
+                    // Another picture mode may allow it now.
+                    self.locked.remove(&(id.clone(), code));
+                    if !monitors::CONTROLS.contains(&code) {
+                        continue;
+                    }
+                    let heard = self.heard.insert((id.clone(), code), c.now);
+                    // The answer can come late. What the user has set since then stays.
+                    let mine = known
+                        .get(&code)
+                        .map(|k| k.now)
+                        .filter(|k| Some(*k) != heard);
+                    let now = mine.unwrap_or(c.now);
+                    known.insert(code, Control { now, ..c });
+                }
             }
             worker::Event::Set(id, code, asked, now) => {
                 let slot = self.controls.get_mut(&id).and_then(|c| c.get_mut(&code));
                 // Unless the slider has moved on since.
                 if let Some(slot) = slot.filter(|s| s.now == asked) {
+                    self.heard.insert((id.clone(), code), asked);
                     if let Some(n) = now.filter(|n| n.now != asked) {
+                        self.heard.insert((id.clone(), code), n.now);
                         slot.now = n.now;
                         self.locked.insert((id, code));
                     }
@@ -512,6 +650,7 @@ impl ColorPage {
                 self.dialog = None;
                 self.controls.clear();
                 self.locked.clear();
+                self.heard.clear();
                 self.load_values();
                 if let Some(o) = &mut self.outputs {
                     (o.looks, o.shown) = (Vec::new(), None);
@@ -549,6 +688,7 @@ impl ColorPage {
             None => n - 1,
         };
         self.screen = Some(next.rem_euclid(n) as usize);
+        self.picked += 1;
     }
 
     /// Makes room for a column per monitor, whenever their number changes.
@@ -624,15 +764,9 @@ impl ColorPage {
         }
     }
 
-    /// Saves a monitor's sliders under a name and puts them to use. `id` is the profile
-    /// to replace, if any. With `keep`, Windows keeps it in its own color settings.
-    fn save_profile(
-        &mut self,
-        monitor: &str,
-        id: Option<&str>,
-        name: &str,
-        keep: bool,
-    ) -> Result<(), String> {
+    /// Saves a monitor's sliders under a name and hands them over to Windows. `id` is
+    /// the profile to replace, if any.
+    fn save_profile(&mut self, monitor: &str, id: Option<&str>, name: &str) -> Result<(), String> {
         self.commit();
         let Some(m) = self.monitor(monitor).cloned() else {
             return Err("That monitor isn't connected any more".into());
@@ -653,30 +787,26 @@ impl ColorPage {
         }
         if self.files {
             self.store.write_source(&mut p)?;
-            p.install(keep)?;
+            p.install()?;
         }
         self.trash.extend(old.map(|o| o.file));
         let id = self.store.put(p);
         self.store.active.insert(m.id, id);
         self.compare = false;
         self.save_store();
-        self.message = Some(match keep {
-            true => format!(
-                "Saved {name} for {}, also in Windows' color settings.",
-                m.name
-            ),
-            false => format!("Saved {name} for {}. It's in use everywhere now.", m.name),
-        });
+        self.message = Some(format!(
+            "Saved {name} for {}. Windows uses it now, also without Keystone.",
+            m.name
+        ));
         Ok(())
     }
 
     /// Saves over the profile that a monitor uses.
-    fn save(&mut self, monitor: &str, keep: Option<bool>) -> Result<(), String> {
+    fn save(&mut self, monitor: &str) -> Result<(), String> {
         let Some(p) = self.store.in_use(monitor).cloned() else {
             return Ok(());
         };
-        let keep = keep.unwrap_or(is_kept(&p.file));
-        self.save_profile(monitor, Some(&p.id), &p.name, keep)
+        self.save_profile(monitor, Some(&p.id), &p.name)
     }
 
     /// Reports only what went wrong. What went well has its own message.
@@ -695,10 +825,10 @@ impl ColorPage {
             self.message = Some(format!("{} isn't connected", p.monitor));
             return;
         }
-        if self.files && (p.file.is_empty() || !p.path().is_file()) {
+        if self.files && (!is_kept(&p.file) || !p.path().is_file()) {
             let old = p.file.clone();
             let made = self.store.write_source(&mut p);
-            if let Err(e) = made.and_then(|_| p.install(is_kept(&old))) {
+            if let Err(e) = made.and_then(|_| p.install()) {
                 self.message = Some(e);
                 return;
             }
@@ -742,7 +872,7 @@ impl ColorPage {
             // The name is in the file too, for Windows' own color settings.
             if !p.file.is_empty() {
                 let old = p.file.clone();
-                p.install(is_kept(&old))?;
+                p.install()?;
                 self.trash.push(old);
             }
         }
@@ -790,10 +920,7 @@ impl ColorPage {
             if self.files && !reused {
                 store::delete_source(&p.source);
             }
-            // What was saved to Windows is Windows' to keep.
-            if !is_kept(&p.file) {
-                self.trash.push(p.file);
-            }
+            self.trash.push(p.file);
         }
     }
 
@@ -934,7 +1061,17 @@ impl ColorPage {
         if let Some(m) = self.message.take() {
             self.shown = Some((m, Instant::now()));
         }
-        let edge = egui::Frame::new().fill(theme::WINDOW_BG);
+        self.pointing_before = self.pointing.take();
+        if let Some(left) = self
+            .naming
+            .map(|t| t.saturating_duration_since(Instant::now()))
+        {
+            match left.is_zero() {
+                true => self.naming = None,
+                false => ctx.request_repaint_after(left),
+            }
+        }
+        let edge = egui::Frame::new().fill(Color32::from_gray(32));
         let side = |top, bottom| {
             edge.inner_margin(Margin {
                 left: EDGE,
@@ -963,13 +1100,14 @@ impl ColorPage {
                     }
                     self.draw_screen_row(ui);
                     ui.add(egui::Separator::default().spacing(3.0));
+                    self.draw_mode_row(ui);
+                    ui.add_space(2.0);
                     self.draw_heads(ui);
                     self.draw_profile_row(ui);
-                    self.draw_mode_row(ui);
                 });
         }
         egui::CentralPanel::default()
-            .frame(side(4, 0))
+            .frame(side(if self.guided.is_some() { 8 } else { 0 }, 0))
             .show(ctx, |ui| {
                 if blocked {
                     ui.disable();
@@ -988,6 +1126,9 @@ impl ColorPage {
                     });
             });
         self.draw_dialogs(ctx);
+        if self.pointing != self.pointing_before {
+            ctx.request_repaint(); // To show it on the screens.
+        }
     }
 
     /// What happened, and what is worth knowing. At the bottom, so that nothing moves
@@ -1085,7 +1226,7 @@ impl ColorPage {
 
     fn draw_profile_cell(&mut self, ui: &mut egui::Ui, m: &Monitor) {
         ui.spacing_mut().item_spacing.x = 4.0;
-        let changed = self.changed(&m.id);
+        let changed = self.changed(&m.id) || self.controls_changed(&m.id);
         let used = self.store.in_use(&m.id).cloned();
         let name = used.as_ref().map_or("No profile", |p| &p.name);
         let text = match changed {
@@ -1093,7 +1234,7 @@ impl ColorPage {
             false => RichText::new(name),
         };
         // Beside it are Save and the menu.
-        const REST: f32 = 86.0;
+        const REST: f32 = 114.0;
         let size = ((ui.available_width() - REST).max(60.0), 220.0);
         let (mut pick, mut off) = (None, false);
         let list = ui
@@ -1128,21 +1269,27 @@ impl ColorPage {
         if let Some(id) = pick {
             self.use_profile(&id);
         }
-        ui.add_enabled_ui(changed || used.is_none(), |ui| {
-            let b = match changed {
-                true => theme::primary_button(ui, "Save"),
-                false => ui.button("Save"),
-            };
-            if b.clicked() {
-                match used {
-                    Some(_) => {
-                        let saved = self.save(&m.id, None);
-                        self.report(saved);
+        ui.add_enabled_ui(
+            changed || used.is_none() || self.has_controls(&m.id),
+            |ui| {
+                let b = match changed {
+                    true => theme::primary_button(ui, "Save"),
+                    false => ui.button("Save"),
+                };
+                if b.clicked() {
+                    match used {
+                        Some(_) => {
+                            let saved = self.save(&m.id);
+                            self.report(saved);
+                        }
+                        None => self.dialog = Some(self.save_as_dialog(&m.id, false)),
                     }
-                    None => self.dialog = Some(self.save_as_dialog(&m.id, false)),
                 }
-            }
-        });
+            },
+        );
+        if icon(ui, glyph::ADD, "Save as a new profile").clicked() {
+            self.dialog = Some(self.save_as_dialog(&m.id, false));
+        }
         ui.menu_button(theme::icon_text(glyph::MORE), |ui| {
             self.profile_menu(ui, m, used.as_ref());
         });
@@ -1156,25 +1303,8 @@ impl ColorPage {
             done |= hit;
             hit
         };
-        if item(ui, "Save as") {
+        if item(ui, "Save as a new profile") {
             self.dialog = Some(self.save_as_dialog(&m.id, false));
-        }
-        if used.is_some_and(|p| is_kept(&p.file)) {
-            if item(ui, "Remove from Windows calibration") {
-                let saved = self.save(&m.id, Some(false));
-                self.report(saved);
-            }
-        } else if item(ui, "Save to Windows calibration") {
-            match used {
-                Some(_) => {
-                    let saved = self.save(&m.id, Some(true));
-                    self.report(saved);
-                }
-                None => {
-                    self.store.to_windows = true;
-                    self.dialog = Some(self.save_as_dialog(&m.id, false));
-                }
-            }
         }
         if let Some(p) = used {
             if item(ui, "Rename") {
@@ -1223,6 +1353,7 @@ impl ColorPage {
             let text = pick.map_or("No test screen".into(), name);
             theme::dropdown(ui, "test screen", text, (width, 280.0), |ui| {
                 ui.selectable_value(&mut pick, None, "No test screen");
+                let mut hit = false;
                 let mut group = "";
                 for (i, s) in self.screens.iter().enumerate() {
                     if s.group != group {
@@ -1230,8 +1361,9 @@ impl ColorPage {
                         ui.add_space(4.0);
                         muted(ui, group);
                     }
-                    ui.selectable_value(&mut pick, Some(i), &s.name);
+                    hit |= ui.selectable_value(&mut pick, Some(i), &s.name).clicked();
                 }
+                self.picked += hit as u32;
             });
             self.screen = pick;
             if icon(ui, glyph::PREVIOUS, "Previous test screen").clicked() {
@@ -1285,6 +1417,9 @@ impl ColorPage {
                     });
                     if ui.add(b).on_hover_text(tip).clicked() {
                         self.tab = tab;
+                        if tab == Tab::Monitor {
+                            self.ask_monitors();
+                        }
                     }
                 }
                 if self.tab == Tab::Monitor && !any {
@@ -1333,6 +1468,7 @@ impl ColorPage {
         mut cell: impl FnMut(&mut Self, &mut egui::Ui, &Monitor),
     ) {
         let list = self.chosen();
+        let first = height == HEAD;
         let (rect, _) = ui.allocate_exact_size(
             Vec2::new(ui.available_width() - BAR, height),
             egui::Sense::hover(),
@@ -1347,6 +1483,26 @@ impl ColorPage {
         let wide = (rect.width() - LABEL) / list.len().max(1) as f32;
         for (i, m) in list.iter().enumerate() {
             let left = LABEL + wide * i as f32 + GAP;
+            // Together, the lines make one panel for each monitor.
+            let mut panel = rect;
+            panel.set_left(rect.left() + left - 6.0);
+            panel.set_right(rect.left() + left + wide - GAP);
+            panel.max.y += ui.spacing().item_spacing.y + 0.5;
+            let round = match first {
+                true => egui::CornerRadius {
+                    nw: 8,
+                    ne: 8,
+                    ..Default::default()
+                },
+                false => egui::CornerRadius::ZERO,
+            };
+            let fill = match self.pointing_before.as_ref() == Some(&m.id) {
+                // Solid, as the lines overlap a little.
+                true => Color32::from_rgb(68, 68, 74),
+                false => Color32::from_rgb(48, 48, 52),
+            };
+            ui.painter().rect_filled(panel, round, fill);
+            self.point_at(ui, m, panel);
             cell(self, &mut ui.new_child(part(left, wide - GAP)), m);
         }
     }
@@ -1362,15 +1518,21 @@ impl ColorPage {
             }
         };
         let mut column = 0;
-        self.line(ui, 26.0, name, |page, ui, m| {
+        self.line(ui, HEAD, name, |page, ui, m| {
+            let side = monitors::side(&m.id, &page.monitors);
             let layout = egui::Layout::right_to_left(egui::Align::Center);
             ui.with_layout(layout, |ui| {
                 page.reset_button(ui, m);
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add_space(if side.is_empty() { 9.0 } else { 3.0 });
                     if more {
                         page.monitor_list(ui, m, column);
                     } else {
-                        ui.add(egui::Label::new(theme::bold(&m.name, 13.0)).truncate());
+                        ui.add(egui::Label::new(theme::bold(&m.name, 16.0)).truncate());
+                    }
+                    if !side.is_empty() {
+                        muted(ui, side);
                     }
                 });
             });
@@ -1396,31 +1558,38 @@ impl ColorPage {
     }
 
     fn reset_button(&mut self, ui: &mut egui::Ui, m: &Monitor) {
-        let all = !self.value(&m.id).is_neutral();
-        if !self.store.advanced {
-            if all && ui.small_button("Reset").clicked() {
+        let (now, home) = (self.value(&m.id), self.home(&m.id));
+        let all = !now.same(&home);
+        let zero = !home.is_neutral() && !now.is_neutral();
+        let these = self.store.advanced && self.tab_moved(m);
+        if !all && !these && !zero {
+            return;
+        }
+        let name = self.home_name(&m.id);
+        ui.menu_button(RichText::new("Reset").size(12.0), |ui| {
+            let item = |ui: &mut egui::Ui, on: bool, text: String| {
+                let hit = ui.add_enabled(on, egui::Button::new(text)).clicked();
+                if hit {
+                    ui.close_menu();
+                }
+                hit
+            };
+            if self.store.advanced {
+                let (_, tab, _) = TABS[self.tab as usize];
+                if item(ui, these, format!("Only {tab}")) {
+                    self.reset_tab(m);
+                }
+            }
+            let text = match name.as_str() {
+                "" => "All color sliders".to_owned(),
+                name => format!("All back to {name}"),
+            };
+            if item(ui, all, text) {
+                self.values.insert(m.id.clone(), home);
+            }
+            if !home.is_neutral() && item(ui, zero, "All to zero".to_owned()) {
                 self.values.insert(m.id.clone(), Settings::default());
             }
-            return;
-        }
-        let these = self.tab_moved(m);
-        if !all && !these {
-            return;
-        }
-        ui.menu_button(RichText::new("Reset").size(12.0), |ui| {
-            let (_, name, _) = TABS[self.tab as usize];
-            ui.add_enabled_ui(these, |ui| {
-                if ui.button(format!("Only {name}")).clicked() {
-                    self.reset_tab(m);
-                    ui.close_menu();
-                }
-            });
-            ui.add_enabled_ui(all, |ui| {
-                if ui.button("All color sliders").clicked() {
-                    self.values.insert(m.id.clone(), Settings::default());
-                    ui.close_menu();
-                }
-            });
         });
     }
 
@@ -1437,24 +1606,33 @@ impl ColorPage {
     fn tab_moved(&self, m: &Monitor) -> bool {
         if self.tab == Tab::Monitor {
             let now = self.control_values(&m.id);
-            let original = self.store.originals.get(&m.id);
-            return original
-                .is_some_and(|o| now.iter().any(|(c, v)| o.get(c).is_some_and(|o| o != v)));
+            let home = self.home_controls(&m.id);
+            return home.is_some_and(|o| now.iter().any(|(c, v)| o.get(c).is_some_and(|o| o != v)));
         }
-        let v = self.value(&m.id);
-        self.tab_sliders().any(|i| !v.is_default(i))
+        let (v, home) = (self.value(&m.id), self.home(&m.id));
+        self.tab_sliders().any(|i| (v[i] - home[i]).abs() > 1e-6)
+    }
+
+    /// The monitor's own controls in the selected profile, or from before Keystone.
+    fn home_controls(&self, id: &str) -> Option<&BTreeMap<u8, u32>> {
+        let saved = self.store.in_use(id).map(|p| &p.controls);
+        saved
+            .filter(|c| !c.is_empty())
+            .or_else(|| self.store.originals.get(id))
     }
 
     fn reset_tab(&mut self, m: &Monitor) {
         if self.tab == Tab::Monitor {
-            let original = self.store.originals.get(&m.id).cloned().unwrap_or_default();
+            let original = self.home_controls(&m.id).cloned().unwrap_or_default();
             for (code, c) in self.controls.entry(m.id.clone()).or_default() {
                 c.now = original.get(code).copied().unwrap_or(c.now);
             }
             return;
         }
+        let home = self.home(&m.id);
         let range = self.tab_sliders();
-        self.values.entry(m.id.clone()).or_default().reset(range);
+        let v = self.values.entry(m.id.clone()).or_default();
+        range.for_each(|i| v.set(i, home[i]));
     }
 
     fn draw_sliders(&mut self, ui: &mut egui::Ui) {
@@ -1486,6 +1664,13 @@ impl ColorPage {
         self.line(ui, slider::HEIGHT, name, |page, ui, m| {
             page.slider(ui, m, what, label, false);
         });
+    }
+
+    /// Reads the monitors' own controls again.
+    fn ask_monitors(&self) {
+        if let Some(o) = &self.outputs {
+            o.worker.ask_again();
+        }
     }
 
     fn draw_controls(&mut self, ui: &mut egui::Ui) {
@@ -1605,9 +1790,24 @@ impl ColorPage {
 
     fn control(&mut self, ui: &mut egui::Ui, m: &Monitor, code: u8, label: &str, direct: bool) {
         let Some(c) = self.controls.get(&m.id).and_then(|c| c.get(&code)) else {
-            let text = RichText::new("Only on the monitor").size(12.0);
-            ui.label(text.color(theme::TEXT_MUTED))
-                .on_hover_text("This monitor doesn't let Windows change it. Use its own menu.");
+            let none = self.controls.get(&m.id).is_none_or(|c| c.is_empty());
+            let (text, tip) = match none {
+                true => (
+                    "No answer yet",
+                    "The monitor hasn't told Windows about its controls. Keystone keeps \
+                     asking for a while. If it stays like this, turn on DDC/CI in the menu on \
+                     the monitor.",
+                ),
+                false => (
+                    "Only on the monitor",
+                    "This monitor doesn't let Windows change it. Use its own menu.",
+                ),
+            };
+            let text = RichText::new(text).size(12.0).color(theme::TEXT_MUTED);
+            ui.label(text).on_hover_text(tip);
+            if none && ui.small_button("Ask again").clicked() {
+                self.ask_monitors();
+            }
             return;
         };
         let (max, mut v) = (c.max as f64, c.now as f64);
@@ -1620,6 +1820,9 @@ impl ColorPage {
             monitors::BLUE => shade(225.0, 0.8, 1.0),
             _ => gray(235),
         };
+        let saved = self.store.in_use(&m.id);
+        let home = saved.and_then(|p| p.controls.get(&code)).map(|v| *v as f64);
+        let home_name = self.home_name(&m.id);
         let id = egui::Id::new(("control", &m.id, code));
         let held = egui::Id::new(("held", id));
         // The value has whole steps, but a slow drag needs the parts in between.
@@ -1633,6 +1836,8 @@ impl ColorPage {
             min: 0.0,
             max,
             neutral: 0.0,
+            home,
+            home_name: &home_name,
             decimals: 0,
             track: &[gray(25), to],
             // The neutral mark and reset make no sense here.
@@ -1661,18 +1866,25 @@ impl ColorPage {
             }
             _ => (-30.0, 30.0, 0.0),
         };
-        let mut now = match knob {
-            Knob::Slider(i) => v[i],
-            Knob::Warmth(first) => v.tint(first).0,
-            Knob::Green(first) => v.tint(first).1,
-            Knob::Backlight => 0.0,
-        }
-        .clamp(min, max);
+        let read = |v: &Settings| {
+            match knob {
+                Knob::Slider(i) => v[i],
+                Knob::Warmth(first) => v.tint(first).0,
+                Knob::Green(first) => v.tint(first).1,
+                Knob::Backlight => 0.0,
+            }
+            .clamp(min, max)
+        };
+        let mut now = read(&v);
+        let home = read(&self.home(&m.id));
+        let home_name = self.home_name(&m.id);
         let s = Slider {
             label,
             min,
             max,
             neutral,
+            home: Some(home),
+            home_name: &home_name,
             decimals: 1,
             track: &knob_track(knob),
             signed: true,
@@ -1706,6 +1918,7 @@ impl ColorPage {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
             let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            self.point_at(ui, m, rect);
             let (name, rest) = rect.split_left_right_at_x(rect.left() + NAME);
             let part = |r| egui::UiBuilder::new().max_rect(r).layout(left);
             ui.new_child(part(name)).label(label);
@@ -1917,7 +2130,6 @@ impl ColorPage {
         if taken.is_some() {
             muted(ui, "This replaces the profile with that name.");
         }
-        self.windows_checkbox(ui);
         ui.add_space(4.0);
         let (mut save, mut adjust, mut discard) = (false, false, false);
         ui.horizontal_wrapped(|ui| {
@@ -1928,8 +2140,7 @@ impl ColorPage {
             discard = ui.button("Undo the match").clicked();
         });
         if save {
-            let keep = self.store.to_windows;
-            return match self.save_profile(&g.target, taken.as_deref(), name.trim(), keep) {
+            return match self.save_profile(&g.target, taken.as_deref(), name.trim()) {
                 Ok(()) => None,
                 Err(e) => {
                     self.message = Some(e);
@@ -1944,17 +2155,6 @@ impl ColorPage {
     }
 
     // ---- small windows ----
-
-    fn windows_checkbox(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(
-            &mut self.store.to_windows,
-            "Also save to Windows display calibration",
-        )
-        .on_hover_text(
-            "Adds it to Windows' own color settings for each monitor, where it stays even \
-             if you delete it here.",
-        );
-    }
 
     fn save_as_dialog(&self, monitor: &str, closing: bool) -> Dialog {
         let base = match self.store.in_use(monitor) {
@@ -1978,7 +2178,7 @@ impl ColorPage {
             if self.store.in_use(&m.id).is_none() {
                 return Some(self.save_as_dialog(&m.id, true));
             }
-            if let Err(e) = self.save(&m.id, None) {
+            if let Err(e) = self.save(&m.id) {
                 self.message = Some(e);
                 return None;
             }
@@ -2031,7 +2231,6 @@ impl ColorPage {
         let r = theme::text_field(ui, &mut name, "", 300.0);
         let mut save = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         muted(ui, &format!("For {}", self.name_of(&monitor)));
-        self.windows_checkbox(ui);
         let taken = self.store.by_name(&monitor, &name);
         let taken = taken.map(|p| p.id.clone());
         if taken.is_some() {
@@ -2048,8 +2247,7 @@ impl ColorPage {
             cancel = ui.button("Cancel").clicked();
         });
         if save && !name.trim().is_empty() {
-            let keep = self.store.to_windows;
-            match self.save_profile(&monitor, taken.as_deref(), name.trim(), keep) {
+            match self.save_profile(&monitor, taken.as_deref(), name.trim()) {
                 Ok(()) if closing => return self.save_and_close(),
                 Ok(()) => return None,
                 Err(e) => self.message = Some(e),
@@ -2163,7 +2361,7 @@ impl ColorWindow {
 
 impl eframe::App for ColorWindow {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0; 4]
+        [0.0, 0.0, 0.0, 1.0]
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -2301,6 +2499,7 @@ mod tests {
             adapter: (0, 0),
             source: i as u32,
             hdr: i == 2,
+            origin: (i as i32 * 2560, 0),
             reported: Some(engine::SRGB),
         }
     }
@@ -2496,7 +2695,7 @@ mod tests {
                     p.screen = Some(12);
                     p.locked.insert(("id0".into(), monitors::RED));
                     p.store.originals.insert("id0".into(), [(16, 40)].into());
-                    p.save_profile("id0", None, "Evening with a rather long name", false)
+                    p.save_profile("id0", None, "Evening with a rather long name")
                         .unwrap();
                     p.values.get_mut("id0").unwrap().set(0, 90.0);
                     let mut s = Screenless::new(size);
@@ -2516,7 +2715,7 @@ mod tests {
                 p.values.get_mut("id0").unwrap().set(0, 90.0);
                 p.values.get_mut("id0").unwrap().set(engine::WHITES, 40.0);
                 p.strength.insert("id0".into(), 0.55);
-                p.save_profile("id0", None, "Evening", false).unwrap();
+                p.save_profile("id0", None, "Evening").unwrap();
                 p.delete(&p.store.profiles[0].id.clone());
                 p.message = Some("Something rather long happened here. ".repeat(4));
                 check("notes", [width, HEIGHT + 200.0], &mut p);
@@ -2637,7 +2836,7 @@ mod tests {
         p.values.get_mut("id1").unwrap().set(engine::CONTRAST, 80.0);
         s.settle(&mut p);
         s.press(&mut p, glyph::MORE);
-        s.press(&mut p, "Save as");
+        s.press(&mut p, "Save as a new profile");
         s.press(&mut p, "Save");
         assert_eq!(
             p.store.of("id1").count(),
@@ -2661,7 +2860,7 @@ mod tests {
     #[test]
     fn closing_saves_every_changed_monitor() {
         let mut p = page(3);
-        p.save_profile("id0", None, "Day", false).unwrap();
+        p.save_profile("id0", None, "Day").unwrap();
         for id in ["id0", "id1", "id2"] {
             p.values.get_mut(id).unwrap().set(engine::CONTRAST, 90.0);
         }
@@ -2703,8 +2902,8 @@ mod tests {
     fn a_profile_is_picked_from_the_list_and_saved_to_windows() {
         let mut p = page(2);
         p.values.get_mut("id0").unwrap().set(engine::CONTRAST, 90.0);
-        p.save_profile("id0", None, "Day", false).unwrap();
-        p.save_profile("id1", None, "Other", false).unwrap();
+        p.save_profile("id0", None, "Day").unwrap();
+        p.save_profile("id1", None, "Other").unwrap();
         for width in [MIN_WIDTH, window_size(2).x] {
             p.turn_off("id0");
             let mut s = Screenless::new([width, HEIGHT]);
@@ -2724,9 +2923,10 @@ mod tests {
         s.find("Windows color settings");
         let bad = s.problems(&[]);
         assert!(!bad.iter().any(|b| b.contains("scrolling")), "{bad:?}");
-        s.press(&mut p, "Save to Windows calibration");
+        s.press(&mut p, "Save as a new profile");
+        s.press(&mut p, "Save");
         let note = p.shown.clone().unwrap().0;
-        assert!(note.contains("Windows' color settings"), "{note}");
+        assert!(note.contains("Windows uses it now"), "{note}");
         s.press(&mut p, "Hide");
         s.find("Until I move the mouse");
     }
@@ -2735,11 +2935,11 @@ mod tests {
     fn profiles_can_be_used_renamed_deleted_and_brought_back() {
         let mut p = page(2);
         p.values.get_mut("id0").unwrap().set(engine::CONTRAST, 90.0);
-        p.save_profile("id0", None, "A", false).unwrap();
+        p.save_profile("id0", None, "A").unwrap();
         p.values.get_mut("id0").unwrap().set(engine::CONTRAST, 80.0);
-        p.save_profile("id0", None, "B", false).unwrap();
+        p.save_profile("id0", None, "B").unwrap();
         p.values.get_mut("id1").unwrap().set(engine::CONTRAST, 60.0);
-        p.save_profile("id1", None, "A", false).unwrap();
+        p.save_profile("id1", None, "A").unwrap();
         let ids: Vec<_> = p.store.profiles.iter().map(|p| p.id.clone()).collect();
         p.use_profile(&ids[0]);
         assert_eq!(contrast(&p), 90.0);
@@ -2755,6 +2955,165 @@ mod tests {
         assert!(p.value("id0").is_neutral() && !p.is_dirty());
         assert_eq!(p.value("id1")[engine::CONTRAST], 60.0, "the other one");
         assert!(p.store.in_use("id1").is_some());
+    }
+
+    #[test]
+    fn a_column_says_which_monitor_it_is() {
+        let mut p = page(2);
+        p.store.advanced = true;
+        let mut s = Screenless::new([MIN_WIDTH, HEIGHT]);
+        s.settle(&mut p);
+        let (left, right) = (s.find("Left screen"), s.find("Right screen"));
+        assert!(s.find("MSI MP275").x < s.find("BenQ EW270Q").x && left.x < right.x);
+        let at = |x: f32| Pos2::new(x, s.find("Contrast").y);
+        let (over_left, over_right) = (at(left.x), at(right.x));
+        for (to, id) in [(over_left, "id0"), (over_right, "id1")] {
+            s.frame(&mut p, vec![Event::PointerMoved(to)], Modifiers::NONE);
+            s.settle(&mut p);
+            assert_eq!(p.pointing.as_deref(), Some(id));
+        }
+        s.frame(&mut p, vec![Event::PointerGone], Modifiers::NONE);
+        s.settle(&mut p);
+        assert_eq!(p.pointing, None);
+        // A long drag that leaves the column stays with its monitor.
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        s.frame(
+            &mut p,
+            vec![Event::PointerMoved(over_left)],
+            Modifiers::NONE,
+        );
+        s.frame(&mut p, vec![press(over_left, true)], Modifiers::NONE);
+        s.frame(
+            &mut p,
+            vec![Event::PointerMoved(over_right)],
+            Modifiers::NONE,
+        );
+        assert_eq!(p.pointing.as_deref(), Some("id0"));
+        s.frame(&mut p, vec![press(over_right, false)], Modifiers::NONE);
+        s.settle(&mut p);
+        assert_eq!(p.pointing.as_deref(), Some("id1"));
+    }
+
+    #[test]
+    fn hardware_sliders_come_when_the_monitor_answers() {
+        let cfg = AppConfig::default();
+        let mut p = page(2);
+        p.store.advanced = true;
+        p.tab = Tab::Monitor;
+        p.controls.remove("id0");
+        p.locked.insert(("id0".into(), monitors::BACKLIGHT));
+        for size in sizes(2) {
+            check("no answer", size, &mut p);
+        }
+        let mut s = Screenless::new([MIN_WIDTH, HEIGHT]);
+        s.settle(&mut p);
+        s.find("Ask again");
+        let c = |now| Control { now, max: 100 };
+        let mut answer = |list| p.on_worker(worker::Event::Controls("id0".into(), list), &cfg);
+        answer(vec![(monitors::BACKLIGHT, c(70))]);
+        answer(vec![
+            (monitors::CONTRAST, c(60)),
+            (monitors::PICTURE_MODE, c(5)),
+        ]);
+        assert_eq!(p.control_values("id0").len(), 2, "the first one was lost");
+        assert_eq!(p.store.originals["id0"].len(), 3);
+        assert!(p.locked.is_empty());
+        s.settle(&mut p);
+        s.find("70");
+        assert!(!s.texts().iter().any(|t| t.0 == "Ask again"));
+    }
+
+    #[test]
+    fn a_test_screen_comes_to_the_front_only_when_picked() {
+        let mut p = page(2);
+        let mut s = Screenless::new([MIN_WIDTH, HEIGHT]);
+        s.settle(&mut p);
+        assert_eq!(p.picked, 0);
+        s.press(&mut p, glyph::NEXT);
+        assert_eq!((p.screen, p.picked), (Some(0), 1));
+        s.settle(&mut p);
+        assert_eq!(p.picked, 1, "it would keep covering other windows");
+        // The same one again, from the list.
+        let name = p.screens[0].name.clone();
+        s.press(&mut p, &name);
+        s.press(&mut p, &name);
+        assert_eq!((p.screen, p.picked), (Some(0), 2));
+    }
+
+    #[test]
+    fn a_reset_goes_back_to_the_selected_profile() {
+        let mut p = page(2);
+        p.store.advanced = true;
+        let set = |p: &mut ColorPage, v: f64| {
+            p.values.get_mut("id0").unwrap().set(engine::CONTRAST, v);
+        };
+        set(&mut p, 90.0);
+        p.save_profile("id0", None, "Day").unwrap();
+        set(&mut p, 120.0);
+        p.values.get_mut("id0").unwrap().set(engine::SHADOWS, 30.0);
+        let mut s = Screenless::new([MIN_WIDTH, HEIGHT]);
+        s.settle(&mut p);
+        // The first of the arrows in the table is the one of contrast.
+        let row = s.find("Contrast").y;
+        let arrows = s.texts();
+        let arrow = arrows
+            .iter()
+            .find(|t| t.0 == glyph::UNDO && (t.1.center().y - row).abs() < 6.0);
+        s.click(&mut p, arrow.unwrap().1.center());
+        assert_eq!(contrast(&p), 90.0, "not the profile's value");
+        assert_eq!(p.value("id0")[engine::SHADOWS], 30.0);
+        s.settle(&mut p);
+        s.press(&mut p, "Reset");
+        s.press(&mut p, "All back to Day");
+        assert!(!p.is_dirty() && contrast(&p) == 90.0);
+        s.press(&mut p, "Reset");
+        s.press(&mut p, "All to zero");
+        assert!(p.value("id0").is_neutral());
+        assert_eq!(p.store.profiles[0].sliders[engine::CONTRAST], 90.0);
+    }
+
+    #[test]
+    fn a_new_profile_can_be_saved_at_any_point() {
+        let mut p = page(2);
+        let mut s = Screenless::new([MIN_WIDTH, HEIGHT]);
+        // Untouched, with changes, from a profile, and from a changed profile.
+        for (n, contrast) in [100.0, 90.0, 90.0, 80.0].into_iter().enumerate() {
+            p.values
+                .get_mut("id1")
+                .unwrap()
+                .set(engine::CONTRAST, contrast);
+            s.settle(&mut p);
+            let before = p.store.profiles.clone();
+            s.press(&mut p, glyph::ADD);
+            s.press(&mut p, "Save");
+            assert_eq!(p.store.of("id1").count(), n + 1);
+            assert_eq!(p.store.profiles[..n], before, "an older one was changed");
+            assert_eq!(p.store.profiles[n].sliders[engine::CONTRAST], contrast);
+        }
+    }
+
+    #[test]
+    fn a_late_answer_does_not_move_a_slider_back() {
+        let cfg = AppConfig::default();
+        let mut p = page(1);
+        p.controls.clear();
+        let answer = |p: &mut ColorPage, now| {
+            let c = vec![(monitors::BACKLIGHT, Control { now, max: 100 })];
+            p.on_worker(worker::Event::Controls("id0".into(), c), &cfg);
+            p.control_values("id0")[&monitors::BACKLIGHT]
+        };
+        assert_eq!(answer(&mut p, 50), 50);
+        // Changed on the monitor itself.
+        assert_eq!(answer(&mut p, 55), 55);
+        // Dragged to 70 while the monitor was still answering 55.
+        let own = p.controls.get_mut("id0").unwrap();
+        own.get_mut(&monitors::BACKLIGHT).unwrap().now = 70;
+        assert_eq!(answer(&mut p, 55), 70);
     }
 
     #[test]
@@ -2783,7 +3142,8 @@ mod tests {
         s.press(&mut p, "BenQ EW270Q");
         for step in &STEPS[..PURE_STEPS] {
             assert_eq!(p.screens[p.screen.unwrap()].name, step.screen);
-            let (_, _, _, high) = step.knobs[step.knobs.len() - 1];
+            // One that no other step sets, as those are balanced at the end.
+            let (_, _, _, high) = step.knobs[1];
             let at = s.find(high) - Vec2::new(100.0, 18.0);
             s.drag(&mut p, at, 40.0, Modifiers::NONE);
             s.press(&mut p, "They match, next");
@@ -2836,7 +3196,7 @@ mod tests {
         p.values.get_mut("id0").unwrap().set(engine::CONTRAST, 90.0);
         assert!(matches!(p.look(&m), Look::Live(_)));
         assert_eq!(p.saved_look(&m), Look::Previous(None));
-        p.save_profile("id0", None, "A", false).unwrap();
+        p.save_profile("id0", None, "A").unwrap();
         p.store.profiles[0].file = "Keystone A.icc".into();
         assert_eq!(
             p.look(&m),
