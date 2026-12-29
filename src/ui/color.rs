@@ -3,6 +3,7 @@
 
 use super::slider::{self, Slider};
 use super::theme::{self, glyph};
+use crate::color::badge::Badge;
 use crate::color::engine::{self, Settings, BAND, BANDS, BAND_HUES, V3};
 use crate::color::guide::{Guide, Knob, PURE_STEPS, STEPS};
 use crate::color::monitors::{self, Control, Monitor};
@@ -26,12 +27,20 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 type Values = BTreeMap<String, Settings>;
 
+/// What the screens show: the test screen, its colors, the caption and the names.
+type Shown = (
+    String,
+    Vec<(String, engine::M3)>,
+    Option<&'static str>,
+    Vec<Badge>,
+);
+
 /// The parts that reach outside the window. Left out in tests.
 struct Outputs {
     worker: Worker,
     patches: Patches,
     looks: Vec<(String, Look, BTreeMap<u8, u32>)>,
-    shown: Option<(String, Vec<(String, engine::M3)>, Option<&'static str>)>,
+    shown: Option<Shown>,
 }
 
 enum Dialog {
@@ -136,6 +145,12 @@ pub struct ColorPage {
     /// The message at the bottom, and since when.
     shown: Option<(String, Instant)>,
     tab: Tab,
+    /// The monitor whose column the mouse is in. Its screen shows its name.
+    pointing: Option<String>,
+    /// The same in the frame before.
+    pointing_before: Option<String>,
+    /// Until when every monitor shows its name.
+    naming: Option<Instant>,
     away: Arc<AtomicBool>,
     /// For how many monitors the window was made wide enough.
     fitted: usize,
@@ -149,7 +164,11 @@ const LABEL: f32 = 88.0;
 const GAP: f32 = 10.0;
 /// Keeps the scroll bar off the sliders.
 const BAR: f32 = 6.0;
-const HEIGHT: f32 = 412.0;
+/// The names over the columns.
+const HEAD: f32 = 42.0;
+const HEIGHT: f32 = 428.0;
+/// How long the monitors show their names when the window opens.
+const NAMING: Duration = Duration::from_secs(4);
 
 /// The size the window opens with. More monitors need more columns.
 pub fn window_size(monitors: usize) -> Vec2 {
@@ -237,6 +256,7 @@ impl ColorPage {
             looks: Vec::new(),
             shown: None,
         });
+        page.naming = Some(Instant::now() + NAMING);
         page
     }
 
@@ -268,6 +288,9 @@ impl ColorPage {
             message: None,
             shown: None,
             tab: Tab::Tones,
+            pointing: None,
+            pointing_before: None,
+            naming: None,
             away: Arc::default(),
             fitted: 0,
             close_now: false,
@@ -327,6 +350,7 @@ impl ColorPage {
             *slot = id.to_owned();
         }
         self.store.pair = pair;
+        self.naming = Some(Instant::now() + NAMING);
         self.save_store();
     }
 
@@ -418,7 +442,8 @@ impl ColorPage {
             ),
         };
         let name = screen.as_ref().map_or(String::new(), |s| s.name.clone());
-        let shown = (name, mixes, caption);
+        let badges = self.badges();
+        let shown = (name, mixes, caption, badges.clone());
         let send_looks = looks != out.looks;
         let send_show = out.shown.as_ref() != Some(&shown);
 
@@ -446,8 +471,42 @@ impl ColorPage {
                 screen,
                 targets,
                 caption,
+                badges,
             });
             out.shown = Some(shown);
+        }
+    }
+
+    /// The names to show on the screens right now.
+    fn badges(&self) -> Vec<Badge> {
+        if self.away.load(Ordering::Relaxed) || self.dialog.is_some() {
+            return Vec::new();
+        }
+        let naming = self.naming.is_some_and(|t| t > Instant::now());
+        let on = |m: &&Monitor| naming || self.pointing.as_ref() == Some(&m.id);
+        self.chosen()
+            .iter()
+            .filter(on)
+            .filter_map(|m| {
+                Some(Badge {
+                    name: m.name.clone(),
+                    side: monitors::side(&m.id, &self.monitors).to_owned(),
+                    area: m.work_area()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Notes that the mouse is at something of this monitor. While a slider is held,
+    /// it stays with that one.
+    fn point_at(&mut self, ui: &egui::Ui, m: &Monitor, area: egui::Rect) {
+        let held = ui.input(|i| i.pointer.any_down()) && self.pointing_before.is_some();
+        let here = match held {
+            true => self.pointing_before.as_ref() == Some(&m.id),
+            false => ui.rect_contains_pointer(area),
+        };
+        if here {
+            self.pointing = Some(m.id.clone());
         }
     }
 
@@ -476,16 +535,23 @@ impl ColorPage {
     fn on_worker(&mut self, e: worker::Event, cfg: &AppConfig) {
         match e {
             worker::Event::Controls(id, list) => {
-                let first = !self.store.originals.contains_key(&id);
-                if first && !list.is_empty() {
-                    let now = list.iter().map(|(c, v)| (*c, v.now)).collect();
-                    self.store.originals.insert(id.clone(), now);
+                // Some can come later than others.
+                let original = self.store.originals.entry(id.clone()).or_default();
+                let before = original.len();
+                for (c, v) in &list {
+                    original.entry(*c).or_insert(v.now);
+                }
+                if original.len() != before {
                     self.save_store();
                 }
-                let usable = list
-                    .into_iter()
-                    .filter(|(c, _)| monitors::CONTROLS.contains(c));
-                self.controls.insert(id, usable.collect());
+                let known = self.controls.entry(id.clone()).or_default();
+                for (code, c) in list {
+                    // Another picture mode may allow it now.
+                    self.locked.remove(&(id.clone(), code));
+                    if monitors::CONTROLS.contains(&code) {
+                        known.insert(code, c);
+                    }
+                }
             }
             worker::Event::Set(id, code, asked, now) => {
                 let slot = self.controls.get_mut(&id).and_then(|c| c.get_mut(&code));
@@ -934,6 +1000,16 @@ impl ColorPage {
         if let Some(m) = self.message.take() {
             self.shown = Some((m, Instant::now()));
         }
+        self.pointing_before = self.pointing.take();
+        if let Some(left) = self
+            .naming
+            .map(|t| t.saturating_duration_since(Instant::now()))
+        {
+            match left.is_zero() {
+                true => self.naming = None,
+                false => ctx.request_repaint_after(left),
+            }
+        }
         let edge = egui::Frame::new().fill(theme::WINDOW_BG);
         let side = |top, bottom| {
             edge.inner_margin(Margin {
@@ -963,13 +1039,14 @@ impl ColorPage {
                     }
                     self.draw_screen_row(ui);
                     ui.add(egui::Separator::default().spacing(3.0));
+                    self.draw_mode_row(ui);
+                    ui.add_space(2.0);
                     self.draw_heads(ui);
                     self.draw_profile_row(ui);
-                    self.draw_mode_row(ui);
                 });
         }
         egui::CentralPanel::default()
-            .frame(side(4, 0))
+            .frame(side(if self.guided.is_some() { 8 } else { 0 }, 0))
             .show(ctx, |ui| {
                 if blocked {
                     ui.disable();
@@ -988,6 +1065,9 @@ impl ColorPage {
                     });
             });
         self.draw_dialogs(ctx);
+        if self.pointing != self.pointing_before {
+            ctx.request_repaint(); // To show it on the screens.
+        }
     }
 
     /// What happened, and what is worth knowing. At the bottom, so that nothing moves
@@ -1285,6 +1365,9 @@ impl ColorPage {
                     });
                     if ui.add(b).on_hover_text(tip).clicked() {
                         self.tab = tab;
+                        if tab == Tab::Monitor {
+                            self.ask_monitors();
+                        }
                     }
                 }
                 if self.tab == Tab::Monitor && !any {
@@ -1333,6 +1416,7 @@ impl ColorPage {
         mut cell: impl FnMut(&mut Self, &mut egui::Ui, &Monitor),
     ) {
         let list = self.chosen();
+        let first = height == HEAD;
         let (rect, _) = ui.allocate_exact_size(
             Vec2::new(ui.available_width() - BAR, height),
             egui::Sense::hover(),
@@ -1347,6 +1431,26 @@ impl ColorPage {
         let wide = (rect.width() - LABEL) / list.len().max(1) as f32;
         for (i, m) in list.iter().enumerate() {
             let left = LABEL + wide * i as f32 + GAP;
+            // Together, the lines make one panel for each monitor.
+            let mut panel = rect;
+            panel.set_left(rect.left() + left - 6.0);
+            panel.set_right(rect.left() + left + wide - GAP);
+            panel.max.y += ui.spacing().item_spacing.y + 0.5;
+            let round = match first {
+                true => egui::CornerRadius {
+                    nw: 8,
+                    ne: 8,
+                    ..Default::default()
+                },
+                false => egui::CornerRadius::ZERO,
+            };
+            let fill = match self.pointing_before.as_ref() == Some(&m.id) {
+                // Solid, as the lines overlap a little.
+                true => Color32::from_rgb(68, 68, 74),
+                false => Color32::from_rgb(48, 48, 52),
+            };
+            ui.painter().rect_filled(panel, round, fill);
+            self.point_at(ui, m, panel);
             cell(self, &mut ui.new_child(part(left, wide - GAP)), m);
         }
     }
@@ -1362,15 +1466,21 @@ impl ColorPage {
             }
         };
         let mut column = 0;
-        self.line(ui, 26.0, name, |page, ui, m| {
+        self.line(ui, HEAD, name, |page, ui, m| {
+            let side = monitors::side(&m.id, &page.monitors);
             let layout = egui::Layout::right_to_left(egui::Align::Center);
             ui.with_layout(layout, |ui| {
                 page.reset_button(ui, m);
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add_space(if side.is_empty() { 9.0 } else { 3.0 });
                     if more {
                         page.monitor_list(ui, m, column);
                     } else {
-                        ui.add(egui::Label::new(theme::bold(&m.name, 13.0)).truncate());
+                        ui.add(egui::Label::new(theme::bold(&m.name, 16.0)).truncate());
+                    }
+                    if !side.is_empty() {
+                        muted(ui, side);
                     }
                 });
             });
@@ -1486,6 +1596,13 @@ impl ColorPage {
         self.line(ui, slider::HEIGHT, name, |page, ui, m| {
             page.slider(ui, m, what, label, false);
         });
+    }
+
+    /// Reads the monitors' own controls again.
+    fn ask_monitors(&self) {
+        if let Some(o) = &self.outputs {
+            o.worker.ask_again();
+        }
     }
 
     fn draw_controls(&mut self, ui: &mut egui::Ui) {
@@ -1605,9 +1722,24 @@ impl ColorPage {
 
     fn control(&mut self, ui: &mut egui::Ui, m: &Monitor, code: u8, label: &str, direct: bool) {
         let Some(c) = self.controls.get(&m.id).and_then(|c| c.get(&code)) else {
-            let text = RichText::new("Only on the monitor").size(12.0);
-            ui.label(text.color(theme::TEXT_MUTED))
-                .on_hover_text("This monitor doesn't let Windows change it. Use its own menu.");
+            let none = self.controls.get(&m.id).is_none_or(|c| c.is_empty());
+            let (text, tip) = match none {
+                true => (
+                    "No answer yet",
+                    "The monitor hasn't told Windows about its controls. Keystone keeps \
+                     asking for a while. If it stays like this, turn on DDC/CI in the menu on \
+                     the monitor.",
+                ),
+                false => (
+                    "Only on the monitor",
+                    "This monitor doesn't let Windows change it. Use its own menu.",
+                ),
+            };
+            let text = RichText::new(text).size(12.0).color(theme::TEXT_MUTED);
+            ui.label(text).on_hover_text(tip);
+            if none && ui.small_button("Ask again").clicked() {
+                self.ask_monitors();
+            }
             return;
         };
         let (max, mut v) = (c.max as f64, c.now as f64);
@@ -1706,6 +1838,7 @@ impl ColorPage {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
             let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            self.point_at(ui, m, rect);
             let (name, rest) = rect.split_left_right_at_x(rect.left() + NAME);
             let part = |r| egui::UiBuilder::new().max_rect(r).layout(left);
             ui.new_child(part(name)).label(label);
@@ -2301,6 +2434,7 @@ mod tests {
             adapter: (0, 0),
             source: i as u32,
             hdr: i == 2,
+            origin: (i as i32 * 2560, 0),
             reported: Some(engine::SRGB),
         }
     }
@@ -2755,6 +2889,77 @@ mod tests {
         assert!(p.value("id0").is_neutral() && !p.is_dirty());
         assert_eq!(p.value("id1")[engine::CONTRAST], 60.0, "the other one");
         assert!(p.store.in_use("id1").is_some());
+    }
+
+    #[test]
+    fn a_column_says_which_monitor_it_is() {
+        let mut p = page(2);
+        p.store.advanced = true;
+        let mut s = Screenless::new([MIN_WIDTH, HEIGHT]);
+        s.settle(&mut p);
+        let (left, right) = (s.find("Left screen"), s.find("Right screen"));
+        assert!(s.find("MSI MP275").x < s.find("BenQ EW270Q").x && left.x < right.x);
+        let at = |x: f32| Pos2::new(x, s.find("Contrast").y);
+        let (over_left, over_right) = (at(left.x), at(right.x));
+        for (to, id) in [(over_left, "id0"), (over_right, "id1")] {
+            s.frame(&mut p, vec![Event::PointerMoved(to)], Modifiers::NONE);
+            s.settle(&mut p);
+            assert_eq!(p.pointing.as_deref(), Some(id));
+        }
+        s.frame(&mut p, vec![Event::PointerGone], Modifiers::NONE);
+        s.settle(&mut p);
+        assert_eq!(p.pointing, None);
+        // A long drag that leaves the column stays with its monitor.
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        s.frame(
+            &mut p,
+            vec![Event::PointerMoved(over_left)],
+            Modifiers::NONE,
+        );
+        s.frame(&mut p, vec![press(over_left, true)], Modifiers::NONE);
+        s.frame(
+            &mut p,
+            vec![Event::PointerMoved(over_right)],
+            Modifiers::NONE,
+        );
+        assert_eq!(p.pointing.as_deref(), Some("id0"));
+        s.frame(&mut p, vec![press(over_right, false)], Modifiers::NONE);
+        s.settle(&mut p);
+        assert_eq!(p.pointing.as_deref(), Some("id1"));
+    }
+
+    #[test]
+    fn hardware_sliders_come_when_the_monitor_answers() {
+        let cfg = AppConfig::default();
+        let mut p = page(2);
+        p.store.advanced = true;
+        p.tab = Tab::Monitor;
+        p.controls.remove("id0");
+        p.locked.insert(("id0".into(), monitors::BACKLIGHT));
+        for size in sizes(2) {
+            check("no answer", size, &mut p);
+        }
+        let mut s = Screenless::new([MIN_WIDTH, HEIGHT]);
+        s.settle(&mut p);
+        s.find("Ask again");
+        let c = |now| Control { now, max: 100 };
+        let mut answer = |list| p.on_worker(worker::Event::Controls("id0".into(), list), &cfg);
+        answer(vec![(monitors::BACKLIGHT, c(70))]);
+        answer(vec![
+            (monitors::CONTRAST, c(60)),
+            (monitors::PICTURE_MODE, c(5)),
+        ]);
+        assert_eq!(p.control_values("id0").len(), 2, "the first one was lost");
+        assert_eq!(p.store.originals["id0"].len(), 3);
+        assert!(p.locked.is_empty());
+        s.settle(&mut p);
+        s.find("70");
+        assert!(!s.texts().iter().any(|t| t.0 == "Ask again"));
     }
 
     #[test]

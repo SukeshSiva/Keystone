@@ -431,6 +431,7 @@ mod tests {
             adapter: (0, 0),
             source: 0,
             hdr: false,
+            origin: (0, 0),
             reported: None,
         }
     }

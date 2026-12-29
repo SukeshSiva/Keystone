@@ -1,6 +1,6 @@
 [package]
 name = "keystone-rs"
-version = "3.2.0"
+version = "3.2.1"
 edition = "2021"
 build = "build.rs"
 description = "Ultra-lightweight Windows tray utility hub: sticky notes, Hyper Key, Keep Awake, display presets and app launcher"

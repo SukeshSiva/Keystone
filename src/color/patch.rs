@@ -1,6 +1,7 @@
 //! The windows that show a test screen on each monitor. They live on their own thread,
 //! so drawing a big picture never holds up the sliders.
 
+use super::badge::{self, Badge};
 use super::engine::{self, M3, V3};
 use super::screens::{self, Screen};
 use crate::ipc::wide;
@@ -31,6 +32,8 @@ pub struct Show {
     /// Off while the user takes an undisturbed look.
     /// What the keys and the mouse do, or nothing for an undisturbed look.
     pub caption: Option<&'static str>,
+    /// The names to show on the monitors.
+    pub badges: Vec<Badge>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -92,6 +95,7 @@ impl Patches {
                     while PeekMessageW(&mut msg, -1isize as HWND, SYNC, SYNC, PM_REMOVE) != 0 {}
                     let show = theirs.lock().unwrap().clone();
                     sync(&show);
+                    badge::sync(&show.badges);
                 } else {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
