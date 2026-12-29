@@ -6,39 +6,74 @@ use super::monitors::{self, Monitor};
 use crate::config::{new_id, unix_now, AppConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// One monitor's part of a color profile.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Part {
-    pub monitor_id: String,
-    pub monitor: String,
-    pub model: String,
-    pub sliders: Settings,
-    /// The monitor's own controls, by their DDC/CI code.
-    pub controls: BTreeMap<u8, u32>,
-    /// The file Windows uses. Empty until it was made on this computer.
-    pub file: String,
-}
-
+/// The saved look of one monitor.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
     pub id: String,
     pub name: String,
     pub saved: u64,
-    pub parts: Vec<Part>,
+    pub monitor_id: String,
+    pub monitor: String,
+    pub model: String,
+    pub sliders: Settings,
+    /// The monitor's own controls, by their DDC/CI code.
+    pub controls: BTreeMap<u8, u32>,
+    /// The name of the file in Windows. Empty until it was used on this computer.
+    pub file: String,
+    /// The file in the monitor's folder, from Keystone's color folder.
+    pub source: String,
+    /// Version 3.1 kept several monitors in one profile.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<OldPart>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OldPart {
+    monitor_id: String,
+    monitor: String,
+    model: String,
+    sliders: Settings,
+    controls: BTreeMap<u8, u32>,
+    file: String,
 }
 
 impl Profile {
-    pub fn part(&self, monitor_id: &str) -> Option<&Part> {
-        self.parts.iter().find(|p| p.monitor_id == monitor_id)
+    /// Where its file is, for the user to find.
+    pub fn path(&self) -> PathBuf {
+        Store::folder().join(&self.source)
     }
 
-    pub fn monitor_names(&self) -> String {
-        let names: Vec<_> = self.parts.iter().map(|p| p.monitor.as_str()).collect();
-        names.join(", ")
+    pub fn bytes(&self) -> Vec<u8> {
+        let tuning = Tuning {
+            monitor: self.monitor.clone(),
+            model: self.model.clone(),
+            profile: self.name.clone(),
+            sliders: self.sliders,
+        };
+        // What Windows lists it as.
+        let title = match self.name.contains(&self.monitor) {
+            true => self.name.clone(),
+            false => format!("{} - {}", self.monitor, self.name),
+        };
+        let reported = monitors::reported_primaries(&self.model);
+        icc::build(&title, &tuning, reported.as_ref())
+    }
+
+    /// Gives it to Windows under a new name, because Windows caches profiles by theirs.
+    /// `keep` makes it one that stands on its own in Windows' color settings.
+    pub fn install(&mut self, keep: bool) -> Result<(), String> {
+        let (monitor, name) = (file_safe(&self.monitor), file_safe(&self.name));
+        let file = match keep {
+            true => format!("{monitor} - {name} (Keystone {}).icc", new_id()),
+            false => format!("Keystone {monitor} {name} {}.icc", new_id()),
+        };
+        give_to_windows(&file, &self.bytes())?;
+        self.file = file;
+        Ok(())
     }
 }
 
@@ -48,15 +83,11 @@ pub struct Store {
     pub advanced: bool,
     /// Whether new profiles are also saved to Windows.
     pub to_windows: bool,
-    /// Monitors left out of the page.
-    pub hidden: Vec<String>,
-    /// The monitor the others are matched to.
-    pub reference: String,
+    /// The two monitors to calibrate, when there are more.
+    pub pair: Vec<String>,
     pub profiles: Vec<Profile>,
     /// Which profile is in use on each monitor.
     pub active: BTreeMap<String, String>,
-    /// The profile the sliders were loaded from.
-    pub editing: String,
     pub draft: BTreeMap<String, Settings>,
     /// Profiles from elsewhere that Keystone took the place of, to put back when its own
     /// are turned off.
@@ -70,7 +101,7 @@ impl Store {
         AppConfig::config_dir().join("color.json")
     }
 
-    /// Where profile files are made, before Windows copies them.
+    /// Holds a folder for each monitor, with its profiles.
     pub fn folder() -> PathBuf {
         AppConfig::config_dir().join("color")
     }
@@ -80,7 +111,7 @@ impl Store {
         let Ok(text) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
-        serde_json::from_str(&text).unwrap_or_else(|e| {
+        let store = serde_json::from_str(&text).unwrap_or_else(|e| {
             // Keep the unusable file rather than overwrite it on the next save.
             let bad = path.with_file_name(format!("color.unreadable-{}.json", unix_now()));
             let _ = std::fs::rename(&path, &bad);
@@ -89,7 +120,46 @@ impl Store {
                 bad.display()
             ));
             Self::default()
-        })
+        });
+        store.split()
+    }
+
+    /// Makes one profile per monitor out of those for several.
+    fn split(mut self) -> Self {
+        let mut active = BTreeMap::new();
+        for mut p in std::mem::take(&mut self.profiles) {
+            if p.parts.is_empty() {
+                let on = &p.monitor_id;
+                if self.active.get(on) == Some(&p.id) {
+                    active.insert(on.clone(), p.id.clone());
+                }
+                self.profiles.push(p);
+                continue;
+            }
+            for (i, part) in std::mem::take(&mut p.parts).into_iter().enumerate() {
+                let id = match i {
+                    0 => p.id.clone(),
+                    _ => format!("{}-{i}", p.id),
+                };
+                if self.active.get(&part.monitor_id) == Some(&p.id) {
+                    active.insert(part.monitor_id.clone(), id.clone());
+                }
+                self.profiles.push(Profile {
+                    id,
+                    name: p.name.clone(),
+                    saved: p.saved,
+                    monitor_id: part.monitor_id,
+                    monitor: part.monitor,
+                    model: part.model,
+                    sliders: part.sliders,
+                    controls: part.controls,
+                    file: part.file,
+                    ..Default::default()
+                });
+            }
+        }
+        self.active = active;
+        self
     }
 
     /// When the file last changed, to notice what another window saved.
@@ -114,18 +184,24 @@ impl Store {
         self.profiles.iter().find(|p| p.id == id)
     }
 
-    pub fn by_name(&self, name: &str) -> Option<&Profile> {
+    /// The profiles of one monitor.
+    pub fn of<'a>(&'a self, monitor_id: &'a str) -> impl Iterator<Item = &'a Profile> {
+        self.profiles
+            .iter()
+            .filter(move |p| p.monitor_id == monitor_id)
+    }
+
+    pub fn by_name<'a>(&'a self, monitor_id: &'a str, name: &str) -> Option<&'a Profile> {
         let name = name.trim().to_lowercase();
-        self.profiles.iter().find(|p| p.name.to_lowercase() == name)
+        self.of(monitor_id).find(|p| p.name.to_lowercase() == name)
     }
 
-    /// The saved part in use on this monitor.
-    pub fn in_use(&self, monitor_id: &str) -> Option<&Part> {
-        self.profile(self.active.get(monitor_id)?)?.part(monitor_id)
+    pub fn in_use(&self, monitor_id: &str) -> Option<&Profile> {
+        self.profile(self.active.get(monitor_id)?)
     }
 
-    /// `base`, or `base 2`, `base 3`... if that is taken.
-    pub fn free_name(&self, base: &str) -> String {
+    /// `base`, or `base 2`, `base 3`... if this monitor has one with that name.
+    pub fn free_name(&self, monitor_id: &str, base: &str) -> String {
         let base = match base.trim() {
             "" => "Color profile",
             b => b,
@@ -135,27 +211,64 @@ impl Store {
                 1 => base.to_owned(),
                 n => format!("{base} {n}"),
             })
-            .find(|n| self.by_name(n).is_none())
+            .find(|n| self.by_name(monitor_id, n).is_none())
             .unwrap()
     }
 
-    /// Adds a profile, or replaces the one with its ID. The parts it doesn't cover, of
-    /// monitors that aren't connected, stay in it.
+    /// Where a profile's file goes: `MSI MP275/Evening.icc`.
+    fn place(&self, p: &Profile) -> String {
+        let (folder, name) = (file_safe(&p.monitor), file_safe(&p.name));
+        let taken = |s: &String| {
+            let same = |o: &&Profile| o.id != p.id && o.source.eq_ignore_ascii_case(s);
+            self.profiles.iter().any(|o| same(&o))
+        };
+        (1..)
+            .map(|n| match n {
+                1 => format!("{folder}/{name}.icc"),
+                n => format!("{folder}/{name} ({n}).icc"),
+            })
+            .find(|s| !taken(s))
+            .unwrap()
+    }
+
+    /// Writes a profile's file in its monitor's folder, in place of the one it had.
+    pub fn write_source(&self, p: &mut Profile) -> Result<(), String> {
+        let place = self.place(p);
+        let path = Self::folder().join(&place);
+        std::fs::create_dir_all(path.parent().unwrap_or(&path))
+            .and_then(|_| std::fs::write(&path, p.bytes()))
+            .map_err(|e| format!("Couldn't write the color profile: {e}"))?;
+        if !p.source.is_empty() && !p.source.eq_ignore_ascii_case(&place) {
+            delete_source(&p.source);
+        }
+        p.source = place;
+        Ok(())
+    }
+
+    /// Writes the files that aren't there, such as those of split profiles.
+    pub fn write_missing(&mut self) -> Result<(), String> {
+        for i in 0..self.profiles.len() {
+            let mut p = self.profiles[i].clone();
+            if p.source.is_empty() || !p.path().is_file() {
+                self.write_source(&mut p)?;
+                // Version 3.1 had them all in one folder.
+                if !p.file.is_empty() {
+                    let _ = std::fs::remove_file(Self::folder().join(&p.file));
+                }
+                self.profiles[i] = p;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds a profile, or replaces the one with its ID.
     pub fn put(&mut self, mut p: Profile) -> String {
         if p.id.is_empty() {
             p.id = new_id();
         }
-        p.saved = unix_now();
         let id = p.id.clone();
         match self.profiles.iter_mut().find(|o| o.id == id) {
-            Some(old) => {
-                for part in std::mem::take(&mut old.parts) {
-                    if p.part(&part.monitor_id).is_none() {
-                        p.parts.push(part);
-                    }
-                }
-                *old = p;
-            }
+            Some(old) => *old = p,
             None => self.profiles.push(p),
         }
         id
@@ -165,9 +278,6 @@ impl Store {
     pub fn remove(&mut self, id: &str) -> Option<Profile> {
         let i = self.profiles.iter().position(|p| p.id == id)?;
         self.active.retain(|_, a| a != id);
-        if self.editing == id {
-            self.editing.clear();
-        }
         Some(self.profiles.remove(i))
     }
 
@@ -199,78 +309,78 @@ fn file_safe(s: &str) -> String {
         })
         .take(60)
         .collect();
-    s.trim().trim_end_matches('.').to_owned()
-}
-
-/// `Evening - MSI MP275.icc`, for a file the user keeps.
-pub fn export_name(profile: &str, monitor: &str) -> String {
-    format!("{} - {}.icc", file_safe(profile), file_safe(monitor))
-}
-
-/// Writes the profile file of one part, ready for Windows, and notes its name in it.
-/// `keep` gives it a name that stands on its own in Windows' color settings.
-pub fn write_file(
-    profile: &str,
-    part: &mut Part,
-    m: &Monitor,
-    keep: bool,
-) -> Result<PathBuf, String> {
-    let icc = profile_bytes(profile, part, m.reported.as_ref());
-    let folder = Store::folder();
-    // Windows caches profiles by file name, so every save gets a new one.
-    let (monitor, profile) = (file_safe(&part.monitor), file_safe(profile));
-    let name = match keep {
-        true => format!("{monitor} - {profile} (Keystone {}).icc", new_id()),
-        false => format!("Keystone {monitor} {profile} {}.icc", new_id()),
-    };
-    let path = folder.join(&name);
-    std::fs::create_dir_all(&folder)
-        .and_then(|_| std::fs::write(&path, icc))
-        .map_err(|e| format!("Couldn't write the color profile: {e}"))?;
-    part.file = name;
-    Ok(path)
-}
-
-pub fn profile_bytes(profile: &str, part: &Part, reported: Option<&[f64; 8]>) -> Vec<u8> {
-    let tuning = Tuning {
-        monitor: part.monitor.clone(),
-        model: part.model.clone(),
-        profile: profile.to_owned(),
-        sliders: part.sliders,
-    };
-    icc::build(&format!("{} - {profile}", part.monitor), &tuning, reported)
-}
-
-pub fn delete_file(part: &Part) {
-    if is_ours(&part.file) || is_kept(&part.file) {
-        monitors::uninstall_profile(&part.file);
-        let _ = std::fs::remove_file(Store::folder().join(&part.file));
+    match s.trim().trim_end_matches(['.', ' ']) {
+        "" => "Monitor".into(),
+        s => s.to_owned(),
     }
 }
 
+/// Copies a profile to where Windows keeps them.
+pub fn give_to_windows(name: &str, icc: &[u8]) -> Result<(), String> {
+    // Windows takes the name of the file it copies.
+    let dir = std::env::temp_dir().join(format!("keystone-{}", new_id()));
+    let path = dir.join(name);
+    let made = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, icc));
+    let result = made
+        .map_err(|e| format!("Couldn't write the color profile: {e}"))
+        .and_then(|_| monitors::install_profile(&path));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
+    result
+}
+
+/// Takes a file that Keystone made out of Windows.
+pub fn take_from_windows(file: &str) {
+    if is_ours(file) || is_kept(file) {
+        monitors::uninstall_profile(file);
+    }
+}
+
+/// Deletes a profile's file, and its monitor's folder if that was the last one.
+pub fn delete_source(source: &str) {
+    if source.is_empty() {
+        return;
+    }
+    let path = Store::folder().join(source);
+    let _ = std::fs::remove_file(&path);
+    if let Some(folder) = path.parent().filter(|f| *f != Store::folder()) {
+        let _ = std::fs::remove_dir(folder); // Only works on an empty one.
+    }
+}
+
+/// Copies a profile into the monitor's folder at a place the user chose.
+pub fn export(p: &Profile, to: &Path) -> Result<PathBuf, String> {
+    let folder = to.join(file_safe(&p.monitor));
+    let path = folder.join(format!("{}.icc", file_safe(&p.name)));
+    std::fs::create_dir_all(&folder)
+        .and_then(|_| std::fs::write(&path, p.bytes()))
+        .map_err(|e| format!("Couldn't export: {e}"))?;
+    Ok(path)
+}
+
 /// Reads profiles made by Keystone, or the settings file of MonitorMatch, for the
-/// monitors that are connected. Returns a name for them and their parts.
-pub fn import(files: &[PathBuf], connected: &[Monitor]) -> Result<(String, Vec<Part>), String> {
-    let mut name = String::new();
-    let mut found: Vec<(String, String, Settings)> = Vec::new();
+/// monitors that are connected.
+pub fn import(files: &[PathBuf], connected: &[Monitor]) -> Result<Vec<Profile>, String> {
+    let mut found: Vec<(String, String, String, Settings)> = Vec::new();
     for f in files {
         let data = std::fs::read(f).map_err(|e| format!("Couldn't open that file: {e}"))?;
         if let Some(t) = icc::read_tuning(&data) {
-            name = t.profile;
-            found.push((t.model, t.monitor, t.sliders));
+            found.push((t.profile, t.model, t.monitor, t.sliders));
         } else if let Ok(text) = String::from_utf8(data) {
             for (model, s) in text.lines().filter_map(parse_monitormatch) {
-                name = "MonitorMatch".into();
-                found.push((model, String::new(), s));
+                found.push(("MonitorMatch".into(), model, String::new(), s));
             }
         }
     }
     if found.is_empty() {
         return Err("That file has no Keystone sliders in it".into());
     }
-    let mut parts: Vec<Part> = Vec::new();
-    for (model, monitor, sliders) in found {
-        let free = |m: &&Monitor| m.model == model && !parts.iter().any(|p| p.monitor_id == m.id);
+    let mut out: Vec<Profile> = Vec::new();
+    for (name, model, monitor, sliders) in found {
+        let free = |m: &&Monitor| {
+            let taken = |p: &Profile| p.monitor_id == m.id && p.name == name;
+            m.model == model && !out.iter().any(taken)
+        };
         // By name first, for two of the same model.
         let m = connected
             .iter()
@@ -278,7 +388,8 @@ pub fn import(files: &[PathBuf], connected: &[Monitor]) -> Result<(String, Vec<P
             .find(|m| m.name == monitor)
             .or_else(|| connected.iter().find(free));
         if let Some(m) = m {
-            parts.push(Part {
+            out.push(Profile {
+                name,
                 monitor_id: m.id.clone(),
                 monitor: m.name.clone(),
                 model,
@@ -287,10 +398,10 @@ pub fn import(files: &[PathBuf], connected: &[Monitor]) -> Result<(String, Vec<P
             });
         }
     }
-    if parts.is_empty() {
+    if out.is_empty() {
         return Err("That profile is for a monitor that isn't connected".into());
     }
-    Ok((name, parts))
+    Ok(out)
 }
 
 /// One `MODEL=key:value;key:value` line. A second monitor of a model is `MODEL-2`.
@@ -324,10 +435,11 @@ mod tests {
         }
     }
 
-    fn part(id: &str, contrast: f64) -> Part {
+    fn profile(id: &str, name: &str, contrast: f64) -> Profile {
         let mut sliders = Settings::default();
         sliders.set_key("con", contrast);
-        Part {
+        Profile {
+            name: name.into(),
             monitor_id: id.into(),
             monitor: format!("Monitor {id}"),
             sliders,
@@ -336,44 +448,61 @@ mod tests {
     }
 
     #[test]
-    fn names_never_collide() {
+    fn names_only_collide_on_the_same_monitor() {
         let mut s = Store::default();
-        assert_eq!(s.free_name(" "), "Color profile");
-        s.put(Profile {
-            name: "Evening".into(),
-            ..Default::default()
-        });
-        assert_eq!(s.free_name("evening"), "evening 2");
-        assert!(s.by_name(" EVENING ").is_some());
+        assert_eq!(s.free_name("1", " "), "Color profile");
+        s.put(profile("1", "Evening", 90.0));
+        assert_eq!(s.free_name("1", "evening"), "evening 2");
+        assert_eq!(s.free_name("2", "evening"), "evening");
+        assert!(s.by_name("1", " EVENING ").is_some());
+        assert!(s.by_name("2", "Evening").is_none());
     }
 
     #[test]
-    fn saving_over_a_profile_keeps_monitors_that_are_away() {
+    fn each_monitor_has_its_own_folder() {
         let mut s = Store::default();
-        let id = s.put(Profile {
-            name: "A".into(),
-            parts: vec![part("1", 90.0), part("2", 80.0)],
-            ..Default::default()
-        });
-        s.put(Profile {
-            id: id.clone(),
-            name: "A".into(),
-            parts: vec![part("1", 120.0)],
-            ..Default::default()
-        });
-        assert_eq!(s.profiles.len(), 1);
-        let p = s.profile(&id).unwrap();
-        assert_eq!(p.part("1").unwrap().sliders[0], 120.0);
-        assert_eq!(p.part("2").unwrap().sliders[0], 80.0);
+        let mut add = |id: &str, name: &str| {
+            let mut p = profile(id, name, 90.0);
+            p.id = format!("{id}{name}");
+            p.source = s.place(&p);
+            s.put(p.clone());
+            // Saving it again keeps its place.
+            assert_eq!(s.place(&p), p.source);
+            p.source
+        };
+        assert_eq!(add("1", "Evening"), "Monitor 1/Evening.icc");
+        assert_eq!(add("2", "Evening"), "Monitor 2/Evening.icc");
+        assert_eq!(add("1", "a/b"), "Monitor 1/a-b.icc");
+        assert_eq!(add("1", "a:b"), "Monitor 1/a-b (2).icc");
+    }
+
+    #[test]
+    fn combined_profiles_of_3_1_are_split() {
+        let old = r#"{"advanced":true,"hidden":["x"],"editing":"p","profiles":[{"id":"p",
+            "name":"Day","saved":5,"parts":[
+            {"monitor_id":"1","monitor":"MSI","model":"M","sliders":{"con":90.0},
+             "controls":{"16":40},"file":"Keystone MSI.icc"},
+            {"monitor_id":"2","monitor":"BenQ","model":"B","sliders":{"con":80.0}}]},
+            {"id":"q","name":"Off","saved":6,"parts":[{"monitor_id":"1"}]}],
+            "active":{"1":"p","2":"p"}}"#;
+        let s = serde_json::from_str::<Store>(old).unwrap().split();
+        assert_eq!(s.profiles.len(), 3);
+        let (a, b) = (s.in_use("1").unwrap(), s.in_use("2").unwrap());
+        assert_eq!((a.monitor.as_str(), a.sliders[0]), ("MSI", 90.0));
+        assert_eq!((b.monitor.as_str(), b.sliders[0]), ("BenQ", 80.0));
+        assert_eq!((a.controls[&16], a.file.as_str()), (40, "Keystone MSI.icc"));
+        assert_ne!(a.id, b.id);
+        // Once is enough.
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(!text.contains("parts"));
+        let again = serde_json::from_str::<Store>(&text).unwrap().split();
+        assert_eq!((again.profiles, again.active), (s.profiles, s.active));
     }
 
     #[test]
     fn a_removed_profile_is_no_longer_in_use() {
         let mut s = Store::default();
-        let id = s.put(Profile {
-            parts: vec![part("1", 90.0)],
-            ..Default::default()
-        });
+        let id = s.put(profile("1", "A", 90.0));
         s.active.insert("1".into(), id.clone());
         assert!(s.in_use("1").is_some());
         assert!(s.remove(&id).is_some());
@@ -396,12 +525,12 @@ mod tests {
         assert!(is_kept("MSI MP275 - Day (Keystone 18a2f).icc"));
         assert!(!is_kept("Keystone MSI MP275 Day 18a2f.icc"));
         assert!(!is_kept("Keystone Dell (Keystone 1).icc"));
-        assert!(!is_kept(&export_name("Day", "MSI MP275")));
     }
 
     #[test]
     fn names_are_safe_as_files() {
-        assert_eq!(export_name("a/b:c", "Dell \"27\""), "a-b-c - Dell -27-.icc");
+        assert_eq!(file_safe("a/b:c \"27\". "), "a-b-c -27-");
+        assert_eq!(file_safe(" .."), "Monitor");
     }
 
     #[test]
@@ -414,15 +543,16 @@ mod tests {
         ];
         let mut files = Vec::new();
         for (m, c) in both.iter().zip([70.0, 130.0]) {
-            let mut p = part(&m.id, c);
+            let mut p = profile(&m.id, "Evening", c);
             (p.monitor, p.model) = (m.name.clone(), m.model.clone());
-            let f = dir.join(export_name("Evening", &p.monitor));
-            std::fs::write(&f, profile_bytes("Evening", &p, None)).unwrap();
+            let f = export(&p, &dir).unwrap();
+            let folder = f.parent().unwrap().file_name().unwrap();
+            assert_eq!(folder.to_str(), Some(m.name.as_str()));
             files.insert(0, f); // The other way around.
         }
-        let (name, parts) = import(&files, &both).unwrap();
-        assert_eq!(name, "Evening");
-        let contrast = |id| parts.iter().find(|p| p.monitor_id == id).unwrap().sliders[0];
+        let found = import(&files, &both).unwrap();
+        assert!(found.iter().all(|p| p.name == "Evening"));
+        let contrast = |id| found.iter().find(|p| p.monitor_id == id).unwrap().sliders[0];
         assert_eq!((contrast("a"), contrast("b")), (70.0, 130.0));
         let away = import(&files, &[monitor("c", "Acer", "ACR1")]);
         assert!(away.unwrap_err().contains("isn't connected"));

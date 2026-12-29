@@ -673,7 +673,7 @@ impl KeystoneUi {
         });
 
         ui.add_space(12.0);
-        if let Some(m) = self.color.draw(ui, &self.cfg) {
+        if let Some(m) = self.color.draw(ui, &self.cfg, &self.monitors) {
             self.status = m;
             self.undo = None;
         }

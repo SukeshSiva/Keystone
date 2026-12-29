@@ -14,7 +14,7 @@ A small Windows 11 tray app for sticky notes, a Hyper Key, keep-awake, app short
 - **Keep Awake**: always, or for 30 minutes to 4 hours, with or without the screen.
 - **Apps**: shortcuts, including Hyper + key, that open or switch to programs, folders and links.
 - **Monitors**: save monitor layouts, switch between them, and apply one when Keystone starts.
-- **Color**: make your monitors look alike. **Calibrate colors** on the Monitors page opens a small window that stays on top and leaves the screens in view. A guided match starts with pure white, black, gray, red, green and blue on every screen, and can check a few pictures after that. Or use the sliders side by side, with more under **Advanced**: tones, red, green and blue for white and grays, and eight single colors. There are test screens, your own pictures, and a button that hides Keystone for a clear look. Looks are saved as named profiles that Windows uses everywhere, can also be saved to Windows' own color settings to stay there, and can be exported as `.icc` files.
+- **Color**: make your monitors look alike. **Calibrate colors** on the Monitors page opens a small window that stays on top and leaves the screens in view. A guided match starts with pure white, black, gray, red, green and blue on every screen, and can check a few pictures after that. Or use the sliders side by side, with more under **Advanced**: tones, red, green and blue for white and grays, and eight single colors. There are test screens, your own pictures, and a button that hides Keystone for a clear look. Each monitor has named profiles of its own that Windows uses everywhere. They can also be saved to Windows' own color settings to stay there, or exported as `.icc` files. With more than two monitors, you choose the two to calibrate.
 - **Command line**: `--preset "Name"`, `--cycle`, `--toggle`, `--on`, `--off`, `--list`, `--list-presets`, `--launch "App"`, `--new-note`, `--awake-for MINUTES`, `--awake-on/off/toggle`, `--hyper-on/off/toggle`.
 
 ## Install
@@ -48,4 +48,4 @@ The tray process runs all the time and only uses Win32, so it stays at a few MB 
 | `src/color/` | Color curves, profiles, test screens and the guided match |
 | `src/ui/` | Tray panels, full app and theme |
 
-Settings are in `%APPDATA%\Keystone\keystone.json` and Keystone's own copy of the notes in `%APPDATA%\Keystone\notes.json`. Color profiles are in `color.json` and the `color` folder there. A `config.xml` from the old C# version is imported on the first run.
+Settings are in `%APPDATA%\Keystone\keystone.json` and Keystone's own copy of the notes in `%APPDATA%\Keystone\notes.json`. Color profiles are in `color.json` and in `color\<monitor>\<profile>.icc` there. A `config.xml` from the old C# version is imported on the first run.

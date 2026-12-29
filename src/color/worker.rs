@@ -4,10 +4,11 @@
 use super::engine::Settings;
 use super::icc::Tuning;
 use super::monitors::{self, Control, Monitor};
-use super::store::{is_kept, is_ours, Store};
+use super::store::{self, is_kept, is_ours};
 use super::{icc, monitors::PICTURE_MODE};
 use crate::core::display;
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -20,8 +21,8 @@ pub enum Look {
     Plain,
     /// The sliders' curves, right now, without saving anything.
     Live(Settings),
-    /// A saved profile file.
-    Profile(String),
+    /// A saved profile: its name in Windows, and the file Keystone has of it.
+    Profile(String, PathBuf),
 }
 
 #[derive(Clone)]
@@ -220,7 +221,7 @@ fn show(m: &Monitor, from: Option<&Look>, to: &Look, send: &dyn Fn(Event)) {
                 neutral();
             }
         }
-        Look::Profile(file) => {
+        Look::Profile(file, source) => {
             // One correction at a time: the live curves go before the profile comes.
             neutral();
             let now = monitors::current_profile(m);
@@ -228,7 +229,10 @@ fn show(m: &Monitor, from: Option<&Look>, to: &Look, send: &dyn Fn(Event)) {
                 return;
             }
             note_found(m, now.as_ref(), send);
-            match assign(m, file) {
+            let data = || {
+                std::fs::read(source).map_err(|e| format!("Couldn't read the color profile: {e}"))
+            };
+            match assign(m, file, data) {
                 Err(e) => send(Event::Failed(e)),
                 Ok(()) => {
                     if let Some(old) = now.filter(|n| is_ours(n)) {
@@ -259,12 +263,16 @@ fn show(m: &Monitor, from: Option<&Look>, to: &Look, send: &dyn Fn(Event)) {
 
 /// Uses one of our files, and gives it to Windows first if it isn't there. Windows also
 /// says yes to a file it doesn't have, so what counts is what it uses afterwards.
-fn assign(m: &Monitor, file: &str) -> Result<(), String> {
+fn assign(
+    m: &Monitor,
+    file: &str,
+    data: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
     let used = || monitors::current_profile(m).as_deref() == Some(file);
     if monitors::use_profile(m, file).is_ok() && used() {
         return Ok(());
     }
-    monitors::install_profile(&Store::folder().join(file))?;
+    store::give_to_windows(file, &data()?)?;
     monitors::use_profile(m, file)?;
     match used() {
         true => Ok(()),
@@ -301,22 +309,14 @@ fn clear(m: &Monitor, send: &dyn Fn(Event)) {
     };
     note_found(m, Some(&other), send);
     const NAME: &str = "Keystone neutral.icc";
-    let path = Store::folder().join(NAME);
-    if !path.is_file() {
-        let tuning = Tuning {
-            monitor: String::new(),
-            model: String::new(),
-            profile: "Neutral".into(),
-            sliders: Settings::default(),
-        };
-        let icc = icc::build("Keystone neutral", &tuning, None);
-        let made =
-            std::fs::create_dir_all(Store::folder()).and_then(|_| std::fs::write(&path, icc));
-        if made.is_err() {
-            return;
-        }
-    }
-    if let Err(e) = assign(m, NAME) {
+    let tuning = Tuning {
+        monitor: String::new(),
+        model: String::new(),
+        profile: "Neutral".into(),
+        sliders: Settings::default(),
+    };
+    let data = || Ok(icc::build("Keystone neutral", &tuning, None));
+    if let Err(e) = assign(m, NAME, data) {
         send(Event::Failed(e));
     }
 }
@@ -324,7 +324,7 @@ fn clear(m: &Monitor, send: &dyn Fn(Event)) {
 #[cfg(test)]
 mod tests {
     use super::super::engine;
-    use super::super::store::{self, Part};
+    use super::super::store::Profile;
     use super::*;
     use std::time::Instant;
 
@@ -417,14 +417,15 @@ mod tests {
             });
             assert_eq!(found, before.0, "the profile from before was not noted");
 
-            let mut part = Part {
+            let mut part = Profile {
+                name: "Self test".into(),
                 monitor: m.name.clone(),
                 sliders: s,
                 ..Default::default()
             };
-            let path = store::write_file("Self test", &mut part, m, false).unwrap();
-            monitors::install_profile(&path).unwrap();
-            wish(Look::Profile(part.file.clone()), &[]);
+            part.install(false).unwrap();
+            let look = |p: &Profile| Look::Profile(p.file.clone(), PathBuf::new());
+            wish(look(&part), &[]);
             let current = || monitors::current_profile(m);
             wait(&w, "the profile", || current().as_ref() == Some(&part.file));
             assert_eq!(ramp(), Some(neutral), "corrected twice");
@@ -437,9 +438,8 @@ mod tests {
 
             // One that is kept in Windows stays there under others.
             let mut kept = part.clone();
-            let path = store::write_file("Self test", &mut kept, m, true).unwrap();
-            monitors::install_profile(&path).unwrap();
-            wish(Look::Profile(kept.file.clone()), &[]);
+            kept.install(true).unwrap();
+            wish(look(&kept), &[]);
             wait(&w, "the kept profile", || {
                 current().as_ref() == Some(&kept.file)
             });
@@ -447,13 +447,13 @@ mod tests {
             let noted = wait(&w, "live over the kept one", || ramp() == Some(live));
             assert!(!noted.iter().any(|e| matches!(e, Event::Found(..))));
             assert_ne!(current().as_ref(), Some(&kept.file));
-            wish(Look::Profile(kept.file.clone()), &[]);
+            wish(look(&kept), &[]);
             wait(&w, "back to the kept one", || {
                 current().as_ref() == Some(&kept.file)
             });
             wish(Look::Previous(found.clone()), &[]);
             wait(&w, "the one from before", || current() == before.0);
-            wish(Look::Profile(kept.file.clone()), &[]);
+            wish(look(&kept), &[]);
             wait(&w, "the kept one once more", || {
                 current().as_ref() == Some(&kept.file)
             });
@@ -488,8 +488,8 @@ mod tests {
                 look: Look::Previous(found),
                 controls: BTreeMap::new(),
             }]);
-            store::delete_file(&part);
-            store::delete_file(&kept);
+            store::take_from_windows(&part.file);
+            store::take_from_windows(&kept.file);
             monitors::uninstall_profile("Keystone neutral.icc");
             assert_eq!(monitors::current_profile(m), before.0);
             assert_eq!(monitors::read_ramp(&m.device), Some(neutral));

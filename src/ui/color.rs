@@ -8,12 +8,13 @@ use crate::color::guide::{Guide, Knob, PURE_STEPS, STEPS};
 use crate::color::monitors::{self, Control, Monitor};
 use crate::color::patch::{self, Patches};
 use crate::color::screens::{self, Screen};
-use crate::color::store::{self, is_kept, Part, Profile, Store};
+use crate::color::store::{self, is_kept, Profile, Store};
 use crate::color::worker::{self, Look, Wish, Worker};
-use crate::config::{unix_now, AppConfig};
+use crate::config::{new_id, unix_now, AppConfig};
 use crate::ipc;
 use eframe::egui::{self, Color32, Margin, RichText, Vec2};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,6 +37,7 @@ struct Outputs {
 enum Dialog {
     /// The name being typed, and whether Keystone closes after saving.
     SaveAs {
+        monitor: String,
         name: String,
         closing: bool,
     },
@@ -48,9 +50,7 @@ enum Dialog {
 
 enum Guided {
     /// Choosing the monitor that is right already.
-    Setup {
-        reference: Option<String>,
-    },
+    Setup,
     Running(Guide),
     /// The pure colors are done.
     Halfway(Guide),
@@ -128,10 +128,10 @@ pub struct ColorPage {
     /// The monitor's own controls when the guide began.
     guide_controls: BTreeMap<u8, u32>,
     ask: Option<Ask>,
-    /// The profile that was just deleted, where it was, and on which monitors.
-    deleted: Option<(Profile, usize, Vec<String>)>,
-    /// Profile files that Windows may still be using.
-    trash: Vec<Part>,
+    /// The profile that was just deleted, where it was, and whether it was in use.
+    deleted: Option<(Profile, usize, bool)>,
+    /// Files that Windows may still be using until the end.
+    trash: Vec<String>,
     message: Option<String>,
     /// The message at the bottom, and since when.
     shown: Option<(String, Instant)>,
@@ -153,7 +153,7 @@ const HEIGHT: f32 = 412.0;
 
 /// The size the window opens with. More monitors need more columns.
 pub fn window_size(monitors: usize) -> Vec2 {
-    let columns = monitors as f32 * (190.0 + GAP);
+    let columns = monitors as f32 * (212.0 + GAP);
     Vec2::new(
         (LABEL + BAR + 2.0 * EDGE as f32 + columns).max(MIN_WIDTH),
         HEIGHT,
@@ -163,7 +163,7 @@ pub fn window_size(monitors: usize) -> Vec2 {
 const MIN_WIDTH: f32 = 470.0;
 
 pub fn min_window_size(monitors: usize) -> Vec2 {
-    let columns = monitors as f32 * (150.0 + GAP);
+    let columns = monitors as f32 * (186.0 + GAP);
     Vec2::new(
         (LABEL + BAR + 2.0 * EDGE as f32 + columns).max(MIN_WIDTH),
         300.0,
@@ -228,6 +228,9 @@ impl ColorPage {
             move || ctx.request_repaint()
         };
         page.files = true;
+        if let Err(e) = page.store.write_missing() {
+            page.message = Some(e);
+        }
         page.outputs = Some(Outputs {
             worker: Worker::start(wake(ctx)),
             patches: Patches::start(wake(ctx)),
@@ -300,23 +303,42 @@ impl ColorPage {
         self.controls.get(id).map(now).unwrap_or_default()
     }
 
+    /// The two monitors in the window. With more connected, the user picks them.
     fn chosen(&self) -> Vec<Monitor> {
-        let shown = |m: &&Monitor| !self.store.hidden.contains(&m.id);
-        let list: Vec<_> = self.monitors.iter().filter(shown).cloned().collect();
-        match list.is_empty() {
-            true => self.monitors.clone(),
-            false => list,
+        let picked = self.store.pair.iter().filter_map(|id| self.monitor(id));
+        let mut list: Vec<Monitor> = match self.monitors.len() > 2 {
+            true => picked.take(2).cloned().collect(),
+            false => Vec::new(),
+        };
+        for m in &self.monitors {
+            if list.len() < 2 && !list.iter().any(|l| l.id == m.id) {
+                list.push(m.clone());
+            }
         }
+        list
     }
 
+    /// Puts a monitor in a column. If it is in the other one, they change places.
+    fn choose(&mut self, column: usize, id: &str) {
+        let mut pair: Vec<String> = self.chosen().into_iter().map(|m| m.id).collect();
+        if let Some(other) = pair.iter().position(|p| p == id) {
+            pair.swap(other, column);
+        } else if let Some(slot) = pair.get_mut(column) {
+            *slot = id.to_owned();
+        }
+        self.store.pair = pair;
+        self.save_store();
+    }
+
+    /// Whether this monitor has changes that aren't saved.
+    fn changed(&self, id: &str) -> bool {
+        let saved = self.store.in_use(id).map(|p| p.sliders);
+        !self.value(id).same(&saved.unwrap_or_default())
+    }
+
+    /// Whether any monitor has, also one that isn't in the window now.
     pub fn is_dirty(&self) -> bool {
-        let saved = self.store.profile(&self.store.editing);
-        self.chosen().iter().any(|m| {
-            let part = saved.and_then(|p| p.part(&m.id));
-            !self
-                .value(&m.id)
-                .same(&part.map(|p| p.sliders).unwrap_or_default())
-        })
+        self.monitors.iter().any(|m| self.changed(&m.id))
     }
 
     pub fn close_now(&self) -> bool {
@@ -337,7 +359,9 @@ impl ColorPage {
             return Look::Plain;
         }
         match saved {
-            Some(p) if !p.file.is_empty() && v.same(&p.sliders) => Look::Profile(p.file.clone()),
+            Some(p) if !p.file.is_empty() && v.same(&p.sliders) => {
+                Look::Profile(p.file.clone(), p.path())
+            }
             None if v.is_neutral() => Look::Previous(self.store.previous.get(&m.id).cloned()),
             _ if v.is_neutral() => Look::Plain,
             _ => Look::Live(v),
@@ -347,7 +371,7 @@ impl ColorPage {
     /// Without what isn't saved, for when Keystone closes.
     fn saved_look(&self, m: &Monitor) -> Look {
         match self.store.in_use(&m.id) {
-            Some(p) if !p.file.is_empty() => Look::Profile(p.file.clone()),
+            Some(p) if !p.file.is_empty() => Look::Profile(p.file.clone(), p.path()),
             _ => Look::Previous(self.store.previous.get(&m.id).cloned()),
         }
     }
@@ -485,6 +509,7 @@ impl ColorPage {
                 self.monitors = monitors::connected(|id, own| cfg.get_display_label(id, own));
                 self.screen = None;
                 self.guided = None;
+                self.dialog = None;
                 self.controls.clear();
                 self.locked.clear();
                 self.load_values();
@@ -599,141 +624,129 @@ impl ColorPage {
         }
     }
 
-    /// Writes a part's file and hands it to Windows, for good with `keep`.
-    fn make_file(&self, profile: &str, part: &mut Part, keep: bool) -> Result<(), String> {
-        let (Some(m), true) = (self.monitor(&part.monitor_id), self.files) else {
-            return Ok(());
-        };
-        let path = store::write_file(profile, part, m, keep)?;
-        monitors::install_profile(&path)
-    }
-
-    /// Saves the sliders under a name and puts them to use. `id` is the profile to
-    /// replace, if any. With `keep`, Windows keeps it in its own color settings.
-    fn save_profile(&mut self, id: Option<String>, name: &str, keep: bool) -> Result<(), String> {
+    /// Saves a monitor's sliders under a name and puts them to use. `id` is the profile
+    /// to replace, if any. With `keep`, Windows keeps it in its own color settings.
+    fn save_profile(
+        &mut self,
+        monitor: &str,
+        id: Option<&str>,
+        name: &str,
+        keep: bool,
+    ) -> Result<(), String> {
         self.commit();
-        let mut parts = Vec::new();
-        for m in self.chosen() {
-            let mut part = Part {
-                sliders: self.value(&m.id),
-                controls: self.control_values(&m.id),
-                monitor_id: m.id.clone(),
-                monitor: m.name,
-                model: m.model,
-                file: String::new(),
-            };
-            self.make_file(name, &mut part, keep)?;
-            parts.push(part);
-        }
-        if let Some(old) = id.as_deref().and_then(|id| self.store.profile(id)) {
-            let replaced = |p: &&Part| parts.iter().any(|n| n.monitor_id == p.monitor_id);
-            self.trash
-                .extend(old.parts.iter().filter(replaced).cloned());
-        }
-        let on: Vec<_> = parts.iter().map(|p| p.monitor_id.clone()).collect();
-        let id = self.store.put(Profile {
-            id: id.unwrap_or_default(),
+        let Some(m) = self.monitor(monitor).cloned() else {
+            return Err("That monitor isn't connected any more".into());
+        };
+        let old = id.and_then(|id| self.store.profile(id)).cloned();
+        let mut p = Profile {
             name: name.to_owned(),
-            parts,
-            ..Default::default()
-        });
-        for m in on {
-            self.store.active.insert(m, id.clone());
+            saved: unix_now(),
+            sliders: self.value(&m.id),
+            controls: self.control_values(&m.id),
+            monitor_id: m.id.clone(),
+            monitor: m.name.clone(),
+            model: m.model,
+            ..old.clone().unwrap_or_default()
+        };
+        if p.id.is_empty() {
+            p.id = new_id();
         }
-        self.store.editing = id;
+        if self.files {
+            self.store.write_source(&mut p)?;
+            p.install(keep)?;
+        }
+        self.trash.extend(old.map(|o| o.file));
+        let id = self.store.put(p);
+        self.store.active.insert(m.id, id);
         self.compare = false;
         self.save_store();
         self.message = Some(match keep {
-            true => format!("Saved {name}. It's in Windows' color settings now too."),
-            false => format!("Saved {name}. It's in use everywhere now."),
+            true => format!(
+                "Saved {name} for {}, also in Windows' color settings.",
+                m.name
+            ),
+            false => format!("Saved {name} for {}. It's in use everywhere now.", m.name),
         });
         Ok(())
     }
 
-    /// Saves over the profile that is being edited.
-    fn save(&mut self, keep: Option<bool>) -> Result<(), String> {
-        let Some(p) = self.store.profile(&self.store.editing).cloned() else {
+    /// Saves over the profile that a monitor uses.
+    fn save(&mut self, monitor: &str, keep: Option<bool>) -> Result<(), String> {
+        let Some(p) = self.store.in_use(monitor).cloned() else {
             return Ok(());
         };
-        self.save_profile(Some(p.id.clone()), &p.name, keep.unwrap_or(kept(&p)))
+        let keep = keep.unwrap_or(is_kept(&p.file));
+        self.save_profile(monitor, Some(&p.id), &p.name, keep)
+    }
+
+    /// Reports only what went wrong. What went well has its own message.
+    fn report(&mut self, r: Result<(), String>) {
+        if let Err(e) = r {
+            self.message = Some(e);
+        }
     }
 
     fn use_profile(&mut self, id: &str) {
         self.commit();
-        let Some(mut profile) = self.store.profile(id).cloned() else {
+        let Some(mut p) = self.store.profile(id).cloned() else {
             return;
         };
-        let mut used = 0;
-        let name = profile.name.clone();
-        for part in &mut profile.parts {
-            let Some(m) = self.monitor(&part.monitor_id).cloned() else {
-                continue;
-            };
-            let missing = !Store::folder().join(&part.file).is_file();
-            if part.file.is_empty() || (missing && self.files) {
-                if let Err(e) = self.make_file(&name, part, is_kept(&part.file)) {
-                    self.message = Some(e);
-                    return;
-                }
-            }
-            used += 1;
-            self.values.insert(m.id.clone(), part.sliders);
-            self.store.active.insert(m.id.clone(), id.to_owned());
-            if let Some(controls) = self.controls.get_mut(&m.id) {
-                for (code, v) in &part.controls {
-                    let locked = self.locked.contains(&(m.id.clone(), *code));
-                    if let Some(c) = controls.get_mut(code).filter(|_| !locked) {
-                        c.now = (*v).min(c.max);
-                    }
-                }
-            }
-        }
-        if used == 0 {
-            self.message = Some(format!("The monitors of {name} aren't connected"));
+        if self.monitor(&p.monitor_id).is_none() {
+            self.message = Some(format!("{} isn't connected", p.monitor));
             return;
         }
-        let saved = profile.saved;
-        self.store.put(profile);
-        if let Some(p) = self.store.profiles.iter_mut().find(|p| p.id == id) {
-            p.saved = saved; // Using it isn't saving it.
+        if self.files && (p.file.is_empty() || !p.path().is_file()) {
+            let old = p.file.clone();
+            let made = self.store.write_source(&mut p);
+            if let Err(e) = made.and_then(|_| p.install(is_kept(&old))) {
+                self.message = Some(e);
+                return;
+            }
+            self.trash.push(old);
         }
-        self.store.editing = id.to_owned();
+        let on = p.monitor_id.clone();
+        self.values.insert(on.clone(), p.sliders);
+        self.store.active.insert(on.clone(), id.to_owned());
+        if let Some(controls) = self.controls.get_mut(&on) {
+            for (code, v) in &p.controls {
+                let locked = self.locked.contains(&(on.clone(), *code));
+                if let Some(c) = controls.get_mut(code).filter(|_| !locked) {
+                    c.now = (*v).min(c.max);
+                }
+            }
+        }
+        self.message = Some(format!("Using {} on {}", p.name, self.name_of(&on)));
+        self.store.put(p);
         self.compare = false;
         self.commit();
         self.save_store();
-        self.message = Some(format!("Using {name}"));
     }
 
-    fn turn_off(&mut self) {
+    fn turn_off(&mut self, monitor: &str) {
         self.commit();
-        self.store.active.clear();
-        self.store.editing.clear();
-        for v in self.values.values_mut() {
-            *v = Settings::default();
-        }
+        self.store.active.remove(monitor);
+        self.values.insert(monitor.to_owned(), Settings::default());
         self.commit();
         self.save_store();
-        self.message = Some("Your monitors are back to how they were before Keystone".into());
+        let name = self.name_of(monitor);
+        self.message = Some(format!("{name} is back to how it was before Keystone"));
     }
 
     fn rename(&mut self, id: &str, name: &str) -> Result<(), String> {
         let Some(mut p) = self.store.profile(id).cloned() else {
             return Ok(());
         };
-        let saved = p.saved;
         p.name = name.to_owned();
-        for part in &mut p.parts {
+        if self.files {
+            self.store.write_source(&mut p)?;
             // The name is in the file too, for Windows' own color settings.
-            if self.monitor(&part.monitor_id).is_some() {
-                let old = part.clone();
-                self.make_file(name, part, is_kept(&part.file))?;
+            if !p.file.is_empty() {
+                let old = p.file.clone();
+                p.install(is_kept(&old))?;
                 self.trash.push(old);
             }
         }
         self.store.put(p);
-        if let Some(p) = self.store.profiles.iter_mut().find(|p| p.id == id) {
-            p.saved = saved;
-        }
         self.save_store();
         self.message = Some(format!("Renamed to {name}"));
         Ok(())
@@ -742,40 +755,29 @@ impl ColorPage {
     fn delete(&mut self, id: &str) {
         self.commit();
         self.forget_deleted();
-        let on: Vec<String> = self
-            .store
-            .active
-            .iter()
-            .filter(|(_, a)| *a == id)
-            .map(|(m, _)| m.clone())
-            .collect();
         let Some(i) = self.store.profiles.iter().position(|p| p.id == id) else {
             return;
         };
+        let used = self.store.active.values().any(|a| a == id);
         if let Some(p) = self.store.remove(id) {
-            for m in &on {
-                self.values.insert(m.clone(), Settings::default());
+            if used {
+                self.values
+                    .insert(p.monitor_id.clone(), Settings::default());
             }
             self.commit();
-            self.deleted = Some((p, i, on));
+            self.deleted = Some((p, i, used));
         }
         self.save_store();
     }
 
     fn undelete(&mut self) {
-        if let Some((p, i, on)) = self.deleted.take() {
-            let id = p.id.clone();
-            for part in p.parts.iter().filter(|p| on.contains(&p.monitor_id)) {
-                self.values.insert(part.monitor_id.clone(), part.sliders);
-                self.store
-                    .active
-                    .insert(part.monitor_id.clone(), id.clone());
+        if let Some((p, i, used)) = self.deleted.take() {
+            if used {
+                self.values.insert(p.monitor_id.clone(), p.sliders);
+                self.store.active.insert(p.monitor_id.clone(), p.id.clone());
             }
             let at = i.min(self.store.profiles.len());
             self.store.profiles.insert(at, p);
-            if !on.is_empty() {
-                self.store.editing = id;
-            }
             self.commit();
             self.save_store();
         }
@@ -783,9 +785,15 @@ impl ColorPage {
 
     fn forget_deleted(&mut self) {
         if let Some((p, ..)) = self.deleted.take() {
+            // Unless a new one has taken its place meanwhile.
+            let reused = self.store.profiles.iter().any(|o| o.source == p.source);
+            if self.files && !reused {
+                store::delete_source(&p.source);
+            }
             // What was saved to Windows is Windows' to keep.
-            let ours = p.parts.into_iter().filter(|p| !is_kept(&p.file));
-            self.trash.extend(ours);
+            if !is_kept(&p.file) {
+                self.trash.push(p.file);
+            }
         }
     }
 
@@ -798,7 +806,7 @@ impl ColorPage {
         if let Some(o) = self.outputs.take() {
             drop(o.patches);
             o.worker.finish(wishes);
-            self.trash.iter().for_each(store::delete_file);
+            self.trash.iter().for_each(|f| store::take_from_windows(f));
         }
     }
 
@@ -832,30 +840,25 @@ impl ColorPage {
     }
 
     fn import(&mut self, files: &[std::path::PathBuf]) -> Result<(), String> {
-        let (name, parts) = store::import(files, &self.monitors)?;
-        let name = self.store.free_name(&name);
-        let id = self.store.put(Profile {
-            name: name.clone(),
-            parts,
-            ..Default::default()
-        });
-        self.save_store();
-        self.use_profile(&id);
-        self.message = Some(format!("Imported {name}"));
+        let found = store::import(files, &self.monitors)?;
+        let mut names = Vec::new();
+        for mut p in found {
+            p.id = new_id();
+            p.saved = unix_now();
+            p.name = self.store.free_name(&p.monitor_id, &p.name);
+            names.push(format!("{} for {}", p.name, p.monitor));
+            let id = self.store.put(p);
+            self.use_profile(&id);
+        }
+        self.message = Some(format!("Imported {}", names.join(" and ")));
         Ok(())
     }
 
     fn export(&mut self, id: &str, dir: &std::path::Path) -> Result<(), String> {
-        let Some(p) = self.store.profile(id) else {
-            return Ok(());
-        };
-        for part in &p.parts {
-            let reported = monitors::reported_primaries(&part.model);
-            let data = store::profile_bytes(&p.name, part, reported.as_ref());
-            std::fs::write(dir.join(store::export_name(&p.name, &part.monitor)), data)
-                .map_err(|e| format!("Couldn't export: {e}"))?;
+        if let Some(p) = self.store.profile(id) {
+            let to = store::export(p, dir)?;
+            self.message = Some(format!("Exported to {}", to.display()));
         }
-        self.message = Some(format!("Exported {} to {}", p.name, dir.display()));
         Ok(())
     }
 
@@ -958,11 +961,11 @@ impl ColorPage {
                     if blocked {
                         ui.disable();
                     }
-                    self.draw_profile_row(ui);
                     self.draw_screen_row(ui);
                     ui.add(egui::Separator::default().spacing(3.0));
-                    self.draw_mode_row(ui);
                     self.draw_heads(ui);
+                    self.draw_profile_row(ui);
+                    self.draw_mode_row(ui);
                 });
         }
         egui::CentralPanel::default()
@@ -974,10 +977,10 @@ impl ColorPage {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_max_width(ui.available_width() - BAR);
                         if self.monitors.is_empty() {
                             muted(ui, "No monitor found.");
                         } else if self.guided.is_some() {
+                            ui.set_max_width(ui.available_width() - BAR);
                             self.draw_guide(ui);
                         } else {
                             self.draw_sliders(ui);
@@ -1071,125 +1074,140 @@ impl ColorPage {
         })
     }
 
+    /// Which profile each monitor uses, and saving it.
     fn draw_profile_row(&mut self, ui: &mut egui::Ui) {
-        let dirty = self.is_dirty();
-        let editing = self.store.profile(&self.store.editing).cloned();
-        ui.horizontal(|ui| {
-            // What is right of the list of profiles.
-            const REST: f32 = 316.0;
-            let width = (ui.available_width() - REST).clamp(100.0, 260.0);
-            let name = editing.as_ref().map_or("No profile", |p| &p.name);
-            let text = match dirty {
-                true => RichText::new(format!("{name} *")).color(theme::AMBER),
-                false => RichText::new(name),
-            };
-            let (mut pick, mut off) = (None, false);
-            let list = theme::dropdown(ui, "profile", text, (width, 260.0), |ui| {
-                off = ui
-                    .selectable_label(self.store.active.is_empty(), "No profile")
-                    .on_hover_text("Your monitors as they were before Keystone")
-                    .clicked();
-                for p in &self.store.profiles {
-                    let mut job = egui::text::LayoutJob::default();
-                    let font = egui::FontId::proportional;
-                    let plain = egui::TextFormat::simple(font(13.0), theme::TEXT_PRIMARY);
-                    job.append(&p.name, 0.0, plain);
-                    let more = format!("\n{} · {}", p.monitor_names(), ago(p.saved));
-                    let small = egui::TextFormat::simple(font(11.5), theme::TEXT_MUTED);
-                    job.append(&more, 0.0, small);
-                    let on = self.store.active.values().any(|a| *a == p.id);
-                    if ui.selectable_label(on, job).clicked() {
-                        pick = Some(p.id.clone());
+        let name = |_: &mut Self, ui: &mut egui::Ui| {
+            ui.label("Profile")
+                .on_hover_text("Each monitor has profiles of its own");
+        };
+        self.line(ui, 26.0, name, Self::draw_profile_cell);
+    }
+
+    fn draw_profile_cell(&mut self, ui: &mut egui::Ui, m: &Monitor) {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let changed = self.changed(&m.id);
+        let used = self.store.in_use(&m.id).cloned();
+        let name = used.as_ref().map_or("No profile", |p| &p.name);
+        let text = match changed {
+            true => RichText::new(format!("{name} *")).color(theme::AMBER),
+            false => RichText::new(name),
+        };
+        // Beside it are Save and the menu.
+        const REST: f32 = 86.0;
+        let size = ((ui.available_width() - REST).max(60.0), 220.0);
+        let (mut pick, mut off) = (None, false);
+        let list = ui
+            .push_id(&m.id, |ui| {
+                theme::dropdown(ui, "profile", text, size, |ui| {
+                    off = ui
+                        .selectable_label(used.is_none(), "No profile")
+                        .on_hover_text("As it was before Keystone")
+                        .clicked();
+                    for p in self.store.of(&m.id) {
+                        let mut job = egui::text::LayoutJob::default();
+                        let font = egui::FontId::proportional;
+                        let plain = egui::TextFormat::simple(font(13.0), theme::TEXT_PRIMARY);
+                        job.append(&p.name, 0.0, plain);
+                        let small = egui::TextFormat::simple(font(11.5), theme::TEXT_MUTED);
+                        job.append(&format!("\n{}", ago(p.saved)), 0.0, small);
+                        let on = used.as_ref().is_some_and(|u| u.id == p.id);
+                        if ui.selectable_label(on, job).clicked() {
+                            pick = Some(p.id.clone());
+                        }
                     }
+                })
+            })
+            .inner;
+        list.on_hover_text(match changed {
+            true => format!("{name}, with changes that aren't saved"),
+            false => name.to_owned(),
+        });
+        if off {
+            self.turn_off(&m.id);
+        }
+        if let Some(id) = pick {
+            self.use_profile(&id);
+        }
+        ui.add_enabled_ui(changed || used.is_none(), |ui| {
+            let b = match changed {
+                true => theme::primary_button(ui, "Save"),
+                false => ui.button("Save"),
+            };
+            if b.clicked() {
+                match used {
+                    Some(_) => {
+                        let saved = self.save(&m.id, None);
+                        self.report(saved);
+                    }
+                    None => self.dialog = Some(self.save_as_dialog(&m.id, false)),
                 }
-            });
-            list.on_hover_text(match dirty {
-                true => "Has changes that aren't saved",
-                false => "The profile in use",
-            });
-            if off {
-                self.turn_off();
             }
-            if let Some(id) = pick {
-                self.use_profile(&id);
-            }
-            if editing.is_some() {
-                ui.add_enabled_ui(dirty, |ui| {
-                    if theme::primary_button(ui, "Save").clicked() {
-                        self.message = self.save(None).err().or(self.message.take());
-                    }
-                });
-            }
-            let save_as = match editing {
-                Some(_) => ui.button("Save as"),
-                None => theme::primary_button(ui, "Save as"),
-            };
-            if save_as.clicked() {
-                self.dialog = Some(self.save_as_dialog(false));
-            }
-            ui.menu_button(theme::icon_text(glyph::MORE), |ui| {
-                self.profile_menu(ui, editing.as_ref());
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_enabled_ui(self.monitors.len() > 1, |ui| {
-                    let b = ui.button("Guided match");
-                    let b = b.on_hover_text("Answer a few questions, one color at a time");
-                    if b.on_disabled_hover_text("Needs two monitors").clicked() {
-                        self.commit();
-                        self.compare = false;
-                        self.guided = Some(Guided::Setup { reference: None });
-                    }
-                });
-            });
+        });
+        ui.menu_button(theme::icon_text(glyph::MORE), |ui| {
+            self.profile_menu(ui, m, used.as_ref());
         });
     }
 
-    fn profile_menu(&mut self, ui: &mut egui::Ui, editing: Option<&Profile>) {
+    fn profile_menu(&mut self, ui: &mut egui::Ui, m: &Monitor, used: Option<&Profile>) {
+        ui.spacing_mut().item_spacing.y = 2.0;
         let mut done = false;
         let mut item = |ui: &mut egui::Ui, text: &str| {
             let hit = ui.button(text).clicked();
             done |= hit;
             hit
         };
-        let in_windows = editing.is_some_and(kept);
-        if in_windows {
+        if item(ui, "Save as") {
+            self.dialog = Some(self.save_as_dialog(&m.id, false));
+        }
+        if used.is_some_and(|p| is_kept(&p.file)) {
             if item(ui, "Remove from Windows calibration") {
-                self.message = self.save(Some(false)).err().or(self.message.take());
+                let saved = self.save(&m.id, Some(false));
+                self.report(saved);
             }
         } else if item(ui, "Save to Windows calibration") {
-            match editing {
+            match used {
                 Some(_) => {
-                    self.message = self.save(Some(true)).err().or(self.message.take());
+                    let saved = self.save(&m.id, Some(true));
+                    self.report(saved);
                 }
                 None => {
                     self.store.to_windows = true;
-                    self.dialog = Some(self.save_as_dialog(false));
+                    self.dialog = Some(self.save_as_dialog(&m.id, false));
                 }
             }
         }
-        if item(ui, "Open Windows color settings") {
-            if let Err(e) = std::process::Command::new("colorcpl.exe").spawn() {
-                self.message = Some(format!("Couldn't open it: {e}"));
-            }
-        }
-        ui.separator();
-        if item(ui, "Import") {
-            self.ask = Some(Ask::Import);
-        }
-        if let Some(p) = editing {
-            if item(ui, "Export files") {
-                self.ask = Some(Ask::Export(p.id.clone()));
-            }
+        if let Some(p) = used {
             if item(ui, "Rename") {
                 self.dialog = Some(Dialog::Rename {
                     id: p.id.clone(),
                     name: p.name.clone(),
                 });
             }
-            if theme::danger_button(ui, "Delete").clicked() {
+            if item(ui, "Delete") {
                 self.delete(&p.id);
-                done = true;
             }
+        }
+        ui.separator();
+        if item(ui, "Import") {
+            self.ask = Some(Ask::Import);
+        }
+        if let Some(p) = used {
+            if item(ui, "Export") {
+                self.ask = Some(Ask::Export(p.id.clone()));
+            }
+            if item(ui, "Show the file") {
+                let shown = std::process::Command::new("explorer.exe")
+                    .raw_arg(format!(
+                        "/select,\"{}\"",
+                        p.path().display().to_string().replace('/', "\\")
+                    ))
+                    .spawn();
+                self.report(shown.map(|_| ()).map_err(|e| e.to_string()));
+            }
+        }
+        if item(ui, "Windows color settings") {
+            let shown = std::process::Command::new("colorcpl.exe").spawn();
+            self.report(shown.map(|_| ()).map_err(|e| e.to_string()));
         }
         if done {
             ui.close_menu();
@@ -1200,7 +1218,7 @@ impl ColorPage {
         ui.horizontal(|ui| {
             let name = |i: usize| self.screens[i].name.clone();
             let mut pick = self.screen;
-            const REST: f32 = 268.0;
+            const REST: f32 = 322.0;
             let width = (ui.available_width() - REST).clamp(100.0, 260.0);
             let text = pick.map_or("No test screen".into(), name);
             theme::dropdown(ui, "test screen", text, (width, 280.0), |ui| {
@@ -1226,6 +1244,15 @@ impl ColorPage {
                 self.ask = Some(Ask::Picture);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(self.monitors.len() > 1, |ui| {
+                    let b = ui.button("Guided match");
+                    let b = b.on_hover_text("Answer a few questions, one color at a time");
+                    if b.on_disabled_hover_text("Needs two monitors").clicked() {
+                        self.commit();
+                        self.compare = false;
+                        self.guided = Some(Guided::Setup);
+                    }
+                });
                 self.away_menu(ui);
                 let tip = "Shows your monitors without any correction, to compare";
                 if theme::chip(ui, "Before", self.compare)
@@ -1307,7 +1334,7 @@ impl ColorPage {
     ) {
         let list = self.chosen();
         let (rect, _) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), height),
+            Vec2::new(ui.available_width() - BAR, height),
             egui::Sense::hover(),
         );
         let part = |left: f32, width: f32| {
@@ -1324,41 +1351,47 @@ impl ColorPage {
         }
     }
 
-    /// The monitors' names over their columns.
+    /// The monitors' names over their columns. With more than two connected, each is a
+    /// list to choose from.
     fn draw_heads(&mut self, ui: &mut egui::Ui) {
-        ui.set_max_width(ui.available_width() - BAR);
-        let name = |page: &mut Self, ui: &mut egui::Ui| {
-            if page.monitors.len() > 1 {
-                ui.menu_button("Monitors", |ui| page.monitor_menu(ui))
-                    .response
-                    .on_hover_text("Choose which monitors to work on");
+        let more = self.monitors.len() > 2;
+        let name = |_: &mut Self, ui: &mut egui::Ui| {
+            if more {
+                ui.label("Monitor")
+                    .on_hover_text("Choose the two monitors to calibrate");
             }
         };
-        self.line(ui, 24.0, name, |page, ui, m| {
+        let mut column = 0;
+        self.line(ui, 26.0, name, |page, ui, m| {
             let layout = egui::Layout::right_to_left(egui::Align::Center);
             ui.with_layout(layout, |ui| {
                 page.reset_button(ui, m);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(theme::bold(&m.name, 13.0)).truncate());
+                    if more {
+                        page.monitor_list(ui, m, column);
+                    } else {
+                        ui.add(egui::Label::new(theme::bold(&m.name, 13.0)).truncate());
+                    }
                 });
             });
+            column += 1;
         });
     }
 
-    fn monitor_menu(&mut self, ui: &mut egui::Ui) {
-        for m in self.monitors.clone() {
-            let mut on = !self.store.hidden.contains(&m.id);
-            let last = on && self.chosen().len() == 1;
-            let changed = ui
-                .add_enabled_ui(!last, |ui| ui.checkbox(&mut on, &m.name).changed())
-                .inner;
-            if changed {
-                match on {
-                    false => self.store.hidden.push(m.id),
-                    true => self.store.hidden.retain(|h| *h != m.id),
+    fn monitor_list(&mut self, ui: &mut egui::Ui, m: &Monitor, column: usize) {
+        let mut pick = None;
+        let size = (ui.available_width(), 220.0);
+        ui.push_id(column, |ui| {
+            theme::dropdown(ui, "monitor", theme::bold(&m.name, 13.0), size, |ui| {
+                for other in &self.monitors {
+                    if ui.selectable_label(other.id == m.id, &other.name).clicked() {
+                        pick = Some(other.id.clone());
+                    }
                 }
-                self.save_store();
-            }
+            });
+        });
+        if let Some(id) = pick {
+            self.choose(column, &id);
         }
     }
 
@@ -1703,7 +1736,7 @@ impl ColorPage {
             return;
         };
         let mut next = match guided {
-            Guided::Setup { reference } => self.guide_setup(ui, reference),
+            Guided::Setup => self.guide_setup(ui),
             Guided::Running(g) => self.guide_step(ui, g),
             Guided::Halfway(g) => self.guide_halfway(ui, g),
             Guided::Done { guide, name } => self.guide_done(ui, guide, name),
@@ -1726,58 +1759,34 @@ impl ColorPage {
         Some(Guided::Running(g))
     }
 
-    fn guide_setup(&mut self, ui: &mut egui::Ui, picked: Option<String>) -> Option<Guided> {
+    fn guide_setup(&mut self, ui: &mut egui::Ui) -> Option<Guided> {
         title(
             ui,
             "Guided match",
             "Six quick tests with pure colors, then a few pictures if you like.",
         );
-        let mut reference = picked.clone();
-        let mut target = None;
-        ui.label(theme::bold(
-            match picked {
-                None => "Which monitor looks best to you?",
-                Some(_) => "Which one should change to match it?",
-            },
-            14.0,
-        ));
-        for m in &self.monitors {
-            if picked.as_ref() == Some(&m.id) {
-                continue;
-            }
+        ui.label(theme::bold("Which monitor looks best to you?", 14.0));
+        muted(ui, "It stays as it is. The other one is matched to it.");
+        let pair = self.chosen();
+        let mut picked = None;
+        for (i, m) in pair.iter().enumerate() {
             let b = egui::Button::new(theme::bold(&m.name, 13.0)).truncate();
             let width = ui.available_width().min(320.0);
             if ui.add_sized([width, 32.0], b).clicked() {
-                match &picked {
-                    None => reference = Some(m.id.clone()),
-                    Some(_) => target = Some(m.id.clone()),
-                }
-            }
-        }
-        // With two monitors there is nothing left to choose.
-        if self.monitors.len() == 2 {
-            if let Some(r) = &reference {
-                target = self
-                    .monitors
-                    .iter()
-                    .map(|m| &m.id)
-                    .find(|id| *id != r)
-                    .cloned();
+                picked = Some(i);
             }
         }
         ui.add_space(4.0);
         if ui.button("Cancel").clicked() {
             return None;
         }
-        match (reference, target) {
-            (Some(r), Some(t)) => {
-                self.store.reference = r.clone();
-                let start = self.value(&t);
-                self.guide_controls = self.control_values(&t);
-                self.start_step(Guide::new(r, t, start))
-            }
-            (reference, _) => Some(Guided::Setup { reference }),
-        }
+        let two = picked.and_then(|i| Some((pair.get(i)?, pair.get(1 - i)?)));
+        let Some((reference, target)) = two else {
+            return Some(Guided::Setup);
+        };
+        let start = self.value(&target.id);
+        self.guide_controls = self.control_values(&target.id);
+        self.start_step(Guide::new(reference.id.clone(), target.id.clone(), start))
     }
 
     fn undo_guide(&mut self, g: &Guide) {
@@ -1887,9 +1896,12 @@ impl ColorPage {
         let reported = self.monitor(&g.target).and_then(|m| m.reported);
         let best = g.result(&self.value(&g.target), reported.as_ref());
         self.values.insert(g.target.clone(), best);
-        let name = match self.store.profile(&self.store.editing) {
+        let name = match self.store.in_use(&g.target) {
             Some(p) => p.name.clone(),
-            None => self.suggested_name(),
+            None => {
+                let base = self.name_of(&g.target);
+                self.store.free_name(&g.target, &base)
+            }
         };
         Some(Guided::Done { guide: g, name })
     }
@@ -1900,7 +1912,8 @@ impl ColorPage {
         ui.label("Profile name");
         let width = ui.available_width().min(380.0);
         theme::text_field(ui, &mut name, "", width);
-        let taken = self.store.by_name(&name).map(|p| p.id.clone());
+        let taken = self.store.by_name(&g.target, &name);
+        let taken = taken.map(|p| p.id.clone());
         if taken.is_some() {
             muted(ui, "This replaces the profile with that name.");
         }
@@ -1915,7 +1928,8 @@ impl ColorPage {
             discard = ui.button("Undo the match").clicked();
         });
         if save {
-            return match self.save_profile(taken, name.trim(), self.store.to_windows) {
+            let keep = self.store.to_windows;
+            return match self.save_profile(&g.target, taken.as_deref(), name.trim(), keep) {
                 Ok(()) => None,
                 Err(e) => {
                     self.message = Some(e);
@@ -1942,17 +1956,35 @@ impl ColorPage {
         );
     }
 
-    fn suggested_name(&self) -> String {
-        let names: Vec<_> = self.chosen().into_iter().map(|m| m.name).collect();
-        self.store.free_name(&names.join(" + "))
+    fn save_as_dialog(&self, monitor: &str, closing: bool) -> Dialog {
+        let base = match self.store.in_use(monitor) {
+            Some(p) => p.name.clone(),
+            None => self.name_of(monitor),
+        };
+        Dialog::SaveAs {
+            monitor: monitor.to_owned(),
+            name: self.store.free_name(monitor, &base),
+            closing,
+        }
     }
 
-    fn save_as_dialog(&self, closing: bool) -> Dialog {
-        let name = match self.store.profile(&self.store.editing) {
-            Some(p) => self.store.free_name(&p.name),
-            None => self.suggested_name(),
-        };
-        Dialog::SaveAs { name, closing }
+    /// Saves what has changed, asking for the names of new profiles one by one, and then
+    /// closes the window.
+    fn save_and_close(&mut self) -> Option<Dialog> {
+        for m in self.monitors.clone() {
+            if !self.changed(&m.id) {
+                continue;
+            }
+            if self.store.in_use(&m.id).is_none() {
+                return Some(self.save_as_dialog(&m.id, true));
+            }
+            if let Err(e) = self.save(&m.id, None) {
+                self.message = Some(e);
+                return None;
+            }
+        }
+        self.close_now = true;
+        None
     }
 
     fn draw_dialogs(&mut self, ctx: &egui::Context) {
@@ -1974,7 +2006,11 @@ impl ColorPage {
             .show(ctx, |ui| {
                 ui.set_width(320.0);
                 next = match dialog {
-                    Dialog::SaveAs { name, closing } => self.save_as(ui, name, closing),
+                    Dialog::SaveAs {
+                        monitor,
+                        name,
+                        closing,
+                    } => self.save_as(ui, monitor, name, closing),
                     Dialog::Rename { id, name } => self.rename_dialog(ui, id, name),
                     Dialog::Closing => self.closing(ui),
                 };
@@ -1984,14 +2020,20 @@ impl ColorPage {
         }
     }
 
-    fn save_as(&mut self, ui: &mut egui::Ui, mut name: String, closing: bool) -> Option<Dialog> {
+    fn save_as(
+        &mut self,
+        ui: &mut egui::Ui,
+        monitor: String,
+        mut name: String,
+        closing: bool,
+    ) -> Option<Dialog> {
         ui.label("Name");
         let r = theme::text_field(ui, &mut name, "", 300.0);
         let mut save = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let names: Vec<_> = self.chosen().into_iter().map(|m| m.name).collect();
-        muted(ui, &format!("For {}", names.join(", ")));
+        muted(ui, &format!("For {}", self.name_of(&monitor)));
         self.windows_checkbox(ui);
-        let taken = self.store.by_name(&name).map(|p| p.id.clone());
+        let taken = self.store.by_name(&monitor, &name);
+        let taken = taken.map(|p| p.id.clone());
         if taken.is_some() {
             let text = "There is a profile with that name. Saving replaces it.";
             ui.label(RichText::new(text).size(12.0).color(theme::AMBER));
@@ -2006,21 +2048,27 @@ impl ColorPage {
             cancel = ui.button("Cancel").clicked();
         });
         if save && !name.trim().is_empty() {
-            match self.save_profile(taken, name.trim(), self.store.to_windows) {
-                Ok(()) => {
-                    self.close_now = closing;
-                    return None;
-                }
+            let keep = self.store.to_windows;
+            match self.save_profile(&monitor, taken.as_deref(), name.trim(), keep) {
+                Ok(()) if closing => return self.save_and_close(),
+                Ok(()) => return None,
                 Err(e) => self.message = Some(e),
             }
         }
-        (!cancel).then_some(Dialog::SaveAs { name, closing })
+        (!cancel).then_some(Dialog::SaveAs {
+            monitor,
+            name,
+            closing,
+        })
     }
 
     fn rename_dialog(&mut self, ui: &mut egui::Ui, id: String, mut name: String) -> Option<Dialog> {
         let r = theme::text_field(ui, &mut name, "", 300.0);
         let mut save = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let taken = self.store.by_name(&name).is_some_and(|p| p.id != id);
+        let on = self.store.profile(&id).map(|p| p.monitor_id.clone());
+        let on = on.unwrap_or_default();
+        let same = self.store.by_name(&on, &name);
+        let taken = same.is_some_and(|p| p.id != id);
         if taken {
             muted(ui, "Another profile has that name.");
         }
@@ -2051,19 +2099,7 @@ impl ColorPage {
         let mut next = Some(Dialog::Closing);
         ui.horizontal(|ui| {
             if theme::primary_button(ui, "Save").clicked() {
-                next = match self.store.profile(&self.store.editing) {
-                    None => Some(self.save_as_dialog(true)),
-                    Some(_) => match self.save(None) {
-                        Ok(()) => {
-                            self.close_now = true;
-                            None
-                        }
-                        Err(e) => {
-                            self.message = Some(e);
-                            None
-                        }
-                    },
-                };
+                next = self.save_and_close();
             }
             if ui.button("Close without saving").clicked() {
                 self.close_now = true;
@@ -2077,34 +2113,35 @@ impl ColorPage {
     }
 }
 
-/// Switches to a saved profile, or to none, without the calibration window. Takes a
-/// moment, so it belongs on a thread of its own.
-pub fn switch(profile: Option<&str>, cfg: &AppConfig) -> String {
+/// Switches one monitor to a saved profile, or to none, without the calibration window.
+/// Takes a moment, so it belongs on a thread of its own.
+pub fn switch(monitor: &str, profile: Option<&str>, cfg: &AppConfig) -> String {
     let monitors = monitors::connected(|id, own| cfg.get_display_label(id, own));
     let mut page = ColorPage::with(Store::load(), monitors);
     page.files = true;
     let mut before = HashMap::new();
     match profile {
         Some(id) => {
-            // The monitors' own controls to set with it.
-            let parts = page.store.profile(id).map(|p| p.parts.clone());
-            for part in parts.unwrap_or_default() {
-                let all = part.controls.iter();
+            // The monitor's own controls to set with it.
+            if let Some(p) = page.store.profile(id) {
+                let all = p.controls.iter();
                 let all = all.map(|(c, v)| (*c, Control { now: *v, max: *v }));
-                page.controls.insert(part.monitor_id, all.collect());
+                page.controls.insert(monitor.to_owned(), all.collect());
             }
             page.use_profile(id);
         }
         None => {
-            for m in &page.monitors {
+            if let Some(m) = page.monitor(monitor) {
                 before.insert(m.id.clone(), page.saved_look(m));
             }
-            page.turn_off();
+            page.turn_off(monitor);
         }
     }
     let message = page.message.take().unwrap_or_default();
-    let worker = Worker::start_from(before, || {});
-    let failed = worker.finish(page.wishes(ColorPage::saved_look));
+    let mut wishes = page.wishes(ColorPage::saved_look);
+    wishes.retain(|w| w.monitor.id == monitor);
+    let failed = Worker::start_from(before, || {}).finish(wishes);
+    page.trash.iter().for_each(|f| store::take_from_windows(f));
     failed.unwrap_or(message)
 }
 
@@ -2156,11 +2193,6 @@ fn title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
 
 fn icon(ui: &mut egui::Ui, g: &str, tip: &str) -> egui::Response {
     theme::sized_icon_button(ui, g, tip, 24.0)
-}
-
-/// Whether the profile was saved to Windows as well.
-fn kept(p: &Profile) -> bool {
-    p.parts.iter().any(|p| is_kept(&p.file))
 }
 
 fn muted(ui: &mut egui::Ui, text: &str) {
@@ -2447,7 +2479,7 @@ mod tests {
     #[test]
     fn nothing_is_cut_off_in_the_window() {
         for n in 0..=4 {
-            for size in sizes(n) {
+            for size in sizes(n.min(2)) {
                 for tab in [None, Some(0), Some(1), Some(2), Some(3)] {
                     let mut p = page(n);
                     p.store.advanced = tab.is_some();
@@ -2464,7 +2496,7 @@ mod tests {
                     p.screen = Some(12);
                     p.locked.insert(("id0".into(), monitors::RED));
                     p.store.originals.insert("id0".into(), [(16, 40)].into());
-                    p.save_profile(None, "Evening with a rather long name", false)
+                    p.save_profile("id0", None, "Evening with a rather long name", false)
                         .unwrap();
                     p.values.get_mut("id0").unwrap().set(0, 90.0);
                     let mut s = Screenless::new(size);
@@ -2479,13 +2511,13 @@ mod tests {
     #[test]
     fn the_notes_are_never_cut_off() {
         for n in 1..=4 {
-            for [width, _] in sizes(n) {
+            for [width, _] in sizes(n.min(2)) {
                 let mut p = page(n);
                 p.values.get_mut("id0").unwrap().set(0, 90.0);
                 p.values.get_mut("id0").unwrap().set(engine::WHITES, 40.0);
                 p.strength.insert("id0".into(), 0.55);
-                p.save_profile(None, "Evening", false).unwrap();
-                p.delete(&p.store.editing.clone());
+                p.save_profile("id0", None, "Evening", false).unwrap();
+                p.delete(&p.store.profiles[0].id.clone());
                 p.message = Some("Something rather long happened here. ".repeat(4));
                 check("notes", [width, HEIGHT + 200.0], &mut p);
             }
@@ -2496,7 +2528,7 @@ mod tests {
     fn nothing_is_cut_off_in_the_guide() {
         for size in sizes(2) {
             let mut p = page(3);
-            p.guided = Some(Guided::Setup { reference: None });
+            p.guided = Some(Guided::Setup);
             check("guide setup", size, &mut p);
             let guide = || Guide::new("id1".into(), "id0".into(), Settings::default());
             for (step, s) in STEPS.iter().enumerate() {
@@ -2521,7 +2553,7 @@ mod tests {
         let mut p = page(4);
         for n in 0..3 {
             p.dialog = Some(match n {
-                0 => p.save_as_dialog(false),
+                0 => p.save_as_dialog("id2", false),
                 1 => Dialog::Closing,
                 _ => Dialog::Rename {
                     id: String::new(),
@@ -2532,7 +2564,7 @@ mod tests {
             s.settle(&mut p);
             let inside = |t: &&(String, Rect, Rect, bool)| {
                 let w = Rect::from_min_size(Pos2::ZERO, s.size).shrink(4.0);
-                !w.contains_rect(t.1) && !t.3 && !t.0.contains(" + ")
+                !w.contains_rect(t.1) && !t.3
             };
             let title = s.find(["Save color profile", "Save your colors?", "Rename profile"][n]);
             assert!(title.y > 4.0);
@@ -2585,52 +2617,103 @@ mod tests {
     }
 
     #[test]
-    fn save_as_makes_a_new_profile_with_the_monitor_names() {
+    fn each_monitor_saves_profiles_of_its_own() {
         let mut p = page(2);
-        p.values.get_mut("id0").unwrap().set(engine::CONTRAST, 90.0);
-        assert!(p.is_dirty());
-        let mut s = Screenless::new([1000.0, 1200.0]);
+        for id in ["id0", "id1"] {
+            p.values.get_mut(id).unwrap().set(engine::CONTRAST, 90.0);
+        }
+        let mut s = Screenless::new([MIN_WIDTH, HEIGHT]);
         s.settle(&mut p);
-        s.press(&mut p, "Save as");
+        // The Save of the right column, which is drawn last.
+        s.press(&mut p, "Save");
+        s.find("For BenQ EW270Q");
         s.press(&mut p, "Save");
         assert_eq!(p.store.profiles.len(), 1);
-        assert_eq!(p.store.profiles[0].name, "MSI MP275 + BenQ EW270Q");
-        assert_eq!(
-            p.store.profiles[0].monitor_names(),
-            "MSI MP275, BenQ EW270Q"
-        );
-        assert!(!p.is_dirty() && p.dialog.is_none());
+        let first = p.store.profiles[0].clone();
+        assert_eq!(first.name, "BenQ EW270Q");
+        assert_eq!(first.monitor_id, "id1");
+        assert!(!p.changed("id1") && p.changed("id0") && p.is_dirty());
 
-        p.values.get_mut("id0").unwrap().set(engine::CONTRAST, 80.0);
+        p.values.get_mut("id1").unwrap().set(engine::CONTRAST, 80.0);
         s.settle(&mut p);
+        s.press(&mut p, glyph::MORE);
         s.press(&mut p, "Save as");
         s.press(&mut p, "Save");
-        assert_eq!(p.store.profiles.len(), 2, "the first one was overwritten");
-        let kept = |i: usize| p.store.profiles[i].parts[0].sliders[engine::CONTRAST];
+        assert_eq!(
+            p.store.of("id1").count(),
+            2,
+            "the first one was overwritten"
+        );
+        let kept = |i: usize| p.store.profiles[i].sliders[engine::CONTRAST];
         assert_eq!((kept(0), kept(1)), (90.0, 80.0));
         assert_ne!(p.store.profiles[0].name, p.store.profiles[1].name);
 
-        p.values.get_mut("id0").unwrap().set(engine::CONTRAST, 70.0);
+        // Over the one in use.
+        p.values.get_mut("id1").unwrap().set(engine::CONTRAST, 70.0);
         s.settle(&mut p);
         s.press(&mut p, "Save");
-        assert_eq!(p.store.profiles.len(), 2);
-        assert_eq!(contrast(&p), 70.0);
-        assert!(!p.is_dirty());
+        assert!(p.dialog.is_none());
+        assert_eq!(p.store.of("id1").count(), 2);
+        assert_eq!(p.store.profiles[1].sliders[engine::CONTRAST], 70.0);
+        assert_eq!(p.store.of("id0").count(), 0, "the other monitor was saved");
+    }
+
+    #[test]
+    fn closing_saves_every_changed_monitor() {
+        let mut p = page(3);
+        p.save_profile("id0", None, "Day", false).unwrap();
+        for id in ["id0", "id1", "id2"] {
+            p.values.get_mut(id).unwrap().set(engine::CONTRAST, 90.0);
+        }
+        p.ask_before_closing();
+        let mut s = Screenless::new([MIN_WIDTH, HEIGHT]);
+        s.settle(&mut p);
+        s.press(&mut p, "Save");
+        s.find("For BenQ EW270Q");
+        s.press(&mut p, "Save");
+        assert!(!p.close_now, "one is still not saved");
+        s.press(&mut p, "Save");
+        assert!(p.close_now && !p.is_dirty());
+        assert_eq!(p.store.profiles.len(), 3);
+    }
+
+    #[test]
+    fn two_of_the_monitors_are_calibrated_at_a_time() {
+        let ids = |p: &ColorPage| -> Vec<String> { p.chosen().into_iter().map(|m| m.id).collect() };
+        let mut p = page(4);
+        assert_eq!(ids(&p), ["id0", "id1"]);
+        let mut s = Screenless::new([1200.0, HEIGHT]);
+        s.settle(&mut p);
+        s.press(&mut p, "BenQ EW270Q");
+        s.press(&mut p, "LG");
+        assert_eq!(ids(&p), ["id0", "id3"]);
+        p.choose(0, "id3");
+        assert_eq!(ids(&p), ["id3", "id0"], "they change places");
+        // One that is no longer connected makes way.
+        p.monitors.remove(3);
+        assert_eq!(ids(&p), ["id0", "id1"]);
+        p.store.pair = vec!["id2".into(), "id0".into()];
+        assert_eq!(ids(&p), ["id2", "id0"]);
+        // Two are simply both there.
+        p.monitors.remove(1);
+        assert_eq!(ids(&p), ["id0", "id2"]);
     }
 
     #[test]
     fn a_profile_is_picked_from_the_list_and_saved_to_windows() {
         let mut p = page(2);
         p.values.get_mut("id0").unwrap().set(engine::CONTRAST, 90.0);
-        p.save_profile(None, "Day", false).unwrap();
-        p.turn_off();
-        for [width, _] in sizes(2) {
-            p.turn_off();
+        p.save_profile("id0", None, "Day", false).unwrap();
+        p.save_profile("id1", None, "Other", false).unwrap();
+        for width in [MIN_WIDTH, window_size(2).x] {
+            p.turn_off("id0");
             let mut s = Screenless::new([width, HEIGHT]);
             s.settle(&mut p);
             s.press(&mut p, "No profile");
             let at = s.texts().into_iter().find(|t| t.0.starts_with("Day\n"));
             let at = at.expect("the list didn't open").1.center();
+            let others = s.texts().iter().any(|t| t.0.starts_with("Other\n"));
+            assert!(!others, "it lists another monitor's profile");
             s.click(&mut p, at);
             s.settle(&mut p);
             assert_eq!(contrast(&p), 90.0);
@@ -2638,40 +2721,40 @@ mod tests {
         let mut s = Screenless::new([MIN_WIDTH, HEIGHT]);
         s.settle(&mut p);
         s.press(&mut p, glyph::MORE);
+        s.find("Windows color settings");
         let bad = s.problems(&[]);
         assert!(!bad.iter().any(|b| b.contains("scrolling")), "{bad:?}");
-        p.files = false;
         s.press(&mut p, "Save to Windows calibration");
         let note = p.shown.clone().unwrap().0;
         assert!(note.contains("Windows' color settings"), "{note}");
-        // Hiding, and the choice of monitors.
         s.press(&mut p, "Hide");
         s.find("Until I move the mouse");
-        s.press(&mut p, "Monitors");
-        s.press(&mut p, "BenQ EW270Q");
-        assert_eq!(p.chosen().len(), 1);
     }
 
     #[test]
     fn profiles_can_be_used_renamed_deleted_and_brought_back() {
         let mut p = page(2);
         p.values.get_mut("id0").unwrap().set(engine::CONTRAST, 90.0);
-        p.save_profile(None, "A", false).unwrap();
+        p.save_profile("id0", None, "A", false).unwrap();
         p.values.get_mut("id0").unwrap().set(engine::CONTRAST, 80.0);
-        p.save_profile(None, "B", false).unwrap();
+        p.save_profile("id0", None, "B", false).unwrap();
+        p.values.get_mut("id1").unwrap().set(engine::CONTRAST, 60.0);
+        p.save_profile("id1", None, "A", false).unwrap();
         let ids: Vec<_> = p.store.profiles.iter().map(|p| p.id.clone()).collect();
         p.use_profile(&ids[0]);
         assert_eq!(contrast(&p), 90.0);
         p.rename(&ids[0], "Day").unwrap();
-        assert!(p.store.by_name("Day").is_some());
+        assert!(p.store.by_name("id0", "Day").is_some());
+        assert!(p.store.by_name("id1", "A").is_some());
         p.delete(&ids[0]);
-        assert!(p.value("id0").is_neutral() && p.store.active.is_empty());
+        assert!(p.value("id0").is_neutral() && p.store.in_use("id0").is_none());
         p.undelete();
-        assert_eq!((contrast(&p), p.store.profiles.len()), (90.0, 2));
+        assert_eq!((contrast(&p), p.store.profiles.len()), (90.0, 3));
         assert_eq!(p.store.profiles[0].id, ids[0]);
-        p.turn_off();
+        p.turn_off("id0");
         assert!(p.value("id0").is_neutral() && !p.is_dirty());
-        assert_eq!(p.store.profiles.len(), 2);
+        assert_eq!(p.value("id1")[engine::CONTRAST], 60.0, "the other one");
+        assert!(p.store.in_use("id1").is_some());
     }
 
     #[test]
@@ -2695,7 +2778,7 @@ mod tests {
     fn the_guide_goes_from_start_to_a_saved_profile() {
         let mut p = page(2);
         let mut s = Screenless::new([560.0, 900.0]);
-        p.guided = Some(Guided::Setup { reference: None });
+        p.guided = Some(Guided::Setup);
         s.settle(&mut p);
         s.press(&mut p, "BenQ EW270Q");
         for step in &STEPS[..PURE_STEPS] {
@@ -2719,7 +2802,7 @@ mod tests {
         );
         s.press(&mut p, "Save");
         assert!(p.guided.is_none() && p.store.profiles.len() == 1);
-        assert!(p.store.profiles[0].parts[0].sliders.same(&before));
+        assert!(p.store.profiles[0].sliders.same(&before));
     }
 
     #[test]
@@ -2753,15 +2836,21 @@ mod tests {
         p.values.get_mut("id0").unwrap().set(engine::CONTRAST, 90.0);
         assert!(matches!(p.look(&m), Look::Live(_)));
         assert_eq!(p.saved_look(&m), Look::Previous(None));
-        p.save_profile(None, "A", false).unwrap();
-        p.store.profiles[0].parts[0].file = "Keystone A.icc".into();
-        assert_eq!(p.look(&m), Look::Profile("Keystone A.icc".into()));
+        p.save_profile("id0", None, "A", false).unwrap();
+        p.store.profiles[0].file = "Keystone A.icc".into();
+        assert_eq!(
+            p.look(&m),
+            Look::Profile("Keystone A.icc".into(), Store::folder())
+        );
         p.compare = true;
         assert_eq!(p.look(&m), Look::Plain);
         p.compare = false;
         p.values.get_mut("id0").unwrap().set(engine::CONTRAST, 95.0);
         assert!(matches!(p.look(&m), Look::Live(_)));
-        assert_eq!(p.saved_look(&m), Look::Profile("Keystone A.icc".into()));
+        assert_eq!(
+            p.saved_look(&m),
+            Look::Profile("Keystone A.icc".into(), Store::folder())
+        );
     }
 
     #[test]
