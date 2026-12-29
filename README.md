@@ -13,8 +13,8 @@ A small Windows 11 tray app for sticky notes, a Hyper Key, keep-awake, app short
 - **Hyper Key**: hold Caps Lock for any mix of Ctrl, Alt, Shift and Win. A quick tap can still be Caps Lock, Escape or nothing. It can pause in fullscreen or in chosen apps.
 - **Keep Awake**: always, or for 30 minutes to 4 hours, with or without the screen.
 - **Apps**: shortcuts, including Hyper + key, that open or switch to programs, folders and links.
-- **Displays**: save monitor layouts, switch between them, and apply one when Keystone starts.
-- **Color**: make your monitors look alike. A guided match starts with pure white, black, gray, red, green and blue on every screen, and can check a few pictures after that. Or use the sliders side by side, with more under **Advanced**: tones, red, green and blue for white and grays, and eight single colors. There are test screens, your own pictures, and a button that hides Keystone for a clear look. Looks are saved as named profiles that Windows uses everywhere, and can be exported as `.icc` files.
+- **Monitors**: save monitor layouts, switch between them, and apply one when Keystone starts.
+- **Color**: make your monitors look alike. **Calibrate colors** on the Monitors page opens a small window that stays on top and leaves the screens in view. A guided match starts with pure white, black, gray, red, green and blue on every screen, and can check a few pictures after that. Or use the sliders side by side, with more under **Advanced**: tones, red, green and blue for white and grays, and eight single colors. There are test screens, your own pictures, and a button that hides Keystone for a clear look. Looks are saved as named profiles that Windows uses everywhere, can also be saved to Windows' own color settings to stay there, and can be exported as `.icc` files.
 - **Command line**: `--preset "Name"`, `--cycle`, `--toggle`, `--on`, `--off`, `--list`, `--list-presets`, `--launch "App"`, `--new-note`, `--awake-for MINUTES`, `--awake-on/off/toggle`, `--hyper-on/off/toggle`.
 
 ## Install

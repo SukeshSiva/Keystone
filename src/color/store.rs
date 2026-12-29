@@ -46,6 +46,8 @@ impl Profile {
 #[serde(default)]
 pub struct Store {
     pub advanced: bool,
+    /// Whether new profiles are also saved to Windows.
+    pub to_windows: bool,
     /// Monitors left out of the page.
     pub hidden: Vec<String>,
     /// The monitor the others are matched to.
@@ -88,6 +90,11 @@ impl Store {
             ));
             Self::default()
         })
+    }
+
+    /// When the file last changed, to notice what another window saved.
+    pub fn saved_at() -> Option<std::time::SystemTime> {
+        std::fs::metadata(Self::path()).ok()?.modified().ok()
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -164,9 +171,9 @@ impl Store {
         Some(self.profiles.remove(i))
     }
 
-    /// Remembers whatever profile is there now, unless it is one of ours.
+    /// Remembers whatever profile is there now, unless Keystone made it.
     pub fn note_previous(&mut self, monitor_id: &str, now: Option<String>) {
-        if let Some(name) = now.filter(|n| !is_ours(n)) {
+        if let Some(name) = now.filter(|n| !is_ours(n) && !is_kept(n)) {
             self.previous.insert(monitor_id.to_owned(), name);
         }
     }
@@ -174,6 +181,12 @@ impl Store {
 
 pub fn is_ours(file: &str) -> bool {
     file.starts_with("Keystone ")
+}
+
+/// Whether Keystone saved this file to Windows for good. It stays in Windows' color
+/// settings when another look is used or its profile is deleted here.
+pub fn is_kept(file: &str) -> bool {
+    !is_ours(file) && file.contains(" (Keystone ") && file.ends_with(").icc")
 }
 
 fn file_safe(s: &str) -> String {
@@ -195,16 +208,21 @@ pub fn export_name(profile: &str, monitor: &str) -> String {
 }
 
 /// Writes the profile file of one part, ready for Windows, and notes its name in it.
-pub fn write_file(profile: &str, part: &mut Part, m: &Monitor) -> Result<PathBuf, String> {
+/// `keep` gives it a name that stands on its own in Windows' color settings.
+pub fn write_file(
+    profile: &str,
+    part: &mut Part,
+    m: &Monitor,
+    keep: bool,
+) -> Result<PathBuf, String> {
     let icc = profile_bytes(profile, part, m.reported.as_ref());
     let folder = Store::folder();
     // Windows caches profiles by file name, so every save gets a new one.
-    let name = format!(
-        "Keystone {} {} {}.icc",
-        file_safe(&part.monitor),
-        file_safe(profile),
-        new_id()
-    );
+    let (monitor, profile) = (file_safe(&part.monitor), file_safe(profile));
+    let name = match keep {
+        true => format!("{monitor} - {profile} (Keystone {}).icc", new_id()),
+        false => format!("Keystone {monitor} {profile} {}.icc", new_id()),
+    };
     let path = folder.join(&name);
     std::fs::create_dir_all(&folder)
         .and_then(|_| std::fs::write(&path, icc))
@@ -224,7 +242,7 @@ pub fn profile_bytes(profile: &str, part: &Part, reported: Option<&[f64; 8]>) ->
 }
 
 pub fn delete_file(part: &Part) {
-    if is_ours(&part.file) {
+    if is_ours(&part.file) || is_kept(&part.file) {
         monitors::uninstall_profile(&part.file);
         let _ = std::fs::remove_file(Store::folder().join(&part.file));
     }
@@ -366,10 +384,19 @@ mod tests {
     fn only_profiles_from_elsewhere_are_put_back() {
         let mut s = Store::default();
         s.note_previous("1", Some("Keystone x.icc".into()));
+        s.note_previous("1", Some("MSI - Day (Keystone 1a).icc".into()));
         s.note_previous("1", None);
         assert!(s.previous.is_empty());
         s.note_previous("1", Some("MP275.icm".into()));
         assert_eq!(s.previous["1"], "MP275.icm");
+    }
+
+    #[test]
+    fn files_kept_in_windows_are_told_apart() {
+        assert!(is_kept("MSI MP275 - Day (Keystone 18a2f).icc"));
+        assert!(!is_kept("Keystone MSI MP275 Day 18a2f.icc"));
+        assert!(!is_kept("Keystone Dell (Keystone 1).icc"));
+        assert!(!is_kept(&export_name("Day", "MSI MP275")));
     }
 
     #[test]

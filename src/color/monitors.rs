@@ -280,6 +280,20 @@ pub fn use_profile(m: &Monitor, name: &str) -> Result<(), String> {
     let hr = unsafe {
         ColorProfileAddDisplayAssociation(USER, wide(name).as_ptr(), m.luid(), m.source, 1, 0)
     };
+    if hr == 0 && current_profile(m).as_deref() == Some(name) {
+        return Ok(());
+    }
+    // Adding one that is on the monitor's list already doesn't switch to it.
+    let hr = unsafe {
+        ColorProfileSetDisplayDefaultAssociation(
+            USER,
+            wide(name).as_ptr(),
+            CPT_ICC,
+            CPST_STANDARD_DISPLAY_COLOR_MODE,
+            m.luid(),
+            m.source,
+        )
+    };
     if hr == 0 {
         return Ok(());
     }

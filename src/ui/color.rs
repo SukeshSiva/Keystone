@@ -1,4 +1,5 @@
-//! The Color page: sliders for each monitor, test screens and saved profiles.
+//! The color calibration window: a row of sliders per setting with a column for each
+//! monitor, test screens and saved profiles.
 
 use super::slider::{self, Slider};
 use super::theme::{self, glyph};
@@ -7,12 +8,12 @@ use crate::color::guide::{Guide, Knob, PURE_STEPS, STEPS};
 use crate::color::monitors::{self, Control, Monitor};
 use crate::color::patch::{self, Patches};
 use crate::color::screens::{self, Screen};
-use crate::color::store::{self, Part, Profile, Store};
+use crate::color::store::{self, is_kept, Part, Profile, Store};
 use crate::color::worker::{self, Look, Wish, Worker};
 use crate::config::{unix_now, AppConfig};
 use crate::ipc;
 use eframe::egui::{self, Color32, Margin, RichText, Vec2};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -66,6 +67,34 @@ enum Ask {
     Export(String),
 }
 
+/// What a row of sliders sets.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum What {
+    Knob(Knob),
+    /// One of the monitor's own controls.
+    Control(u8),
+}
+
+/// The groups of sliders in the advanced mode.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tab {
+    Monitor,
+    Tones,
+    Tints,
+    Colors,
+}
+
+const TABS: [(Tab, &str, &str); 4] = [
+    (Tab::Monitor, "Hardware", "The monitor's own controls"),
+    (Tab::Tones, "Tones", "How dark and light parts look"),
+    (
+        Tab::Tints,
+        "White & gray",
+        "Red, green and blue in whites and grays",
+    ),
+    (Tab::Colors, "Colors", "Color strength and single colors"),
+];
+
 #[derive(Clone, Copy)]
 pub enum Away {
     Seconds(u64),
@@ -86,6 +115,8 @@ pub struct ColorPage {
     screens: Vec<Screen>,
     screen: Option<usize>,
     outputs: Option<Outputs>,
+    /// Whether files are written. Not in tests.
+    files: bool,
 
     undo: Vec<Values>,
     redo: Vec<Values>,
@@ -102,14 +133,91 @@ pub struct ColorPage {
     /// Profile files that Windows may still be using.
     trash: Vec<Part>,
     message: Option<String>,
+    /// The message at the bottom, and since when.
+    shown: Option<(String, Instant)>,
+    tab: Tab,
     away: Arc<AtomicBool>,
-    on_top: bool,
-    /// The size to go back to after the guide, and whether that was maximized.
-    small: Option<(Vec2, bool)>,
+    /// For how many monitors the window was made wide enough.
+    fitted: usize,
     close_now: bool,
 }
 
-const GUIDE_SIZE: Vec2 = Vec2::new(560.0, 500.0);
+/// Around everything in the window.
+const EDGE: i8 = 10;
+/// The names of the sliders.
+const LABEL: f32 = 88.0;
+const GAP: f32 = 10.0;
+/// Keeps the scroll bar off the sliders.
+const BAR: f32 = 6.0;
+const HEIGHT: f32 = 412.0;
+
+/// The size the window opens with. More monitors need more columns.
+pub fn window_size(monitors: usize) -> Vec2 {
+    let columns = monitors as f32 * (190.0 + GAP);
+    Vec2::new(
+        (LABEL + BAR + 2.0 * EDGE as f32 + columns).max(MIN_WIDTH),
+        HEIGHT,
+    )
+}
+
+const MIN_WIDTH: f32 = 470.0;
+
+pub fn min_window_size(monitors: usize) -> Vec2 {
+    let columns = monitors as f32 * (150.0 + GAP);
+    Vec2::new(
+        (LABEL + BAR + 2.0 * EDGE as f32 + columns).max(MIN_WIDTH),
+        300.0,
+    )
+}
+
+/// What the basic mode shows, with what each slider does.
+const BASIC: [(What, &str, &str); 9] = [
+    (
+        What::Control(monitors::BACKLIGHT),
+        "Brightness",
+        "The monitor's own light",
+    ),
+    (
+        What::Knob(Knob::Slider(engine::CONTRAST)),
+        "Contrast",
+        "Flatter or punchier",
+    ),
+    (
+        What::Knob(Knob::Slider(engine::MIDTONES)),
+        "Midtones",
+        "Darker or lighter grays",
+    ),
+    (
+        What::Knob(Knob::Slider(engine::SHADOWS)),
+        "Shadows",
+        "Darker or lighter darks",
+    ),
+    (
+        What::Knob(Knob::Warmth(engine::WHITE_RGB)),
+        "White warmth",
+        "Bluer or more orange",
+    ),
+    (
+        What::Knob(Knob::Green(engine::WHITE_RGB)),
+        "White tint",
+        "Pinker or greener",
+    ),
+    (
+        What::Knob(Knob::Warmth(engine::GRAY_RGB)),
+        "Gray warmth",
+        "Bluer or more orange",
+    ),
+    (
+        What::Knob(Knob::Green(engine::GRAY_RGB)),
+        "Gray tint",
+        "Pinker or greener",
+    ),
+    (
+        What::Knob(Knob::Slider(engine::SATURATION)),
+        "Color strength",
+        "Paler or stronger",
+    ),
+];
 
 impl ColorPage {
     pub fn new(ctx: &egui::Context, cfg: &AppConfig) -> Self {
@@ -119,6 +227,7 @@ impl ColorPage {
             let ctx = ctx.clone();
             move || ctx.request_repaint()
         };
+        page.files = true;
         page.outputs = Some(Outputs {
             worker: Worker::start(wake(ctx)),
             patches: Patches::start(wake(ctx)),
@@ -142,6 +251,7 @@ impl ColorPage {
             screens: screens::all(),
             screen: None,
             outputs: None,
+            files: false,
             undo: Vec::new(),
             redo: Vec::new(),
             last: Values::new(),
@@ -153,9 +263,10 @@ impl ColorPage {
             deleted: None,
             trash: Vec::new(),
             message: None,
+            shown: None,
+            tab: Tab::Tones,
             away: Arc::default(),
-            on_top: false,
-            small: None,
+            fitted: 0,
             close_now: false,
         };
         page.load_values();
@@ -208,10 +319,6 @@ impl ColorPage {
         })
     }
 
-    pub fn take_message(&mut self) -> Option<String> {
-        self.message.take()
-    }
-
     pub fn close_now(&self) -> bool {
         self.close_now
     }
@@ -219,16 +326,6 @@ impl ColorPage {
     pub fn ask_before_closing(&mut self) {
         self.guided = None;
         self.dialog = Some(Dialog::Closing);
-    }
-
-    /// Whether the guide has the whole window to itself.
-    pub fn is_guiding(&self) -> bool {
-        self.guided.is_some()
-    }
-
-    /// Whether the window has the guide's size, not one the user picked.
-    pub fn is_small(&self) -> bool {
-        self.small.is_some()
     }
 
     // ---- what the screens should show ----
@@ -330,7 +427,7 @@ impl ColorPage {
         }
     }
 
-    // ---- every frame, whichever page is open ----
+    // ---- every frame ----
 
     pub fn tick(&mut self, ctx: &egui::Context, cfg: &AppConfig) {
         while let Some(e) = self
@@ -414,6 +511,7 @@ impl ColorPage {
         } else {
             self.band = engine::nearest_band(h);
             self.store.advanced = true;
+            self.tab = Tab::Colors;
             format!("Picked {}", BANDS[self.band].to_lowercase())
         });
     }
@@ -428,38 +526,18 @@ impl ColorPage {
         self.screen = Some(next.rem_euclid(n) as usize);
     }
 
-    /// The test screens stay under this window, and the guide gets a small one that
-    /// leaves the colors in view.
+    /// Makes room for a column per monitor, whenever their number changes.
     fn fit_window(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().minimized) == Some(true) {
             self.screen = None; // Nothing would be left to close them with.
         }
-        let on_top = self.screen.is_some();
-        if on_top != self.on_top {
-            self.on_top = on_top;
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(match on_top {
-                true => egui::WindowLevel::AlwaysOnTop,
-                false => egui::WindowLevel::Normal,
-            }));
-        }
-        let small = matches!(self.guided, Some(Guided::Running(_)));
-        if small != self.small.is_some() {
-            use egui::ViewportCommand::{InnerSize, Maximized, MinInnerSize};
-            if small {
-                self.small = Some(ctx.input(|i| {
-                    let big = i.viewport().maximized == Some(true);
-                    (i.screen_rect().size(), big)
-                }));
-                ctx.send_viewport_cmd(Maximized(false));
-                ctx.send_viewport_cmd(MinInnerSize(Vec2::new(420.0, 360.0)));
-                ctx.send_viewport_cmd(InnerSize(GUIDE_SIZE));
-            } else if let Some((size, maximized)) = self.small.take() {
-                ctx.send_viewport_cmd(MinInnerSize(super::MIN_SIZE.into()));
-                match maximized {
-                    true => ctx.send_viewport_cmd(Maximized(true)),
-                    false => ctx.send_viewport_cmd(InnerSize(size)),
-                }
-            }
+        let n = self.chosen().len();
+        if n != self.fitted {
+            self.fitted = n;
+            use egui::ViewportCommand::{InnerSize, MinInnerSize};
+            let height = ctx.screen_rect().height().max(HEIGHT);
+            ctx.send_viewport_cmd(MinInnerSize(min_window_size(n)));
+            ctx.send_viewport_cmd(InnerSize(Vec2::new(window_size(n).x, height)));
         }
     }
 
@@ -514,25 +592,25 @@ impl ColorPage {
 
     fn save_store(&mut self) {
         self.store.draft = self.values.clone();
-        if self.outputs.is_some() {
+        if self.files {
             if let Err(e) = self.store.save() {
                 self.message = Some(e);
             }
         }
     }
 
-    /// Writes a part's file and hands it to Windows.
-    fn make_file(&self, profile: &str, part: &mut Part) -> Result<(), String> {
-        let (Some(m), true) = (self.monitor(&part.monitor_id), self.outputs.is_some()) else {
+    /// Writes a part's file and hands it to Windows, for good with `keep`.
+    fn make_file(&self, profile: &str, part: &mut Part, keep: bool) -> Result<(), String> {
+        let (Some(m), true) = (self.monitor(&part.monitor_id), self.files) else {
             return Ok(());
         };
-        let path = store::write_file(profile, part, m)?;
+        let path = store::write_file(profile, part, m, keep)?;
         monitors::install_profile(&path)
     }
 
     /// Saves the sliders under a name and puts them to use. `id` is the profile to
-    /// replace, if any.
-    fn save_profile(&mut self, id: Option<String>, name: &str) -> Result<(), String> {
+    /// replace, if any. With `keep`, Windows keeps it in its own color settings.
+    fn save_profile(&mut self, id: Option<String>, name: &str, keep: bool) -> Result<(), String> {
         self.commit();
         let mut parts = Vec::new();
         for m in self.chosen() {
@@ -544,7 +622,7 @@ impl ColorPage {
                 model: m.model,
                 file: String::new(),
             };
-            self.make_file(name, &mut part)?;
+            self.make_file(name, &mut part, keep)?;
             parts.push(part);
         }
         if let Some(old) = id.as_deref().and_then(|id| self.store.profile(id)) {
@@ -565,8 +643,19 @@ impl ColorPage {
         self.store.editing = id;
         self.compare = false;
         self.save_store();
-        self.message = Some(format!("Saved {name}. It is in use everywhere now."));
+        self.message = Some(match keep {
+            true => format!("Saved {name}. It's in Windows' color settings now too."),
+            false => format!("Saved {name}. It's in use everywhere now."),
+        });
         Ok(())
+    }
+
+    /// Saves over the profile that is being edited.
+    fn save(&mut self, keep: Option<bool>) -> Result<(), String> {
+        let Some(p) = self.store.profile(&self.store.editing).cloned() else {
+            return Ok(());
+        };
+        self.save_profile(Some(p.id.clone()), &p.name, keep.unwrap_or(kept(&p)))
     }
 
     fn use_profile(&mut self, id: &str) {
@@ -581,8 +670,8 @@ impl ColorPage {
                 continue;
             };
             let missing = !Store::folder().join(&part.file).is_file();
-            if part.file.is_empty() || (missing && self.outputs.is_some()) {
-                if let Err(e) = self.make_file(&name, part) {
+            if part.file.is_empty() || (missing && self.files) {
+                if let Err(e) = self.make_file(&name, part, is_kept(&part.file)) {
                     self.message = Some(e);
                     return;
                 }
@@ -637,7 +726,7 @@ impl ColorPage {
             // The name is in the file too, for Windows' own color settings.
             if self.monitor(&part.monitor_id).is_some() {
                 let old = part.clone();
-                self.make_file(name, part)?;
+                self.make_file(name, part, is_kept(&part.file))?;
                 self.trash.push(old);
             }
         }
@@ -694,7 +783,9 @@ impl ColorPage {
 
     fn forget_deleted(&mut self) {
         if let Some((p, ..)) = self.deleted.take() {
-            self.trash.extend(p.parts);
+            // What was saved to Windows is Windows' to keep.
+            let ours = p.parts.into_iter().filter(|p| !is_kept(&p.file));
+            self.trash.extend(ours);
         }
     }
 
@@ -772,7 +863,7 @@ impl ColorPage {
 
     /// Hides this window for a while. Escape brings it back early.
     fn look_away(&self, ctx: &egui::Context, how: Away) {
-        let hwnd = super::find_own_window(super::UI_TITLE) as isize;
+        let hwnd = super::find_own_window(super::COLOR_TITLE) as isize;
         if hwnd == 0 || self.away.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -818,35 +909,231 @@ impl ColorPage {
         });
     }
 
-    fn away_buttons(&mut self, ui: &mut egui::Ui) {
-        let tip = "Hides this window so you can see the whole picture. Esc brings it back.";
-        if ui.button("Hide for 5 s").on_hover_text(tip).clicked() {
-            self.look_away(ui.ctx(), Away::Seconds(5));
+    fn away_menu(&mut self, ui: &mut egui::Ui) {
+        let menu = ui.menu_button("Hide", |ui| {
+            for (text, how) in [
+                ("For 5 seconds", Away::Seconds(5)),
+                ("Until I move the mouse", Away::UntilMouseMoves),
+            ] {
+                if ui.button(text).clicked() {
+                    ui.close_menu();
+                    self.look_away(ui.ctx(), how);
+                }
+            }
+        });
+        menu.response
+            .on_hover_text("Hides this window so you can see everything. Esc brings it back.");
+    }
+
+    // ---- the window ----
+
+    pub fn show(&mut self, ctx: &egui::Context) {
+        if let Some(m) = self.message.take() {
+            self.shown = Some((m, Instant::now()));
         }
-        if ui
-            .button("Hide until I move the mouse")
-            .on_hover_text(tip)
-            .clicked()
+        let edge = egui::Frame::new().fill(theme::WINDOW_BG);
+        let side = |top, bottom| {
+            edge.inner_margin(Margin {
+                left: EDGE,
+                right: EDGE,
+                top,
+                bottom,
+            })
+        };
+        let blocked = self.dialog.is_some();
+        egui::TopBottomPanel::bottom("notes")
+            .show_separator_line(false)
+            .frame(side(4, 8))
+            .show(ctx, |ui| {
+                if blocked {
+                    ui.disable();
+                }
+                self.draw_notes(ui);
+            });
+        if self.guided.is_none() && !self.monitors.is_empty() {
+            egui::TopBottomPanel::top("tools")
+                .show_separator_line(false)
+                .frame(side(8, 0))
+                .show(ctx, |ui| {
+                    if blocked {
+                        ui.disable();
+                    }
+                    self.draw_profile_row(ui);
+                    self.draw_screen_row(ui);
+                    ui.add(egui::Separator::default().spacing(3.0));
+                    self.draw_mode_row(ui);
+                    self.draw_heads(ui);
+                });
+        }
+        egui::CentralPanel::default()
+            .frame(side(4, 0))
+            .show(ctx, |ui| {
+                if blocked {
+                    ui.disable();
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width() - BAR);
+                        if self.monitors.is_empty() {
+                            muted(ui, "No monitor found.");
+                        } else if self.guided.is_some() {
+                            self.draw_guide(ui);
+                        } else {
+                            self.draw_sliders(ui);
+                        }
+                    });
+            });
+        self.draw_dialogs(ctx);
+    }
+
+    /// What happened, and what is worth knowing. At the bottom, so that nothing moves
+    /// away under the mouse when it changes.
+    fn draw_notes(&mut self, ui: &mut egui::Ui) {
+        const STAY: Duration = Duration::from_secs(10);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        if self
+            .shown
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() > STAY)
         {
-            self.look_away(ui.ctx(), Away::UntilMouseMoves);
+            self.shown = None;
+        }
+        if let Some((text, _)) = &self.shown {
+            ui.label(RichText::new(text).size(12.0));
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+        if let Some((p, ..)) = &self.deleted {
+            let text = format!("Deleted {}", p.name);
+            let mut undo = false;
+            let layout = egui::Layout::right_to_left(egui::Align::Center);
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 22.0), layout, |ui| {
+                undo = ui.button("Undo").clicked();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(text).truncate());
+                });
+            });
+            if undo {
+                self.undelete();
+            }
+        }
+        if self.guided.is_some() || self.monitors.is_empty() {
+            return;
+        }
+        for m in self.chosen() {
+            if m.hdr {
+                let text = format!("HDR is on for {}. Turn it off in Windows first.", m.name);
+                ui.label(RichText::new(text).size(12.0).color(theme::AMBER));
+            }
+            let strength = self.strength.get(&m.id).copied().unwrap_or(1.0);
+            if matches!(self.look(&m), Look::Live(_)) && strength < 0.99 {
+                let text = format!(
+                    "Windows previews {:.0}% of this on {}. Saving gives you all of it.",
+                    strength * 100.0,
+                    m.name
+                );
+                muted(ui, &text);
+            }
+        }
+        if self.store.advanced && self.tab == Tab::Colors {
+            let affected = |m: &Monitor| engine::side_effect(&self.value(&m.id), self.band);
+            if let Some(other) = self.chosen().iter().find_map(affected) {
+                let text = format!(
+                    "{} also moves {}. Windows can't separate them fully.",
+                    BANDS[self.band],
+                    BANDS[other].to_lowercase()
+                );
+                muted(ui, &text);
+            }
+        }
+        if !self.store.advanced && self.chosen().iter().any(|m| self.has_more(m)) {
+            muted(ui, "More sliders are in use under Advanced.");
+        }
+        // A message takes its place, so the rest stays where it is.
+        if self.shown.is_none() {
+            muted(
+                ui,
+                "Color strength and single colors show on test screens until you save.",
+            );
         }
     }
 
-    // ---- the page ----
+    /// Whether sliders are moved that the basic mode doesn't show.
+    fn has_more(&self, m: &Monitor) -> bool {
+        let v = self.value(&m.id);
+        (0..engine::COUNT).any(|i| {
+            let shown = BASIC.iter().any(|(what, ..)| match what {
+                What::Knob(Knob::Slider(s)) => *s == i,
+                What::Knob(Knob::Warmth(first)) => (*first..first + 3).contains(&i),
+                _ => false,
+            });
+            !shown && !v.is_default(i)
+        })
+    }
 
-    pub fn draw(&mut self, ui: &mut egui::Ui) {
-        if self.dialog.is_some() {
-            ui.disable();
-        }
+    fn draw_profile_row(&mut self, ui: &mut egui::Ui) {
+        let dirty = self.is_dirty();
+        let editing = self.store.profile(&self.store.editing).cloned();
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.set_max_width((ui.available_width() - 150.0).max(120.0));
-                theme::page_title(ui, "Color", "Make your monitors match.");
+            // What is right of the list of profiles.
+            const REST: f32 = 316.0;
+            let width = (ui.available_width() - REST).clamp(100.0, 260.0);
+            let name = editing.as_ref().map_or("No profile", |p| &p.name);
+            let text = match dirty {
+                true => RichText::new(format!("{name} *")).color(theme::AMBER),
+                false => RichText::new(name),
+            };
+            let (mut pick, mut off) = (None, false);
+            let list = theme::dropdown(ui, "profile", text, (width, 260.0), |ui| {
+                off = ui
+                    .selectable_label(self.store.active.is_empty(), "No profile")
+                    .on_hover_text("Your monitors as they were before Keystone")
+                    .clicked();
+                for p in &self.store.profiles {
+                    let mut job = egui::text::LayoutJob::default();
+                    let font = egui::FontId::proportional;
+                    let plain = egui::TextFormat::simple(font(13.0), theme::TEXT_PRIMARY);
+                    job.append(&p.name, 0.0, plain);
+                    let more = format!("\n{} · {}", p.monitor_names(), ago(p.saved));
+                    let small = egui::TextFormat::simple(font(11.5), theme::TEXT_MUTED);
+                    job.append(&more, 0.0, small);
+                    let on = self.store.active.values().any(|a| *a == p.id);
+                    if ui.selectable_label(on, job).clicked() {
+                        pick = Some(p.id.clone());
+                    }
+                }
+            });
+            list.on_hover_text(match dirty {
+                true => "Has changes that aren't saved",
+                false => "The profile in use",
+            });
+            if off {
+                self.turn_off();
+            }
+            if let Some(id) = pick {
+                self.use_profile(&id);
+            }
+            if editing.is_some() {
+                ui.add_enabled_ui(dirty, |ui| {
+                    if theme::primary_button(ui, "Save").clicked() {
+                        self.message = self.save(None).err().or(self.message.take());
+                    }
+                });
+            }
+            let save_as = match editing {
+                Some(_) => ui.button("Save as"),
+                None => theme::primary_button(ui, "Save as"),
+            };
+            if save_as.clicked() {
+                self.dialog = Some(self.save_as_dialog(false));
+            }
+            ui.menu_button(theme::icon_text(glyph::MORE), |ui| {
+                self.profile_menu(ui, editing.as_ref());
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let two = self.monitors.len() > 1;
-                ui.add_enabled_ui(two, |ui| {
-                    let b = theme::primary_button(ui, "Guided match");
+                ui.add_enabled_ui(self.monitors.len() > 1, |ui| {
+                    let b = ui.button("Guided match");
+                    let b = b.on_hover_text("Answer a few questions, one color at a time");
                     if b.on_disabled_hover_text("Needs two monitors").clicked() {
                         self.commit();
                         self.compare = false;
@@ -855,214 +1142,150 @@ impl ColorPage {
                 });
             });
         });
-        ui.add_space(12.0);
-        if self.monitors.is_empty() {
-            muted(ui, "No monitor found.");
-            return;
-        }
-        self.draw_profiles(ui);
-        ui.add_space(12.0);
-        self.draw_look(ui);
-        ui.add_space(12.0);
-        self.draw_monitors(ui);
     }
 
-    fn draw_profiles(&mut self, ui: &mut egui::Ui) {
-        theme::card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let dirty = self.is_dirty();
-            let editing = self.store.profile(&self.store.editing).cloned();
-            ui.horizontal_wrapped(|ui| {
-                theme::section(ui, "Profiles");
-                match (&editing, dirty) {
-                    (Some(p), true) => {
-                        let text = format!("{} has unsaved changes", p.name);
-                        theme::pill(ui, &text, theme::AMBER, theme::AMBER_SOFT);
-                    }
-                    (None, true) => theme::pill(ui, "Not saved", theme::AMBER, theme::AMBER_SOFT),
-                    _ => {}
+    fn profile_menu(&mut self, ui: &mut egui::Ui, editing: Option<&Profile>) {
+        let mut done = false;
+        let mut item = |ui: &mut egui::Ui, text: &str| {
+            let hit = ui.button(text).clicked();
+            done |= hit;
+            hit
+        };
+        let in_windows = editing.is_some_and(kept);
+        if in_windows {
+            if item(ui, "Remove from Windows calibration") {
+                self.message = self.save(Some(false)).err().or(self.message.take());
+            }
+        } else if item(ui, "Save to Windows calibration") {
+            match editing {
+                Some(_) => {
+                    self.message = self.save(Some(true)).err().or(self.message.take());
                 }
-            });
-            ui.add_space(4.0);
-            let can_save = dirty || editing.is_none();
-            ui.horizontal_wrapped(|ui| {
-                if let Some(p) = &editing {
-                    ui.add_enabled_ui(can_save, |ui| {
-                        if theme::primary_button(ui, "Save").clicked() {
-                            if let Err(e) = self.save_profile(Some(p.id.clone()), &p.name) {
-                                self.message = Some(e);
-                            }
-                        }
-                    });
-                }
-                let save_as = match editing {
-                    Some(_) => ui.button("Save as"),
-                    None => theme::primary_button(ui, "Save as"),
-                };
-                if save_as.clicked() {
+                None => {
+                    self.store.to_windows = true;
                     self.dialog = Some(self.save_as_dialog(false));
                 }
-                if ui.button("Import").clicked() {
-                    self.ask = Some(Ask::Import);
-                }
-                if !self.store.active.is_empty() && ui.button("Turn off").clicked() {
-                    self.turn_off();
-                }
-            });
-            if let Some((p, ..)) = &self.deleted {
-                let text = format!("Deleted {}", p.name);
-                let mut undo = false;
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(text);
-                    undo = ui.button("Undo").clicked();
+            }
+        }
+        if item(ui, "Open Windows color settings") {
+            if let Err(e) = std::process::Command::new("colorcpl.exe").spawn() {
+                self.message = Some(format!("Couldn't open it: {e}"));
+            }
+        }
+        ui.separator();
+        if item(ui, "Import") {
+            self.ask = Some(Ask::Import);
+        }
+        if let Some(p) = editing {
+            if item(ui, "Export files") {
+                self.ask = Some(Ask::Export(p.id.clone()));
+            }
+            if item(ui, "Rename") {
+                self.dialog = Some(Dialog::Rename {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
                 });
-                if undo {
-                    self.undelete();
-                }
             }
-            if self.store.profiles.is_empty() {
-                muted(
-                    ui,
-                    "Nothing saved yet. Saving makes your colors apply to everything in \
-                     Windows, also after a restart.",
-                );
+            if theme::danger_button(ui, "Delete").clicked() {
+                self.delete(&p.id);
+                done = true;
             }
-            for p in self.store.profiles.clone() {
-                self.draw_profile(ui, &p);
-            }
-        });
+        }
+        if done {
+            ui.close_menu();
+        }
     }
 
-    fn draw_profile(&mut self, ui: &mut egui::Ui, p: &Profile) {
-        let in_use = self.store.active.values().any(|a| *a == p.id);
-        theme::item_frame().show(ui, |ui| {
-            let width = ui.available_width();
-            ui.set_width(width);
-            ui.horizontal(|ui| {
-                ui.allocate_ui(Vec2::new((width - 112.0).max(80.0), 38.0), |ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.horizontal(|ui| {
-                            if in_use {
-                                theme::pill(ui, "In use", theme::GREEN, theme::GREEN_SOFT);
-                            }
-                            ui.add(egui::Label::new(theme::bold(&p.name, 13.5)).truncate());
-                        });
-                        let text = format!("{} · {}", p.monitor_names(), ago(p.saved));
-                        let text = RichText::new(text).size(12.0).color(theme::TEXT_MUTED);
-                        ui.add(egui::Label::new(text).truncate());
-                    });
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.menu_button(theme::icon_text(glyph::MORE), |ui| {
-                        if ui.button("Rename").clicked() {
-                            self.dialog = Some(Dialog::Rename {
-                                id: p.id.clone(),
-                                name: p.name.clone(),
-                            });
-                            ui.close_menu();
-                        }
-                        if ui.button("Export files").clicked() {
-                            self.ask = Some(Ask::Export(p.id.clone()));
-                            ui.close_menu();
-                        }
-                        if theme::danger_button(ui, "Delete").clicked() {
-                            self.delete(&p.id);
-                            ui.close_menu();
-                        }
-                    });
-                    if ui.button("Use").clicked() {
-                        self.use_profile(&p.id);
-                    }
-                });
-            });
-        });
-    }
-
-    fn draw_look(&mut self, ui: &mut egui::Ui) {
-        theme::card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            theme::section(ui, "Compare");
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                let name = |i: usize| self.screens[i].name.clone();
-                let mut pick = self.screen;
-                egui::ComboBox::from_id_salt("test screen")
-                    .selected_text(pick.map_or("No test screen".into(), name))
-                    .width(190.0)
-                    .height(420.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut pick, None, "No test screen");
-                        let mut group = "";
-                        for (i, s) in self.screens.iter().enumerate() {
-                            if s.group != group {
-                                group = s.group;
-                                ui.add_space(4.0);
-                                muted(ui, group);
-                            }
-                            ui.selectable_value(&mut pick, Some(i), &s.name);
-                        }
-                    });
-                self.screen = pick;
-                if theme::icon_button(ui, glyph::PREVIOUS, "Previous test screen").clicked() {
-                    self.step_screen(-1);
-                }
-                if theme::icon_button(ui, glyph::NEXT, "Next test screen").clicked() {
-                    self.step_screen(1);
-                }
-                if self.screen.is_some() && ui.button("Close").clicked() {
-                    self.screen = None;
-                }
-                if ui.button("Open a picture").clicked() {
-                    self.ask = Some(Ask::Picture);
-                }
-                self.away_buttons(ui);
-            });
-            ui.horizontal(|ui| {
-                theme::toggle(ui, &mut self.compare, "Show without corrections");
-                ui.label("Show without corrections");
-            });
-            if self.monitors.len() > 1 {
-                ui.horizontal_wrapped(|ui| {
-                    muted(ui, "Monitors");
-                    for m in self.monitors.clone() {
-                        let on = !self.store.hidden.contains(&m.id);
-                        let last = on && self.chosen().len() == 1;
-                        if theme::chip(ui, &m.name, on).clicked() && !last {
-                            match on {
-                                true => self.store.hidden.push(m.id),
-                                false => self.store.hidden.retain(|h| *h != m.id),
-                            }
-                            self.save_store();
-                        }
-                    }
-                });
-            }
-        });
-    }
-
-    fn draw_monitors(&mut self, ui: &mut egui::Ui) {
+    fn draw_screen_row(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            theme::section(ui, "Sliders");
-            for (g, tip, back) in [
-                (glyph::UNDO, "Undo (Ctrl+Z)", true),
-                (glyph::REDO, "Redo (Ctrl+Y)", false),
-            ] {
-                let any = match back {
-                    true => !self.undo.is_empty() || self.values != self.last,
-                    false => !self.redo.is_empty(),
-                };
-                ui.add_enabled_ui(any, |ui| {
-                    if theme::icon_button(ui, g, tip).clicked() {
-                        self.travel(back);
+            let name = |i: usize| self.screens[i].name.clone();
+            let mut pick = self.screen;
+            const REST: f32 = 268.0;
+            let width = (ui.available_width() - REST).clamp(100.0, 260.0);
+            let text = pick.map_or("No test screen".into(), name);
+            theme::dropdown(ui, "test screen", text, (width, 280.0), |ui| {
+                ui.selectable_value(&mut pick, None, "No test screen");
+                let mut group = "";
+                for (i, s) in self.screens.iter().enumerate() {
+                    if s.group != group {
+                        group = s.group;
+                        ui.add_space(4.0);
+                        muted(ui, group);
                     }
-                });
+                    ui.selectable_value(&mut pick, Some(i), &s.name);
+                }
+            });
+            self.screen = pick;
+            if icon(ui, glyph::PREVIOUS, "Previous test screen").clicked() {
+                self.step_screen(-1);
+            }
+            if icon(ui, glyph::NEXT, "Next test screen").clicked() {
+                self.step_screen(1);
+            }
+            if icon(ui, glyph::PICTURE, "Open a picture of your own").clicked() {
+                self.ask = Some(Ask::Picture);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.away_menu(ui);
+                let tip = "Shows your monitors without any correction, to compare";
+                if theme::chip(ui, "Before", self.compare)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.compare = !self.compare;
+                }
+            });
+        });
+    }
+
+    fn draw_mode_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if self.store.advanced {
+                let any = self.controls.values().any(|c| !c.is_empty());
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (tab, name, tip) in TABS {
+                    if tab == Tab::Monitor && !any {
+                        continue;
+                    }
+                    let on = self.tab == tab;
+                    let color = match on {
+                        true => theme::TEXT_PRIMARY,
+                        false => theme::TEXT_SECONDARY,
+                    };
+                    let b = egui::Button::new(RichText::new(name).color(color)).fill(match on {
+                        true => theme::ACCENT_SOFT,
+                        false => Color32::TRANSPARENT,
+                    });
+                    if ui.add(b).on_hover_text(tip).clicked() {
+                        self.tab = tab;
+                    }
+                }
+                if self.tab == Tab::Monitor && !any {
+                    self.tab = Tab::Tones;
+                }
+            } else {
+                ui.label(theme::bold("Basics", 13.0));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if theme::toggle(ui, &mut self.store.advanced, "Advanced").changed() {
                     self.save_store();
                 }
                 ui.label("Advanced");
+                for (g, tip, back) in [
+                    (glyph::REDO, "Redo (Ctrl+Y)", false),
+                    (glyph::UNDO, "Undo (Ctrl+Z)", true),
+                ] {
+                    let any = match back {
+                        true => !self.undo.is_empty() || self.values != self.last,
+                        false => !self.redo.is_empty(),
+                    };
+                    ui.add_enabled_ui(any, |ui| {
+                        if icon(ui, g, tip).clicked() {
+                            self.travel(back);
+                        }
+                    });
+                }
             });
         });
         if self.dialog.is_none() {
@@ -1072,271 +1295,286 @@ impl ColorPage {
                 self.travel(back);
             }
         }
-        muted(
-            ui,
-            "Color strength and single colors show on the test screens first, and everywhere \
-             once you save. The rest shows everywhere right away.",
-        );
-        let list = self.chosen();
-        const GAP: f32 = 12.0;
-        let fit = ((ui.available_width() + GAP) / (236.0 + GAP)) as usize;
-        let per_row = fit.clamp(1, list.len().max(1));
-        for (n, chunk) in list.chunks(per_row).enumerate() {
-            if n > 0 {
-                ui.add_space(GAP);
-            }
-            ui.spacing_mut().item_spacing.x = GAP;
-            ui.columns(per_row, |cols| {
-                for (ui, m) in cols.iter_mut().zip(chunk) {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let margin = Margin::symmetric(14, 14);
-                    theme::card_frame().inner_margin(margin).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        self.draw_monitor(ui, m);
-                    });
-                }
-            });
-        }
     }
 
-    fn draw_monitor(&mut self, ui: &mut egui::Ui, m: &Monitor) {
-        let neutral = self.value(&m.id).is_neutral();
-        self.header(ui, &m.name, true, !neutral, |page| {
-            page.values.insert(m.id.clone(), Settings::default());
-        });
-        if m.hdr {
-            theme::pill(ui, "HDR is on", theme::AMBER, theme::AMBER_SOFT);
-            muted(ui, "Turn HDR off in Windows to correct this monitor.");
-        }
-        ui.add_space(4.0);
-        ui.spacing_mut().item_spacing.y = 8.0;
-        match self.store.advanced {
-            true => self.draw_advanced(ui, m),
-            false => self.draw_basic(ui, m),
-        }
-        // At the end, so nothing moves away under the mouse.
-        let live = matches!(self.look(m), Look::Live(_));
-        let strength = self.strength.get(&m.id).copied().unwrap_or(1.0);
-        if live && strength < 0.99 {
-            muted(
-                ui,
-                &format!(
-                    "Windows previews {:.0}% of this. Saving gives you all of it.",
-                    strength * 100.0
-                ),
-            );
-        }
-    }
-
-    /// A heading with a reset button at the right.
-    fn header(
+    /// One line of the table: its name, and a cell for each monitor.
+    fn line(
         &mut self,
         ui: &mut egui::Ui,
-        title: &str,
-        big: bool,
-        can_reset: bool,
-        reset: impl FnOnce(&mut Self),
+        height: f32,
+        name: impl FnOnce(&mut Self, &mut egui::Ui),
+        mut cell: impl FnMut(&mut Self, &mut egui::Ui, &Monitor),
     ) {
-        let size = Vec2::new(ui.available_width(), 26.0);
-        let layout = egui::Layout::right_to_left(egui::Align::Center);
-        ui.allocate_ui_with_layout(size, layout, |ui| {
-            if can_reset && ui.small_button("Reset").clicked() {
-                reset(self);
+        let list = self.chosen();
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), height),
+            egui::Sense::hover(),
+        );
+        let part = |left: f32, width: f32| {
+            let at = rect.min + Vec2::new(left, 0.0);
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_size(at, Vec2::new(width, height)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center))
+        };
+        name(self, &mut ui.new_child(part(0.0, LABEL)));
+        let wide = (rect.width() - LABEL) / list.len().max(1) as f32;
+        for (i, m) in list.iter().enumerate() {
+            let left = LABEL + wide * i as f32 + GAP;
+            cell(self, &mut ui.new_child(part(left, wide - GAP)), m);
+        }
+    }
+
+    /// The monitors' names over their columns.
+    fn draw_heads(&mut self, ui: &mut egui::Ui) {
+        ui.set_max_width(ui.available_width() - BAR);
+        let name = |page: &mut Self, ui: &mut egui::Ui| {
+            if page.monitors.len() > 1 {
+                ui.menu_button("Monitors", |ui| page.monitor_menu(ui))
+                    .response
+                    .on_hover_text("Choose which monitors to work on");
             }
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let text = theme::bold(title, if big { 15.5 } else { 13.5 });
-                ui.add(egui::Label::new(text).truncate());
+        };
+        self.line(ui, 24.0, name, |page, ui, m| {
+            let layout = egui::Layout::right_to_left(egui::Align::Center);
+            ui.with_layout(layout, |ui| {
+                page.reset_button(ui, m);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(theme::bold(&m.name, 13.0)).truncate());
+                });
             });
         });
     }
 
-    fn section(&mut self, ui: &mut egui::Ui, m: &Monitor, title: &str, sliders: &[usize]) {
-        ui.add_space(6.0);
-        let v = self.value(&m.id);
-        let moved = sliders.iter().any(|&i| !v.is_default(i));
-        self.header(ui, title, false, moved, |page| {
-            let v = page.values.entry(m.id.clone()).or_default();
-            v.reset(sliders.iter().copied());
+    fn monitor_menu(&mut self, ui: &mut egui::Ui) {
+        for m in self.monitors.clone() {
+            let mut on = !self.store.hidden.contains(&m.id);
+            let last = on && self.chosen().len() == 1;
+            let changed = ui
+                .add_enabled_ui(!last, |ui| ui.checkbox(&mut on, &m.name).changed())
+                .inner;
+            if changed {
+                match on {
+                    false => self.store.hidden.push(m.id),
+                    true => self.store.hidden.retain(|h| *h != m.id),
+                }
+                self.save_store();
+            }
+        }
+    }
+
+    fn reset_button(&mut self, ui: &mut egui::Ui, m: &Monitor) {
+        let all = !self.value(&m.id).is_neutral();
+        if !self.store.advanced {
+            if all && ui.small_button("Reset").clicked() {
+                self.values.insert(m.id.clone(), Settings::default());
+            }
+            return;
+        }
+        let these = self.tab_moved(m);
+        if !all && !these {
+            return;
+        }
+        ui.menu_button(RichText::new("Reset").size(12.0), |ui| {
+            let (_, name, _) = TABS[self.tab as usize];
+            ui.add_enabled_ui(these, |ui| {
+                if ui.button(format!("Only {name}")).clicked() {
+                    self.reset_tab(m);
+                    ui.close_menu();
+                }
+            });
+            ui.add_enabled_ui(all, |ui| {
+                if ui.button("All color sliders").clicked() {
+                    self.values.insert(m.id.clone(), Settings::default());
+                    ui.close_menu();
+                }
+            });
         });
     }
 
-    fn draw_basic(&mut self, ui: &mut egui::Ui, m: &Monitor) {
-        const BASIC: [(Knob, &str, &str); 9] = [
-            (Knob::Backlight, "Brightness", "the monitor's own light"),
-            (
-                Knob::Slider(engine::CONTRAST),
-                "Contrast",
-                "flatter or punchier",
-            ),
-            (
-                Knob::Slider(engine::MIDTONES),
-                "Midtones",
-                "darker or lighter grays",
-            ),
-            (
-                Knob::Slider(engine::SHADOWS),
-                "Shadows",
-                "darker or lighter darks",
-            ),
-            (
-                Knob::Warmth(engine::WHITE_RGB),
-                "White warmth",
-                "bluer or more orange",
-            ),
-            (
-                Knob::Green(engine::WHITE_RGB),
-                "White tint",
-                "pinker or greener",
-            ),
-            (
-                Knob::Warmth(engine::GRAY_RGB),
-                "Gray warmth",
-                "bluer or more orange",
-            ),
-            (
-                Knob::Green(engine::GRAY_RGB),
-                "Gray tint",
-                "pinker or greener",
-            ),
-            (
-                Knob::Slider(engine::SATURATION),
-                "Color strength",
-                "paler or stronger",
-            ),
-        ];
-        for (knob, label, hint) in BASIC {
-            self.knob(ui, m, knob, label, hint, None, false);
-        }
-        let v = self.value(&m.id);
-        let basic = [
-            engine::CONTRAST,
-            engine::MIDTONES,
-            engine::SHADOWS,
-            engine::SATURATION,
-        ];
-        let tints = engine::WHITE_RGB..engine::DARK_RGB;
-        let n = (0..engine::COUNT)
-            .filter(|i| !basic.contains(i) && !tints.contains(i) && !v.is_default(*i))
-            .count();
-        if n > 0 {
-            let s = if n == 1 { "slider is" } else { "sliders are" };
-            muted(ui, &format!("{n} more {s} in use under Advanced."));
+    /// The sliders of the open tab, apart from the monitor's own controls.
+    fn tab_sliders(&self) -> std::ops::Range<usize> {
+        match self.tab {
+            Tab::Monitor => 0..0,
+            Tab::Tones => 0..engine::WHITE_RGB,
+            Tab::Tints => engine::WHITE_RGB..engine::DARK_RGB + 3,
+            Tab::Colors => engine::DARK_RGB + 3..engine::COUNT,
         }
     }
 
-    fn draw_advanced(&mut self, ui: &mut egui::Ui, m: &Monitor) {
-        const RGB: [&str; 3] = ["Red", "Green", "Blue"];
-        self.draw_controls(ui, m);
-
-        let tone = [
-            (engine::CONTRAST, "Contrast", "all levels"),
-            (engine::WHITES, "Whites", "just below white"),
-            (engine::HIGHLIGHTS, "Highlights", "bright parts"),
-            (engine::MIDTONES, "Midtones", "middle grays"),
-            (engine::SHADOWS, "Shadows", "dark parts"),
-            (engine::BLACKS, "Blacks", "just above black"),
-            (engine::BLACK_POINT, "Black point", "black itself"),
-        ];
-        self.section(ui, m, "Tone", &tone.map(|t| t.0));
-        draw_curves(ui, &self.value(&m.id));
-        for (i, label, hint) in tone {
-            self.knob(ui, m, Knob::Slider(i), label, hint, None, false);
+    fn tab_moved(&self, m: &Monitor) -> bool {
+        if self.tab == Tab::Monitor {
+            let now = self.control_values(&m.id);
+            let original = self.store.originals.get(&m.id);
+            return original
+                .is_some_and(|o| now.iter().any(|(c, v)| o.get(c).is_some_and(|o| o != v)));
         }
-        for (title, first) in [
-            ("White", engine::WHITE_RGB),
-            ("Middle grays", engine::GRAY_RGB),
-            ("Dark grays", engine::DARK_RGB),
+        let v = self.value(&m.id);
+        self.tab_sliders().any(|i| !v.is_default(i))
+    }
+
+    fn reset_tab(&mut self, m: &Monitor) {
+        if self.tab == Tab::Monitor {
+            let original = self.store.originals.get(&m.id).cloned().unwrap_or_default();
+            for (code, c) in self.controls.entry(m.id.clone()).or_default() {
+                c.now = original.get(code).copied().unwrap_or(c.now);
+            }
+            return;
+        }
+        let range = self.tab_sliders();
+        self.values.entry(m.id.clone()).or_default().reset(range);
+    }
+
+    fn draw_sliders(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        if !self.store.advanced {
+            for (what, label, hint) in BASIC {
+                self.row(ui, what, label, hint);
+            }
+            return;
+        }
+        match self.tab {
+            Tab::Monitor => self.draw_controls(ui),
+            Tab::Tones => self.draw_tones(ui),
+            Tab::Tints => self.draw_tints(ui),
+            Tab::Colors => self.draw_colors(ui),
+        }
+    }
+
+    /// One slider for each monitor.
+    fn row(&mut self, ui: &mut egui::Ui, what: What, label: &str, hint: &str) {
+        let name = |_: &mut Self, ui: &mut egui::Ui| {
+            let text = egui::Label::new(label).selectable(false).truncate();
+            let tip = match hint {
+                "" => slider::HELP.to_owned(),
+                _ => format!("{hint}\n{}", slider::HELP),
+            };
+            ui.add(text).on_hover_text(tip);
+        };
+        self.line(ui, slider::HEIGHT, name, |page, ui, m| {
+            page.slider(ui, m, what, label, false);
+        });
+    }
+
+    fn draw_controls(&mut self, ui: &mut egui::Ui) {
+        for (code, label, hint) in [
+            (monitors::BACKLIGHT, "Brightness", "The monitor's own light"),
+            (monitors::CONTRAST, "Contrast", "Usually best left alone"),
+            (monitors::RED, "Red", "The monitor's own red"),
+            (monitors::GREEN, "Green", "The monitor's own green"),
+            (monitors::BLUE, "Blue", "The monitor's own blue"),
         ] {
-            self.section(ui, m, title, &[first, first + 1, first + 2]);
-            for (c, label) in RGB.iter().enumerate() {
-                self.knob(ui, m, Knob::Slider(first + c), label, "", None, false);
+            let has = |m: &Monitor| {
+                self.controls
+                    .get(&m.id)
+                    .is_some_and(|c| c.contains_key(&code))
+            };
+            if self.chosen().iter().any(has) {
+                self.row(ui, What::Control(code), label, hint);
             }
         }
+    }
 
-        self.section(ui, m, "Color", &[engine::SATURATION, engine::SRGB_LIMIT]);
-        let all = Knob::Slider(engine::SATURATION);
-        self.knob(ui, m, all, "Color strength", "", None, false);
-        if m.reported.is_some() {
-            let mut on = self.value(&m.id)[engine::SRGB_LIMIT] > 0.0;
-            ui.horizontal(|ui| {
-                if theme::toggle(ui, &mut on, "Limit to sRGB").changed() {
-                    let v = self.values.entry(m.id.clone()).or_default();
-                    v.set(engine::SRGB_LIMIT, f64::from(u8::from(on)));
-                }
+    fn draw_tones(&mut self, ui: &mut egui::Ui) {
+        for (i, label, hint) in [
+            (engine::CONTRAST, "Contrast", "All levels"),
+            (engine::WHITES, "Whites", "Just below white"),
+            (engine::HIGHLIGHTS, "Highlights", "Bright parts"),
+            (engine::MIDTONES, "Midtones", "Middle grays"),
+            (engine::SHADOWS, "Shadows", "Dark parts"),
+            (engine::BLACKS, "Blacks", "Just above black"),
+            (engine::BLACK_POINT, "Black point", "Black itself"),
+        ] {
+            self.row(ui, What::Knob(Knob::Slider(i)), label, hint);
+        }
+        ui.add_space(2.0);
+        let name = |_: &mut Self, ui: &mut egui::Ui| {
+            ui.label("Curves");
+        };
+        self.line(ui, 48.0, name, |page, ui, m| {
+            draw_curves(ui, &page.value(&m.id));
+        });
+    }
+
+    fn draw_tints(&mut self, ui: &mut egui::Ui) {
+        for (n, (part, first)) in [
+            ("White", engine::WHITE_RGB),
+            ("Middle", engine::GRAY_RGB),
+            ("Dark", engine::DARK_RGB),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if n > 0 {
+                ui.add_space(3.0);
+            }
+            for (c, color) in ["red", "green", "blue"].iter().enumerate() {
+                let what = What::Knob(Knob::Slider(first + c));
+                self.row(ui, what, &format!("{part} {color}"), "");
+            }
+        }
+    }
+
+    fn draw_colors(&mut self, ui: &mut egui::Ui) {
+        let all = What::Knob(Knob::Slider(engine::SATURATION));
+        self.row(ui, all, "All colors", "Paler or stronger");
+        if self.chosen().iter().any(|m| m.reported.is_some()) {
+            let name = |_: &mut Self, ui: &mut egui::Ui| {
                 ui.label("Limit to sRGB").on_hover_text(
                     "Calms a monitor with extra vivid colors down to what most pictures \
                      and websites are made for.",
                 );
+            };
+            self.line(ui, 24.0, name, |page, ui, m| {
+                if m.reported.is_none() {
+                    return;
+                }
+                let mut on = page.value(&m.id)[engine::SRGB_LIMIT] > 0.0;
+                if theme::toggle(ui, &mut on, "Limit to sRGB").changed() {
+                    let v = page.values.entry(m.id.clone()).or_default();
+                    v.set(engine::SRGB_LIMIT, f64::from(u8::from(on)));
+                }
             });
         }
-
-        let bands: Vec<usize> = (BAND..BAND + 24).collect();
-        self.section(ui, m, "Single colors", &bands);
-        let v = self.value(&m.id);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(2.0);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let list = self.chosen();
             for (i, name) in BANDS.iter().enumerate() {
-                let edited = (0..3).any(|k| !v.is_default(BAND + i * 3 + k));
+                let moved = |m: &Monitor| {
+                    let v = self.value(&m.id);
+                    (0..3).any(|k| !v.is_default(BAND + i * 3 + k))
+                };
+                let edited = list.iter().any(moved);
                 let color = shade(BAND_HUES[i], 0.85, 0.95);
                 if theme::swatch(ui, name, color, self.band == i, edited).clicked() {
                     self.band = i;
                 }
             }
+            ui.add_space(6.0);
+            ui.label(theme::bold(BANDS[self.band], 13.0));
         });
-        let (name, at) = (BANDS[self.band], BAND + self.band * 3);
-        for (k, what) in ["hue", "strength", "brightness"].iter().enumerate() {
-            let label = format!("{name} {what}");
-            self.knob(ui, m, Knob::Slider(at + k), &label, "", None, false);
-        }
-        if let Some(other) = engine::side_effect(&v, self.band) {
-            let other = BANDS[other].to_lowercase();
-            muted(
-                ui,
-                &format!("This also moves {other}. Windows can't separate them fully."),
-            );
+        let at = BAND + self.band * 3;
+        for (k, label) in ["Hue", "Strength", "Lightness"].iter().enumerate() {
+            let hint = "Click a color on a test screen to pick it here";
+            self.row(ui, What::Knob(Knob::Slider(at + k)), label, hint);
         }
     }
 
-    fn draw_controls(&mut self, ui: &mut egui::Ui, m: &Monitor) {
-        let Some(controls) = self.controls.get(&m.id).filter(|c| !c.is_empty()) else {
-            return;
-        };
-        let codes: Vec<u8> = controls.keys().copied().collect();
-        let original = self.store.originals.get(&m.id).cloned().unwrap_or_default();
-        let moved = controls
-            .iter()
-            .any(|(c, v)| original.get(c).is_some_and(|o| *o != v.now));
-        self.header(ui, "The monitor's own controls", false, moved, |page| {
-            if let Some(c) = page.controls.get_mut(&m.id) {
-                for (code, v) in c {
-                    v.now = original.get(code).copied().unwrap_or(v.now);
-                }
+    fn slider(&mut self, ui: &mut egui::Ui, m: &Monitor, what: What, label: &str, direct: bool) {
+        match what {
+            What::Control(code) => self.control(ui, m, code, label, direct),
+            What::Knob(Knob::Backlight) => {
+                self.control(ui, m, monitors::BACKLIGHT, label, direct);
             }
-        });
-        for code in codes {
-            let label = match code {
-                monitors::BACKLIGHT => "Brightness",
-                monitors::CONTRAST => "Contrast",
-                monitors::RED => "Red",
-                monitors::GREEN => "Green",
-                _ => "Blue",
-            };
-            self.control(ui, m, code, label, "", None, false);
+            What::Knob(knob) => self.knob(ui, m, knob, label, direct),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn control(
-        &mut self,
-        ui: &mut egui::Ui,
-        m: &Monitor,
-        code: u8,
-        label: &str,
-        hint: &str,
-        ends: Option<(&str, &str)>,
-        direct: bool,
-    ) {
+    fn control(&mut self, ui: &mut egui::Ui, m: &Monitor, code: u8, label: &str, direct: bool) {
         let Some(c) = self.controls.get(&m.id).and_then(|c| c.get(&code)) else {
+            let text = RichText::new("Only on the monitor").size(12.0);
+            ui.label(text.color(theme::TEXT_MUTED))
+                .on_hover_text("This monitor doesn't let Windows change it. Use its own menu.");
             return;
         };
         let (max, mut v) = (c.max as f64, c.now as f64);
@@ -1359,24 +1597,20 @@ impl ColorPage {
         }
         let s = Slider {
             label,
-            hint: if locked { "locked" } else { hint },
-            ends,
             min: 0.0,
             max,
             neutral: 0.0,
             decimals: 0,
             track: &[gray(25), to],
+            // The neutral mark and reset make no sense here.
+            signed: false,
             direct,
         };
-        let changed = ui.add_enabled_ui(!locked, |ui| {
-            // The neutral mark and reset make no sense here.
-            slider::show_plain(ui, id, &mut v, &s)
-        });
+        let shown = ui.add_enabled_ui(!locked, |ui| slider::show(ui, id, &mut v, &s));
         if locked {
-            changed.response.on_disabled_hover_text(why);
+            shown.response.on_disabled_hover_text(why);
         }
-        let changed = changed.inner;
-        if changed {
+        if shown.inner {
             ui.data_mut(|d| d.insert_temp(held, v));
             let c = self.controls.get_mut(&m.id).and_then(|c| c.get_mut(&code));
             if let Some(c) = c {
@@ -1385,21 +1619,7 @@ impl ColorPage {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn knob(
-        &mut self,
-        ui: &mut egui::Ui,
-        m: &Monitor,
-        knob: Knob,
-        label: &str,
-        hint: &str,
-        ends: Option<(&str, &str)>,
-        direct: bool,
-    ) {
-        if knob == Knob::Backlight {
-            self.control(ui, m, monitors::BACKLIGHT, label, hint, ends, direct);
-            return;
-        }
+    fn knob(&mut self, ui: &mut egui::Ui, m: &Monitor, knob: Knob, label: &str, direct: bool) {
         let mut v = self.value(&m.id);
         let (min, max, neutral) = match knob {
             Knob::Slider(i) => {
@@ -1417,13 +1637,12 @@ impl ColorPage {
         .clamp(min, max);
         let s = Slider {
             label,
-            hint,
-            ends,
             min,
             max,
             neutral,
             decimals: 1,
             track: &knob_track(knob),
+            signed: true,
             direct,
         };
         let id = egui::Id::new(("knob", &m.id, format!("{knob:?}")));
@@ -1438,9 +1657,48 @@ impl ColorPage {
         }
     }
 
+    /// A slider of the guide, with what its ends mean under it.
+    fn guide_slider(
+        &mut self,
+        ui: &mut egui::Ui,
+        m: &Monitor,
+        knob: Knob,
+        label: &str,
+        low: &str,
+        high: &str,
+    ) {
+        const NAME: f32 = 100.0;
+        let size = Vec2::new(ui.available_width(), slider::HEIGHT);
+        let left = egui::Layout::left_to_right(egui::Align::Center);
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            let (name, rest) = rect.split_left_right_at_x(rect.left() + NAME);
+            let part = |r| egui::UiBuilder::new().max_rect(r).layout(left);
+            ui.new_child(part(name)).label(label);
+            let mut ui_slider = ui.new_child(part(rest));
+            self.slider(&mut ui_slider, m, What::Knob(knob), label, true);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(size.x, 15.0), egui::Sense::hover());
+            let font = egui::FontId::proportional(12.0);
+            let ends = [
+                (rect.left() + NAME + 8.0, egui::Align2::LEFT_TOP, low),
+                (
+                    rect.right() - slider::AFTER_TRACK - 8.0,
+                    egui::Align2::RIGHT_TOP,
+                    high,
+                ),
+            ];
+            for (x, align, text) in ends {
+                let at = egui::pos2(x, rect.top());
+                ui.painter()
+                    .text(at, align, text, font.clone(), theme::TEXT_MUTED);
+            }
+        });
+    }
+
     // ---- the guide ----
 
-    pub fn draw_guide(&mut self, ui: &mut egui::Ui) {
+    fn draw_guide(&mut self, ui: &mut egui::Ui) {
         let Some(guided) = self.guided.take() else {
             return;
         };
@@ -1469,12 +1727,11 @@ impl ColorPage {
     }
 
     fn guide_setup(&mut self, ui: &mut egui::Ui, picked: Option<String>) -> Option<Guided> {
-        theme::page_title(
+        title(
             ui,
             "Guided match",
             "Six quick tests with pure colors, then a few pictures if you like.",
         );
-        ui.add_space(16.0);
         let mut reference = picked.clone();
         let mut target = None;
         ui.label(theme::bold(
@@ -1482,16 +1739,15 @@ impl ColorPage {
                 None => "Which monitor looks best to you?",
                 Some(_) => "Which one should change to match it?",
             },
-            16.0,
+            14.0,
         ));
-        ui.add_space(6.0);
         for m in &self.monitors {
             if picked.as_ref() == Some(&m.id) {
                 continue;
             }
-            let b = egui::Button::new(theme::bold(&m.name, 14.0)).truncate();
-            let width = ui.available_width().min(420.0);
-            if ui.add_sized([width, 44.0], b).clicked() {
+            let b = egui::Button::new(theme::bold(&m.name, 13.0)).truncate();
+            let width = ui.available_width().min(320.0);
+            if ui.add_sized([width, 32.0], b).clicked() {
                 match &picked {
                     None => reference = Some(m.id.clone()),
                     Some(_) => target = Some(m.id.clone()),
@@ -1509,7 +1765,7 @@ impl ColorPage {
                     .cloned();
             }
         }
-        ui.add_space(10.0);
+        ui.add_space(4.0);
         if ui.button("Cancel").clicked() {
             return None;
         }
@@ -1544,28 +1800,27 @@ impl ColorPage {
         ui.horizontal(|ui| {
             muted(ui, &format!("{} · {at} of {of}", step.title));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                leave = theme::icon_button(ui, glyph::CLOSE, "Leave the guide").clicked();
+                leave = icon(ui, glyph::CLOSE, "Leave the guide").clicked();
             });
         });
         ui.add(
             egui::ProgressBar::new((at - 1) as f32 / of as f32)
-                .desired_height(4.0)
+                .desired_height(3.0)
                 .fill(theme::GREEN),
         );
-        ui.add_space(8.0);
-        ui.label(theme::bold(step.question, 19.0));
+        ui.add_space(2.0);
+        ui.label(theme::bold(step.question, 15.5));
         let text = format!(
             "If not, change {} here until it looks like {}.",
             m.name,
             self.name_of(&g.reference)
         );
         ui.label(RichText::new(text).color(theme::TEXT_SECONDARY));
-        ui.add_space(8.0);
+        ui.add_space(4.0);
         for &(knob, label, low, high) in step.knobs {
-            self.knob(ui, &m, knob, label, "", Some((low, high)), true);
-            ui.add_space(2.0);
+            self.guide_slider(ui, &m, knob, label, low, high);
         }
-        ui.add_space(8.0);
+        ui.add_space(4.0);
         let mut go = false;
         ui.horizontal_wrapped(|ui| {
             go = theme::primary_button(ui, "They match, next").clicked();
@@ -1576,8 +1831,8 @@ impl ColorPage {
             if self.screen.is_none() && ui.button("Show the color again").clicked() {
                 self.screen = self.find_screen(g.current().screen);
             }
+            self.away_menu(ui);
         });
-        ui.horizontal_wrapped(|ui| self.away_buttons(ui));
         if leave {
             self.screen = None;
             self.undo_guide(&g);
@@ -1607,13 +1862,12 @@ impl ColorPage {
     }
 
     fn guide_halfway(&mut self, ui: &mut egui::Ui, g: Guide) -> Option<Guided> {
-        theme::page_title(ui, "Pure colors done", "That's the most important part.");
-        ui.add_space(12.0);
+        title(ui, "Pure colors done", "That's the most important part.");
         ui.label(
             "Four pictures can catch what single colors don't show. If you change the same \
              slider on several of them, Keystone works out the setting that suits all best.",
         );
-        ui.add_space(12.0);
+        ui.add_space(4.0);
         let (mut pictures, mut done) = (false, false);
         ui.horizontal_wrapped(|ui| {
             pictures = theme::primary_button(ui, "Check with pictures").clicked();
@@ -1641,9 +1895,8 @@ impl ColorPage {
     }
 
     fn guide_done(&mut self, ui: &mut egui::Ui, g: Guide, mut name: String) -> Option<Guided> {
-        let title = format!("{} is matched", self.name_of(&g.target));
-        theme::page_title(ui, &title, "Save it to use it everywhere in Windows.");
-        ui.add_space(12.0);
+        let done = format!("{} is matched", self.name_of(&g.target));
+        title(ui, &done, "Save it to use it everywhere in Windows.");
         ui.label("Profile name");
         let width = ui.available_width().min(380.0);
         theme::text_field(ui, &mut name, "", width);
@@ -1651,7 +1904,8 @@ impl ColorPage {
         if taken.is_some() {
             muted(ui, "This replaces the profile with that name.");
         }
-        ui.add_space(8.0);
+        self.windows_checkbox(ui);
+        ui.add_space(4.0);
         let (mut save, mut adjust, mut discard) = (false, false, false);
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!name.trim().is_empty(), |ui| {
@@ -1661,7 +1915,7 @@ impl ColorPage {
             discard = ui.button("Undo the match").clicked();
         });
         if save {
-            return match self.save_profile(taken, name.trim()) {
+            return match self.save_profile(taken, name.trim(), self.store.to_windows) {
                 Ok(()) => None,
                 Err(e) => {
                     self.message = Some(e);
@@ -1677,6 +1931,17 @@ impl ColorPage {
 
     // ---- small windows ----
 
+    fn windows_checkbox(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(
+            &mut self.store.to_windows,
+            "Also save to Windows display calibration",
+        )
+        .on_hover_text(
+            "Adds it to Windows' own color settings for each monitor, where it stays even \
+             if you delete it here.",
+        );
+    }
+
     fn suggested_name(&self) -> String {
         let names: Vec<_> = self.chosen().into_iter().map(|m| m.name).collect();
         self.store.free_name(&names.join(" + "))
@@ -1690,7 +1955,7 @@ impl ColorPage {
         Dialog::SaveAs { name, closing }
     }
 
-    pub fn draw_dialogs(&mut self, ctx: &egui::Context) {
+    fn draw_dialogs(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.dialog.take() else {
             return;
         };
@@ -1707,7 +1972,7 @@ impl ColorPage {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_width(360.0);
+                ui.set_width(320.0);
                 next = match dialog {
                     Dialog::SaveAs { name, closing } => self.save_as(ui, name, closing),
                     Dialog::Rename { id, name } => self.rename_dialog(ui, id, name),
@@ -1721,12 +1986,11 @@ impl ColorPage {
 
     fn save_as(&mut self, ui: &mut egui::Ui, mut name: String, closing: bool) -> Option<Dialog> {
         ui.label("Name");
-        let r = theme::text_field(ui, &mut name, "", 340.0);
+        let r = theme::text_field(ui, &mut name, "", 300.0);
         let mut save = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        ui.label("For");
-        for m in self.chosen() {
-            muted(ui, &m.name);
-        }
+        let names: Vec<_> = self.chosen().into_iter().map(|m| m.name).collect();
+        muted(ui, &format!("For {}", names.join(", ")));
+        self.windows_checkbox(ui);
         let taken = self.store.by_name(&name).map(|p| p.id.clone());
         if taken.is_some() {
             let text = "There is a profile with that name. Saving replaces it.";
@@ -1742,7 +2006,7 @@ impl ColorPage {
             cancel = ui.button("Cancel").clicked();
         });
         if save && !name.trim().is_empty() {
-            match self.save_profile(taken, name.trim()) {
+            match self.save_profile(taken, name.trim(), self.store.to_windows) {
                 Ok(()) => {
                     self.close_now = closing;
                     return None;
@@ -1754,7 +2018,7 @@ impl ColorPage {
     }
 
     fn rename_dialog(&mut self, ui: &mut egui::Ui, id: String, mut name: String) -> Option<Dialog> {
-        let r = theme::text_field(ui, &mut name, "", 340.0);
+        let r = theme::text_field(ui, &mut name, "", 300.0);
         let mut save = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let taken = self.store.by_name(&name).is_some_and(|p| p.id != id);
         if taken {
@@ -1780,17 +2044,16 @@ impl ColorPage {
 
     fn closing(&mut self, ui: &mut egui::Ui) -> Option<Dialog> {
         ui.label(
-            "Unsaved colors turn off when Keystone closes. Your sliders will still be here \
-             next time.",
+            "Unsaved colors turn off when this window closes. Your sliders will still be \
+             here next time.",
         );
         ui.add_space(6.0);
         let mut next = Some(Dialog::Closing);
         ui.horizontal(|ui| {
             if theme::primary_button(ui, "Save").clicked() {
-                let editing = self.store.profile(&self.store.editing);
-                next = match editing.map(|p| (p.id.clone(), p.name.clone())) {
+                next = match self.store.profile(&self.store.editing) {
                     None => Some(self.save_as_dialog(true)),
-                    Some((id, name)) => match self.save_profile(Some(id), &name) {
+                    Some(_) => match self.save(None) {
                         Ok(()) => {
                             self.close_now = true;
                             None
@@ -1812,6 +2075,92 @@ impl ColorPage {
         });
         next
     }
+}
+
+/// Switches to a saved profile, or to none, without the calibration window. Takes a
+/// moment, so it belongs on a thread of its own.
+pub fn switch(profile: Option<&str>, cfg: &AppConfig) -> String {
+    let monitors = monitors::connected(|id, own| cfg.get_display_label(id, own));
+    let mut page = ColorPage::with(Store::load(), monitors);
+    page.files = true;
+    let mut before = HashMap::new();
+    match profile {
+        Some(id) => {
+            // The monitors' own controls to set with it.
+            let parts = page.store.profile(id).map(|p| p.parts.clone());
+            for part in parts.unwrap_or_default() {
+                let all = part.controls.iter();
+                let all = all.map(|(c, v)| (*c, Control { now: *v, max: *v }));
+                page.controls.insert(part.monitor_id, all.collect());
+            }
+            page.use_profile(id);
+        }
+        None => {
+            for m in &page.monitors {
+                before.insert(m.id.clone(), page.saved_look(m));
+            }
+            page.turn_off();
+        }
+    }
+    let message = page.message.take().unwrap_or_default();
+    let worker = Worker::start_from(before, || {});
+    let failed = worker.finish(page.wishes(ColorPage::saved_look));
+    failed.unwrap_or(message)
+}
+
+/// The window for calibrating colors.
+pub struct ColorWindow {
+    page: ColorPage,
+    cfg: AppConfig,
+}
+
+impl ColorWindow {
+    pub fn new(ctx: &egui::Context, cfg: AppConfig) -> Self {
+        theme::compact(ctx);
+        Self {
+            page: ColorPage::new(ctx, &cfg),
+            cfg,
+        }
+    }
+}
+
+impl eframe::App for ColorWindow {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.page.run_dialogs(frame);
+        self.page.tick(ctx, &self.cfg);
+        if self.page.close_now() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if ctx.input(|i| i.viewport().close_requested()) && self.page.is_dirty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.page.ask_before_closing();
+        }
+        self.page.show(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.page.finish();
+        super::bring_back(super::UI_TITLE);
+    }
+}
+
+/// A heading that leaves room for the rest.
+fn title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    ui.label(theme::bold(title, 16.0));
+    ui.label(RichText::new(subtitle).color(theme::TEXT_SECONDARY));
+    ui.add_space(6.0);
+}
+
+fn icon(ui: &mut egui::Ui, g: &str, tip: &str) -> egui::Response {
+    theme::sized_icon_button(ui, g, tip, 24.0)
+}
+
+/// Whether the profile was saved to Windows as well.
+fn kept(p: &Profile) -> bool {
+    p.parts.iter().any(|p| is_kept(&p.file))
 }
 
 fn muted(ui: &mut egui::Ui, text: &str) {
@@ -1876,11 +2225,11 @@ fn knob_track(knob: Knob) -> Vec<Color32> {
 
 /// The three curves, black at the bottom left.
 fn draw_curves(ui: &mut egui::Ui, s: &Settings) {
-    let size = Vec2::new(ui.available_width(), 96.0);
+    let size = ui.available_size();
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, egui::CornerRadius::same(8), theme::INPUT_BG);
-    let area = rect.shrink(6.0);
+    p.rect_filled(rect, egui::CornerRadius::same(6), theme::INPUT_BG);
+    let area = rect.shrink(4.0);
     let at = |x: f64, y: f64| {
         egui::pos2(
             area.left() + area.width() * x as f32,
@@ -1952,6 +2301,7 @@ mod tests {
         fn new(size: [f32; 2]) -> Self {
             let ctx = egui::Context::default();
             theme::apply_theme(&ctx);
+            theme::compact(&ctx);
             Self {
                 ctx,
                 size: size.into(),
@@ -1971,35 +2321,7 @@ mod tests {
                 ..Default::default()
             };
             let out = self.ctx.run(input, |ctx| {
-                let guiding = p.is_guiding();
-                if !guiding {
-                    egui::SidePanel::left("s")
-                        .exact_width(200.0)
-                        .show(ctx, |_| {});
-                }
-                let margin = match guiding {
-                    true => Margin::symmetric(24, 16),
-                    false => Margin {
-                        left: 28,
-                        right: 16,
-                        top: 24,
-                        bottom: 16,
-                    },
-                };
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::new().inner_margin(margin))
-                    .show(ctx, |ui| {
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.set_max_width(ui.available_width() - 12.0);
-                                match guiding {
-                                    true => p.draw_guide(ui),
-                                    false => p.draw(ui),
-                                }
-                            });
-                    });
-                p.draw_dialogs(ctx);
+                p.show(ctx);
             });
             self.shapes = out.shapes;
         }
@@ -2086,6 +2408,9 @@ mod tests {
             let mut bad = Vec::new();
             for (i, (text, r, clip, elided)) in texts.iter().enumerate() {
                 let clip = clip.intersect(window);
+                if r.top() < clip.top() - 1.0 || r.bottom() > clip.bottom() + 1.0 {
+                    bad.push(format!("needs scrolling: {text:?} {r:?} in {clip:?}"));
+                }
                 if r.left() < clip.left() - 1.0 || r.right() > clip.right() + 1.0 {
                     bad.push(format!("cut off: {text:?} {r:?} in {clip:?}"));
                 }
@@ -2113,21 +2438,20 @@ mod tests {
         assert!(bad.is_empty(), "{what} at {size:?}:\n{}", bad.join("\n"));
     }
 
-    const SIZES: [[f32; 2]; 5] = [
-        [760.0, 2600.0],
-        [860.0, 2600.0],
-        [1000.0, 2600.0],
-        [1400.0, 2600.0],
-        [2500.0, 2600.0],
-    ];
+    fn sizes(monitors: usize) -> [[f32; 2]; 3] {
+        let (small, usual) = (min_window_size(monitors), window_size(monitors));
+        [[small.x, HEIGHT], [usual.x, HEIGHT], [2500.0, HEIGHT]]
+    }
 
+    /// Every group of sliders fits without scrolling, whatever was moved.
     #[test]
-    fn nothing_is_cut_off_on_the_page() {
-        for size in SIZES {
-            for n in 0..=4 {
-                for advanced in [false, true] {
+    fn nothing_is_cut_off_in_the_window() {
+        for n in 0..=4 {
+            for size in sizes(n) {
+                for tab in [None, Some(0), Some(1), Some(2), Some(3)] {
                     let mut p = page(n);
-                    p.store.advanced = advanced;
+                    p.store.advanced = tab.is_some();
+                    p.tab = TABS[tab.unwrap_or(1)].0;
                     check("untouched", size, &mut p);
                     if n == 0 {
                         continue;
@@ -2137,37 +2461,49 @@ mod tests {
                             v.set(i, engine::PARAMS[i].min + 1.0);
                         }
                     }
-                    p.strength.insert("id0".into(), 0.55);
                     p.screen = Some(12);
                     p.locked.insert(("id0".into(), monitors::RED));
-                    check("every slider moved", size, &mut p);
-                    p.save_profile(None, "Evening with a rather long name for everyone")
+                    p.store.originals.insert("id0".into(), [(16, 40)].into());
+                    p.save_profile(None, "Evening with a rather long name", false)
                         .unwrap();
-                    p.save_profile(None, "Day").unwrap();
                     p.values.get_mut("id0").unwrap().set(0, 90.0);
-                    p.deleted = Some((p.store.profiles[0].clone(), 0, Vec::new()));
                     let mut s = Screenless::new(size);
                     s.settle(&mut p);
-                    let may = [&LONG[..], &["Evening with", "saved"]].concat();
-                    let bad = s.problems(&may);
-                    assert!(bad.is_empty(), "profiles at {size:?}:\n{}", bad.join("\n"));
+                    let bad = s.problems(&[&LONG[..], &["Evening with"]].concat());
+                    assert!(bad.is_empty(), "{tab:?} at {size:?}:\n{}", bad.join("\n"));
                 }
             }
         }
     }
 
     #[test]
+    fn the_notes_are_never_cut_off() {
+        for n in 1..=4 {
+            for [width, _] in sizes(n) {
+                let mut p = page(n);
+                p.values.get_mut("id0").unwrap().set(0, 90.0);
+                p.values.get_mut("id0").unwrap().set(engine::WHITES, 40.0);
+                p.strength.insert("id0".into(), 0.55);
+                p.save_profile(None, "Evening", false).unwrap();
+                p.delete(&p.store.editing.clone());
+                p.message = Some("Something rather long happened here. ".repeat(4));
+                check("notes", [width, HEIGHT + 200.0], &mut p);
+            }
+        }
+    }
+
+    #[test]
     fn nothing_is_cut_off_in_the_guide() {
-        for size in [[420.0, 900.0], [560.0, 900.0], [1400.0, 900.0]] {
+        for size in sizes(2) {
             let mut p = page(3);
             p.guided = Some(Guided::Setup { reference: None });
             check("guide setup", size, &mut p);
             let guide = || Guide::new("id1".into(), "id0".into(), Settings::default());
-            for step in 0..STEPS.len() {
+            for (step, s) in STEPS.iter().enumerate() {
                 let mut g = guide();
                 g.step = step;
                 p.guided = Some(Guided::Running(g));
-                check(STEPS[step].title, size, &mut p);
+                check(s.title, size, &mut p);
             }
             p.guided = Some(Guided::Halfway(guide()));
             check("halfway", size, &mut p);
@@ -2181,20 +2517,32 @@ mod tests {
     }
 
     #[test]
-    fn each_guide_step_fits_its_window() {
-        let mut p = page(2);
-        for step in 0..STEPS.len() {
-            let mut g = Guide::new("id1".into(), "id0".into(), Settings::default());
-            g.step = step;
-            p.guided = Some(Guided::Running(g));
-            let mut s = Screenless::new(GUIDE_SIZE.into());
+    fn the_dialogs_fit() {
+        let mut p = page(4);
+        for n in 0..3 {
+            p.dialog = Some(match n {
+                0 => p.save_as_dialog(false),
+                1 => Dialog::Closing,
+                _ => Dialog::Rename {
+                    id: String::new(),
+                    name: "Evening".into(),
+                },
+            });
+            let mut s = Screenless::new([MIN_WIDTH, HEIGHT]);
             s.settle(&mut p);
-            let low = s.texts().iter().map(|t| t.1.bottom()).fold(0.0, f32::max);
-            assert!(
-                low <= GUIDE_SIZE.y - 8.0,
-                "{} needs {low}",
-                STEPS[step].title
-            );
+            let inside = |t: &&(String, Rect, Rect, bool)| {
+                let w = Rect::from_min_size(Pos2::ZERO, s.size).shrink(4.0);
+                !w.contains_rect(t.1) && !t.3 && !t.0.contains(" + ")
+            };
+            let title = s.find(["Save color profile", "Save your colors?", "Rename profile"][n]);
+            assert!(title.y > 4.0);
+            let texts = s.texts();
+            let out: Vec<_> = texts
+                .iter()
+                .filter(|t| t.2.width() < 400.0)
+                .filter(inside)
+                .collect();
+            assert!(out.is_empty(), "{out:?}");
         }
     }
 
@@ -2207,12 +2555,8 @@ mod tests {
         let mut p = page(2);
         let mut s = Screenless::new([1000.0, 1600.0]);
         s.settle(&mut p);
-        let label = s
-            .texts()
-            .into_iter()
-            .find(|t| t.0.starts_with("Contrast"))
-            .unwrap();
-        let track = Pos2::new(label.1.left() + 40.0, label.1.bottom() + 14.0);
+        // On the first monitor's track, right of the name.
+        let track = Pos2::new(EDGE as f32 + LABEL + GAP + 40.0, s.find("Contrast").y);
         s.click(&mut p, track);
         assert_eq!(contrast(&p), 100.0, "a click moved it");
         s.drag(&mut p, track, 100.0, Modifiers::NONE);
@@ -2275,12 +2619,46 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_is_picked_from_the_list_and_saved_to_windows() {
+        let mut p = page(2);
+        p.values.get_mut("id0").unwrap().set(engine::CONTRAST, 90.0);
+        p.save_profile(None, "Day", false).unwrap();
+        p.turn_off();
+        for [width, _] in sizes(2) {
+            p.turn_off();
+            let mut s = Screenless::new([width, HEIGHT]);
+            s.settle(&mut p);
+            s.press(&mut p, "No profile");
+            let at = s.texts().into_iter().find(|t| t.0.starts_with("Day\n"));
+            let at = at.expect("the list didn't open").1.center();
+            s.click(&mut p, at);
+            s.settle(&mut p);
+            assert_eq!(contrast(&p), 90.0);
+        }
+        let mut s = Screenless::new([MIN_WIDTH, HEIGHT]);
+        s.settle(&mut p);
+        s.press(&mut p, glyph::MORE);
+        let bad = s.problems(&[]);
+        assert!(!bad.iter().any(|b| b.contains("scrolling")), "{bad:?}");
+        p.files = false;
+        s.press(&mut p, "Save to Windows calibration");
+        let note = p.shown.clone().unwrap().0;
+        assert!(note.contains("Windows' color settings"), "{note}");
+        // Hiding, and the choice of monitors.
+        s.press(&mut p, "Hide");
+        s.find("Until I move the mouse");
+        s.press(&mut p, "Monitors");
+        s.press(&mut p, "BenQ EW270Q");
+        assert_eq!(p.chosen().len(), 1);
+    }
+
+    #[test]
     fn profiles_can_be_used_renamed_deleted_and_brought_back() {
         let mut p = page(2);
         p.values.get_mut("id0").unwrap().set(engine::CONTRAST, 90.0);
-        p.save_profile(None, "A").unwrap();
+        p.save_profile(None, "A", false).unwrap();
         p.values.get_mut("id0").unwrap().set(engine::CONTRAST, 80.0);
-        p.save_profile(None, "B").unwrap();
+        p.save_profile(None, "B", false).unwrap();
         let ids: Vec<_> = p.store.profiles.iter().map(|p| p.id.clone()).collect();
         p.use_profile(&ids[0]);
         assert_eq!(contrast(&p), 90.0);
@@ -2323,7 +2701,7 @@ mod tests {
         for step in &STEPS[..PURE_STEPS] {
             assert_eq!(p.screens[p.screen.unwrap()].name, step.screen);
             let (_, _, _, high) = step.knobs[step.knobs.len() - 1];
-            let at = s.find(high) - Vec2::new(150.0, 18.0);
+            let at = s.find(high) - Vec2::new(100.0, 18.0);
             s.drag(&mut p, at, 40.0, Modifiers::NONE);
             s.press(&mut p, "They match, next");
         }
@@ -2375,7 +2753,7 @@ mod tests {
         p.values.get_mut("id0").unwrap().set(engine::CONTRAST, 90.0);
         assert!(matches!(p.look(&m), Look::Live(_)));
         assert_eq!(p.saved_look(&m), Look::Previous(None));
-        p.save_profile(None, "A").unwrap();
+        p.save_profile(None, "A", false).unwrap();
         p.store.profiles[0].parts[0].file = "Keystone A.icc".into();
         assert_eq!(p.look(&m), Look::Profile("Keystone A.icc".into()));
         p.compare = true;

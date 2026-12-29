@@ -4,7 +4,7 @@
 use super::engine::Settings;
 use super::icc::Tuning;
 use super::monitors::{self, Control, Monitor};
-use super::store::{is_ours, Store};
+use super::store::{is_kept, is_ours, Store};
 use super::{icc, monitors::PICTURE_MODE};
 use crate::core::display;
 use std::collections::{BTreeMap, HashMap};
@@ -61,6 +61,11 @@ pub struct Worker {
 impl Worker {
     /// `wake` is called after every event.
     pub fn start(wake: impl Fn() + Send + 'static) -> Self {
+        Self::start_from(HashMap::new(), wake)
+    }
+
+    /// `looks` is what is known to be on the screens already.
+    pub fn start_from(looks: HashMap<String, Look>, wake: impl Fn() + Send + 'static) -> Self {
         let inbox = Arc::new((Mutex::new(Inbox::default()), Condvar::new()));
         let (tx, events) = std::sync::mpsc::channel();
         let theirs = inbox.clone();
@@ -69,7 +74,7 @@ impl Worker {
                 let _ = tx.send(e);
                 wake();
             };
-            run(&theirs, &send);
+            run(&theirs, looks, &send);
         });
         Self {
             inbox,
@@ -83,8 +88,8 @@ impl Worker {
         self.inbox.1.notify_one();
     }
 
-    /// Carries out these last wishes and waits for it.
-    pub fn finish(mut self, wishes: Vec<Wish>) {
+    /// Carries out these last wishes and waits for it. Returns what went wrong.
+    pub fn finish(mut self, wishes: Vec<Wish>) -> Option<String> {
         {
             let mut i = self.inbox.0.lock().unwrap();
             i.wishes = Some(wishes);
@@ -94,6 +99,10 @@ impl Worker {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        self.events.try_iter().find_map(|e| match e {
+            Event::Failed(e) => Some(e),
+            _ => None,
+        })
     }
 }
 
@@ -104,8 +113,7 @@ fn layout() -> Vec<(String, i32, i32)> {
     l
 }
 
-fn run(inbox: &(Mutex<Inbox>, Condvar), send: &dyn Fn(Event)) {
-    let mut looks: HashMap<String, Look> = HashMap::new();
+fn run(inbox: &(Mutex<Inbox>, Condvar), mut looks: HashMap<String, Look>, send: &dyn Fn(Event)) {
     let mut controls: HashMap<String, BTreeMap<u8, u32>> = HashMap::new();
     let mut wishes: Vec<Wish> = Vec::new();
     let mut seen = layout();
@@ -195,12 +203,17 @@ fn show(m: &Monitor, from: Option<&Look>, to: &Look, send: &dyn Fn(Event)) {
     match to {
         Look::Previous(before) => {
             stop_ours(m);
-            if let Some(before) = before {
-                if monitors::current_profile(m).as_ref() != Some(before) {
+            let now = monitors::current_profile(m);
+            match before {
+                Some(before) if now.as_ref() != Some(before) => {
                     if let Err(e) = monitors::use_profile(m, before) {
                         send(Event::Failed(e));
                     }
                 }
+                Some(_) => {}
+                // There is nothing else to use, so even the saved one has to go.
+                None if from.is_some() => stop_all(m, is_kept),
+                None => {}
             }
             // Curves loaded by something else are only touched if they were replaced.
             if from.is_some() {
@@ -260,15 +273,19 @@ fn assign(m: &Monitor, file: &str) -> Result<(), String> {
 }
 
 fn note_found(m: &Monitor, now: Option<&String>, send: &dyn Fn(Event)) {
-    if let Some(name) = now.filter(|n| !is_ours(n)) {
+    if let Some(name) = now.filter(|n| !is_ours(n) && !is_kept(n)) {
         send(Event::Found(m.id.clone(), name.clone()));
     }
 }
 
 fn stop_ours(m: &Monitor) {
+    stop_all(m, is_ours);
+}
+
+fn stop_all(m: &Monitor, which: fn(&str) -> bool) {
     // More than one can be left behind after a crash.
     for _ in 0..8 {
-        match monitors::current_profile(m).filter(|n| is_ours(n)) {
+        match monitors::current_profile(m).filter(|n| which(n)) {
             Some(name) if monitors::stop_profile(m, &name) => {}
             _ => return,
         }
@@ -330,6 +347,7 @@ mod tests {
         fn drop(&mut self) {
             let Self(m, profile, ramp, controls) = self;
             stop_ours(m);
+            stop_all(m, is_kept);
             if let Some(p) = profile {
                 if monitors::current_profile(m).as_ref() != Some(p) {
                     let _ = monitors::use_profile(m, p);
@@ -404,7 +422,7 @@ mod tests {
                 sliders: s,
                 ..Default::default()
             };
-            let path = store::write_file("Self test", &mut part, m).unwrap();
+            let path = store::write_file("Self test", &mut part, m, false).unwrap();
             monitors::install_profile(&path).unwrap();
             wish(Look::Profile(part.file.clone()), &[]);
             let current = || monitors::current_profile(m);
@@ -416,6 +434,33 @@ mod tests {
                 current().as_ref() != Some(&part.file)
             });
             assert_eq!(ramp(), Some(neutral));
+
+            // One that is kept in Windows stays there under others.
+            let mut kept = part.clone();
+            let path = store::write_file("Self test", &mut kept, m, true).unwrap();
+            monitors::install_profile(&path).unwrap();
+            wish(Look::Profile(kept.file.clone()), &[]);
+            wait(&w, "the kept profile", || {
+                current().as_ref() == Some(&kept.file)
+            });
+            wish(Look::Live(s), &[]);
+            let noted = wait(&w, "live over the kept one", || ramp() == Some(live));
+            assert!(!noted.iter().any(|e| matches!(e, Event::Found(..))));
+            assert_ne!(current().as_ref(), Some(&kept.file));
+            wish(Look::Profile(kept.file.clone()), &[]);
+            wait(&w, "back to the kept one", || {
+                current().as_ref() == Some(&kept.file)
+            });
+            wish(Look::Previous(found.clone()), &[]);
+            wait(&w, "the one from before", || current() == before.0);
+            wish(Look::Profile(kept.file.clone()), &[]);
+            wait(&w, "the kept one once more", || {
+                current().as_ref() == Some(&kept.file)
+            });
+            wish(Look::Previous(None), &[]);
+            wait(&w, "nothing of ours", || {
+                current().is_none_or(|n| !store::is_ours(&n) && !store::is_kept(&n))
+            });
 
             let light = controls.iter().find(|c| c.0 == monitors::BACKLIGHT);
             let mut dimmed = true;
@@ -444,6 +489,7 @@ mod tests {
                 controls: BTreeMap::new(),
             }]);
             store::delete_file(&part);
+            store::delete_file(&kept);
             monitors::uninstall_profile("Keystone neutral.icc");
             assert_eq!(monitors::current_profile(m), before.0);
             assert_eq!(monitors::read_ramp(&m.device), Some(neutral));

@@ -1,14 +1,10 @@
 //! A slider for fine work: it never jumps to the pointer, and moves slowly.
 
 use super::theme::{self, glyph};
-use eframe::egui::{self, Color32, CornerRadius, Mesh, RichText, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Mesh, Stroke, Vec2};
 
 pub struct Slider<'a> {
     pub label: &'a str,
-    /// What it does, in a few words.
-    pub hint: &'a str,
-    /// What the two ends mean, written under the track.
-    pub ends: Option<(&'a str, &'a str)>,
     pub min: f64,
     pub max: f64,
     /// Where it does nothing. Shown as 0.
@@ -16,6 +12,8 @@ pub struct Slider<'a> {
     pub decimals: usize,
     /// The colors along the track.
     pub track: &'a [Color32],
+    /// Whether it goes both ways from neutral. Without, it is a plain value from 0 up.
+    pub signed: bool,
     /// Follows the pointer one to one, and is slow with Shift instead of by itself.
     pub direct: bool,
 }
@@ -23,103 +21,69 @@ pub struct Slider<'a> {
 pub const HELP: &str = "Drag anywhere on it. Hold Ctrl for fast or Shift for extra fine. \
                         Arrow keys work too, and a double-click resets it.";
 
-/// Returns whether the value changed.
+pub const HEIGHT: f32 = 22.0;
+const NUMBER: f32 = 42.0;
+const RESET: f32 = 16.0;
+/// What is to the right of the track.
+pub const AFTER_TRACK: f32 = NUMBER + RESET + 2.0;
+
+/// Track, number and reset button in one line, as wide as there is room for. Returns
+/// whether the value changed.
 pub fn show(ui: &mut egui::Ui, id: egui::Id, value: &mut f64, s: &Slider) -> bool {
-    let least = 0.5 * 10f64.powi(-(s.decimals as i32));
-    let off = (*value - s.neutral).abs() > least;
-    draw(ui, id, value, s, off, true)
-}
-
-/// For a value from 0 up that has no neutral position.
-pub fn show_plain(ui: &mut egui::Ui, id: egui::Id, value: &mut f64, s: &Slider) -> bool {
-    draw(ui, id, value, s, false, false)
-}
-
-fn draw(
-    ui: &mut egui::Ui,
-    id: egui::Id,
-    value: &mut f64,
-    s: &Slider,
-    off: bool,
-    signed: bool,
-) -> bool {
     let before = *value;
-    let width = ui.available_width();
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-        header(ui, width, value, s, off, signed);
-        track(ui, id, width, value, s, signed);
-        if let Some((low, high)) = s.ends {
-            ui.allocate_ui_with_layout(
-                Vec2::new(width, 16.0),
-                egui::Layout::right_to_left(egui::Align::Min),
-                |ui| {
-                    let small = |t: &str| {
-                        let text = RichText::new(t).size(12.0).color(theme::TEXT_MUTED);
-                        egui::Label::new(text).selectable(false)
-                    };
-                    ui.add(small(high));
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
-                        ui.add(small(low).truncate());
-                    });
-                },
-            );
-        }
-    });
+    let size = Vec2::new(ui.available_width(), HEIGHT);
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 1.0;
+            track(ui, id, size.x - AFTER_TRACK, value, s, s.signed);
+            number(ui, value, s);
+            let least = 0.5 * 10f64.powi(-(s.decimals as i32));
+            if s.signed && (*value - s.neutral).abs() > least {
+                if theme::sized_icon_button(ui, glyph::UNDO, "Reset", RESET).clicked() {
+                    *value = s.neutral;
+                }
+            } else {
+                ui.add_space(RESET);
+            }
+        },
+    );
     *value = value.clamp(s.min, s.max);
     *value != before
 }
 
-fn header(ui: &mut egui::Ui, width: f32, value: &mut f64, s: &Slider, off: bool, signed: bool) {
-    let layout = egui::Layout::right_to_left(egui::Align::Center);
-    ui.allocate_ui_with_layout(Vec2::new(width, 24.0), layout, |ui| {
-        let mut shown = *value - s.neutral;
-        let decimals = s.decimals;
-        let number = egui::DragValue::new(&mut shown)
-            .speed((s.max - s.min) / 1000.0)
-            .range(s.min - s.neutral..=s.max - s.neutral)
-            .update_while_editing(false)
-            .custom_formatter(move |v, _| {
-                if !signed {
-                    return format!("{v:.decimals$}");
-                }
-                let text = format!("{v:+.decimals$}");
-                match text.trim_start_matches(['+', '-', '0', '.']).is_empty() {
-                    true => "0".into(),
-                    false => text,
-                }
-            });
-        ui.spacing_mut().interact_size = Vec2::new(52.0, 22.0);
-        ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
-        if ui.add(number).on_hover_text("Click to type").changed() {
-            *value = shown + s.neutral;
-        }
-        if off && theme::sized_icon_button(ui, glyph::UNDO, "Reset", 22.0).clicked() {
-            *value = s.neutral;
-        }
-        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            let mut job = egui::text::LayoutJob::default();
-            let font = |size| egui::FontId::proportional(size);
-            let plain = |f, color| egui::TextFormat::simple(f, color);
-            job.append(s.label, 0.0, plain(font(13.5), theme::TEXT_PRIMARY));
-            if !s.hint.is_empty() {
-                let mut both = job.clone();
-                both.append(s.hint, 8.0, plain(font(12.0), theme::TEXT_MUTED));
-                // Where there is no room for the hint, it is only in the tooltip.
-                if ui.fonts(|f| f.layout_job(both.clone())).size().x <= ui.available_width() {
-                    job = both;
-                }
+fn number(ui: &mut egui::Ui, value: &mut f64, s: &Slider) {
+    let mut shown = *value - s.neutral;
+    let (decimals, signed) = (s.decimals, s.signed);
+    let number = egui::DragValue::new(&mut shown)
+        .speed((s.max - s.min) / 1000.0)
+        .range(s.min - s.neutral..=s.max - s.neutral)
+        .update_while_editing(false)
+        .custom_formatter(move |v, _| {
+            if !signed {
+                return format!("{v:.decimals$}");
             }
-            ui.add(egui::Label::new(job).selectable(false).truncate())
-                .on_hover_text(format!("{} {}\n{HELP}", s.label, s.hint));
+            let text = format!("{v:+.decimals$}");
+            match text.trim_start_matches(['+', '-', '0', '.']).is_empty() {
+                true => "0".into(),
+                false => text,
+            }
         });
-    });
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size = Vec2::new(NUMBER, 18.0);
+        ui.spacing_mut().button_padding = Vec2::new(1.0, 1.0);
+        let r = ui.add_sized([NUMBER, 18.0], number);
+        r.on_hover_text("Click to type").changed()
+    })
+    .inner
+    .then(|| *value = shown + s.neutral);
 }
 
 fn track(ui: &mut egui::Ui, id: egui::Id, width: f32, value: &mut f64, s: &Slider, signed: bool) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 20.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, HEIGHT), egui::Sense::hover());
     let resp = ui.interact(rect, id, egui::Sense::click_and_drag());
-    let bar = rect.shrink2(Vec2::new(8.0, 6.0));
+    let bar = rect.shrink2(Vec2::new(8.0, 7.5));
     let span = s.max - s.min;
 
     let mods = ui.input(|i| i.modifiers);
@@ -161,7 +125,7 @@ fn track(ui: &mut egui::Ui, id: egui::Id, width: f32, value: &mut f64, s: &Slide
     gradient(p, bar, s.track, if signed { middle } else { 0.5 });
     let at = |v: f64| bar.left() + bar.width() * ((v - s.min) / span) as f32;
     if signed {
-        let line = rect.top() + 1.0..=bar.top() - 1.0;
+        let line = rect.top() + 2.0..=bar.top() - 1.0;
         p.vline(at(s.neutral), line, Stroke::new(1.0_f32, theme::TEXT_MUTED));
     }
     let active = resp.hovered() || resp.dragged() || resp.has_focus();

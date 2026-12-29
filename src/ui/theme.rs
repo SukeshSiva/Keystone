@@ -51,12 +51,12 @@ pub mod glyph {
     pub const COPY: &str = "\u{E8C8}";
     pub const NOTE: &str = "\u{E70B}";
     pub const BACK: &str = "\u{E72B}";
-    pub const COLOR: &str = "\u{E790}";
     pub const MORE: &str = "\u{E712}";
     pub const UNDO: &str = "\u{E7A7}";
     pub const REDO: &str = "\u{E7A6}";
     pub const PREVIOUS: &str = "\u{E76B}";
     pub const NEXT: &str = "\u{E76C}";
+    pub const PICTURE: &str = "\u{E8B9}";
 }
 
 fn semibold() -> FontFamily {
@@ -147,6 +147,22 @@ pub fn apply_theme(ctx: &egui::Context) {
         style.text_styles.insert(kind, FontId::proportional(size));
     }
     ctx.set_style(style);
+}
+
+/// Everything a little smaller and closer together, for a window that shouldn't take
+/// much of the screen.
+pub fn compact(ctx: &egui::Context) {
+    ctx.style_mut(|style| {
+        style.spacing.item_spacing = Vec2::new(6.0, 5.0);
+        style.spacing.button_padding = Vec2::new(8.0, 3.0);
+        style.spacing.interact_size.y = 24.0;
+        style.spacing.window_margin = Margin::same(12);
+        let heading = FontId::new(15.0, semibold());
+        style.text_styles.insert(egui::TextStyle::Heading, heading);
+        for kind in [egui::TextStyle::Body, egui::TextStyle::Button] {
+            style.text_styles.insert(kind, FontId::proportional(13.0));
+        }
+    });
 }
 
 pub fn bold(text: impl Into<String>, size: f32) -> RichText {
@@ -421,4 +437,26 @@ pub fn swatch(
         egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, active, name)
     });
     resp.on_hover_text(name)
+}
+
+/// A list to choose from that is exactly this wide, and shortens what doesn't fit.
+pub fn dropdown(
+    ui: &mut egui::Ui,
+    id: &str,
+    text: impl Into<egui::WidgetText>,
+    (width, height): (f32, f32),
+    list: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let size = Vec2::new(width, ui.spacing().interact_size.y);
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(text)
+            .width(width)
+            .height(height)
+            .truncate()
+            .show_ui(ui, list)
+            .response
+    })
+    .inner
 }

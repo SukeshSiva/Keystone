@@ -40,6 +40,13 @@ fn main() {
         return;
     }
 
+    if args.color {
+        if let Err(e) = ui::run_color(cfg) {
+            AppConfig::log(&format!("Color window error: {e}"));
+        }
+        return;
+    }
+
     if args.panel || args.controls {
         if let Err(e) = ui::run_panel(msgs, args.controls) {
             AppConfig::log(&format!("Panel error: {e}"));
