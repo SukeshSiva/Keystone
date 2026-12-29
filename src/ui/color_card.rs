@@ -3,6 +3,7 @@
 
 use super::color;
 use super::theme;
+use crate::color::monitors;
 use crate::color::store::Store;
 use crate::config::AppConfig;
 use crate::core::display::MonitorInfo;
@@ -24,7 +25,7 @@ impl ColorCard {
         &mut self,
         ui: &mut egui::Ui,
         cfg: &AppConfig,
-        monitors: &[MonitorInfo],
+        list: &[MonitorInfo],
     ) -> Option<String> {
         let mut message = None;
         if self.switching.as_ref().is_some_and(|t| t.is_finished()) {
@@ -34,6 +35,9 @@ impl ColorCard {
         if saved != self.seen {
             self.seen = saved;
             self.store = Store::load();
+            for m in monitors::connected(|_, own| own.to_owned()) {
+                self.store.follow(&m.id, monitors::current_profile(&m));
+            }
         }
         let calibrating = super::is_open(super::COLOR_TITLE);
         let busy = self.switching.is_some();
@@ -58,7 +62,7 @@ impl ColorCard {
             ui.label(RichText::new(text).size(12.0).color(theme::TEXT_MUTED));
             ui.add_space(4.0);
 
-            for m in monitors.iter().filter(|m| m.is_active) {
+            for m in list.iter().filter(|m| m.is_active) {
                 let id = m.stable_id.as_str();
                 let used = self.store.in_use(id);
                 let detail = match calibrating {

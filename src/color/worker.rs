@@ -60,7 +60,14 @@ struct Known {
 }
 
 /// How often to ask, a few seconds apart, before believing that a monitor has no more.
-const ASK: u32 = 15;
+const ASK: u32 = 8;
+
+/// Whether the mouse button is down, as when a window or a slider is dragged. Reading
+/// from a monitor holds up the whole desktop for a moment, which shows then.
+fn dragging() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    unsafe { GetAsyncKeyState(VK_LBUTTON as i32) < 0 }
+}
 
 impl Known {
     fn take(&mut self, list: &[(u8, Control)]) {
@@ -225,7 +232,16 @@ fn run(inbox: &(Mutex<Inbox>, Condvar), mut looks: HashMap<String, Look>, send: 
             let first = !controls.contains_key(id);
             let known = controls.entry(id.clone()).or_default();
             let missing = !monitors::complete(&w.monitor, |c| known.now.contains_key(&c));
-            if first || (!stop && (ask || (missing && known.asked < ASK && !fresh))) {
+            let read = first || (!stop && (ask || (missing && known.asked < ASK && !fresh)));
+            if read && !stop && dragging() {
+                // Right after it.
+                pause = Duration::from_millis(250);
+                done = false;
+                if first {
+                    controls.remove(id);
+                    continue;
+                }
+            } else if read {
                 known.asked += 1;
                 let list = monitors::read_controls(&w.monitor);
                 known.take(&list);
@@ -366,7 +382,6 @@ fn clear(m: &Monitor, send: &dyn Fn(Event)) {
         return;
     };
     note_found(m, Some(&other), send);
-    const NAME: &str = "Keystone neutral.icc";
     let tuning = Tuning {
         monitor: String::new(),
         model: String::new(),
@@ -374,7 +389,7 @@ fn clear(m: &Monitor, send: &dyn Fn(Event)) {
         sliders: Settings::default(),
     };
     let data = || Ok(icc::build("Keystone neutral", &tuning, None));
-    if let Err(e) = assign(m, NAME, data) {
+    if let Err(e) = assign(m, store::NEUTRAL, data) {
         send(Event::Failed(e));
     }
 }
@@ -514,7 +529,7 @@ mod tests {
                 sliders: s,
                 ..Default::default()
             };
-            part.install(false).unwrap();
+            part.install().unwrap();
             let look = |p: &Profile| Look::Profile(p.file.clone(), PathBuf::new());
             wish(look(&part), &[]);
             let current = || monitors::current_profile(m);
@@ -529,7 +544,7 @@ mod tests {
 
             // One that is kept in Windows stays there under others.
             let mut kept = part.clone();
-            kept.install(true).unwrap();
+            kept.install().unwrap();
             wish(look(&kept), &[]);
             wait(&w, "the kept profile", || {
                 current().as_ref() == Some(&kept.file)

@@ -9,6 +9,9 @@ pub struct Slider<'a> {
     pub max: f64,
     /// Where it does nothing. Shown as 0.
     pub neutral: f64,
+    /// Where a reset goes: the value in the selected profile, or neutral.
+    pub home: Option<f64>,
+    pub home_name: &'a str,
     pub decimals: usize,
     /// The colors along the track.
     pub track: &'a [Color32],
@@ -40,12 +43,17 @@ pub fn show(ui: &mut egui::Ui, id: egui::Id, value: &mut f64, s: &Slider) -> boo
             track(ui, id, size.x - AFTER_TRACK, value, s, s.signed);
             number(ui, value, s);
             let least = 0.5 * 10f64.powi(-(s.decimals as i32));
-            if s.signed && (*value - s.neutral).abs() > least {
-                if theme::sized_icon_button(ui, glyph::UNDO, "Reset", RESET).clicked() {
-                    *value = s.neutral;
+            match s.home.filter(|h| (*value - h).abs() > least) {
+                Some(home) => {
+                    let tip = match s.home_name {
+                        "" => "Reset".to_owned(),
+                        name => format!("Back to {name}"),
+                    };
+                    if theme::sized_icon_button(ui, glyph::UNDO, &tip, RESET).clicked() {
+                        *value = home;
+                    }
                 }
-            } else {
-                ui.add_space(RESET);
+                None => ui.add_space(RESET),
             }
         },
     );
@@ -97,8 +105,8 @@ fn track(ui: &mut egui::Ui, id: egui::Id, width: f32, value: &mut f64, s: &Slide
         };
         *value += resp.drag_delta().x as f64 * per_point;
     }
-    if signed && resp.double_clicked() {
-        *value = s.neutral;
+    if let Some(home) = s.home.filter(|_| resp.double_clicked()) {
+        *value = home;
     }
     if resp.clicked() || resp.drag_started() {
         resp.request_focus();
@@ -127,6 +135,11 @@ fn track(ui: &mut egui::Ui, id: egui::Id, width: f32, value: &mut f64, s: &Slide
     if signed {
         let line = rect.top() + 2.0..=bar.top() - 1.0;
         p.vline(at(s.neutral), line, Stroke::new(1.0_f32, theme::TEXT_MUTED));
+    }
+    if let Some(home) = s.home.filter(|h| (h - s.neutral).abs() > span / 200.0) {
+        // Where the selected profile has it.
+        let line = bar.bottom() + 1.0..=rect.bottom() - 2.0;
+        p.vline(at(home), line, Stroke::new(2.0_f32, theme::AMBER));
     }
     let active = resp.hovered() || resp.dragged() || resp.has_focus();
     let center = egui::pos2(at(now), bar.center().y);

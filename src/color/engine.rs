@@ -211,6 +211,7 @@ impl Settings {
         (self.0[i] - PARAMS[i].default).abs() < 1e-9
     }
 
+    #[cfg(test)]
     pub fn reset(&mut self, sliders: impl IntoIterator<Item = usize>) {
         for i in sliders {
             self.0[i] = PARAMS[i].default;

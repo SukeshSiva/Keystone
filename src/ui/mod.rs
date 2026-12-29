@@ -134,7 +134,6 @@ pub fn run_color(cfg: AppConfig) -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title(COLOR_TITLE)
             .with_icon(window_icon())
-            .with_transparent(true)
             .with_inner_size(color::window_size(2))
             .with_min_inner_size(color::min_window_size(1))
             .with_maximize_button(false)
@@ -146,10 +145,7 @@ pub fn run_color(cfg: AppConfig) -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             theme::apply_theme(&cc.egui_ctx);
-            let hwnd = find_own_window(COLOR_TITLE);
-            if !hwnd.is_null() {
-                glass::backdrop(hwnd);
-            }
+            // No glass: it would take on the colors behind it.
             Ok(Box::new(color::ColorWindow::new(&cc.egui_ctx, cfg)))
         }),
     )

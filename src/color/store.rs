@@ -63,14 +63,11 @@ impl Profile {
         icc::build(&title, &tuning, reported.as_ref())
     }
 
-    /// Gives it to Windows under a new name, because Windows caches profiles by theirs.
-    /// `keep` makes it one that stands on its own in Windows' color settings.
-    pub fn install(&mut self, keep: bool) -> Result<(), String> {
+    /// Gives it to Windows, which uses it from then on without Keystone. Always under a
+    /// new name, because Windows caches profiles by theirs.
+    pub fn install(&mut self) -> Result<(), String> {
         let (monitor, name) = (file_safe(&self.monitor), file_safe(&self.name));
-        let file = match keep {
-            true => format!("{monitor} - {name} (Keystone {}).icc", new_id()),
-            false => format!("Keystone {monitor} {name} {}.icc", new_id()),
-        };
+        let file = format!("{monitor} - {name} (Keystone {}).icc", new_id());
         give_to_windows(&file, &self.bytes())?;
         self.file = file;
         Ok(())
@@ -81,8 +78,6 @@ impl Profile {
 #[serde(default)]
 pub struct Store {
     pub advanced: bool,
-    /// Whether new profiles are also saved to Windows.
-    pub to_windows: bool,
     /// The two monitors to calibrate, when there are more.
     pub pair: Vec<String>,
     pub profiles: Vec<Profile>,
@@ -281,6 +276,42 @@ impl Store {
         Some(self.profiles.remove(i))
     }
 
+    /// Goes along with what Windows uses on a monitor now, as it can be changed in
+    /// Windows' own color settings.
+    pub fn follow(&mut self, monitor_id: &str, now: Option<String>) {
+        // A neutral one is there only during calibration, or after a crash.
+        let Some(now) = now.filter(|n| !is_neutral(n)) else {
+            return;
+        };
+        let id = self.of(monitor_id).find(|p| p.file == now);
+        let id = id.map(|p| p.id.clone());
+        let before = self.active.get(monitor_id).cloned();
+        if id.is_none() {
+            if is_ours(&now) || is_kept(&now) {
+                return;
+            }
+            // To be left alone, or put back later.
+            self.previous.insert(monitor_id.to_owned(), now);
+        }
+        if id == before {
+            return;
+        }
+        // Edits that were going on stay. Sliders that only showed the old one don't.
+        let old = self.in_use(monitor_id).map(|p| p.sliders);
+        let old = old.unwrap_or_default();
+        if self.draft.get(monitor_id).is_some_and(|d| d.same(&old)) {
+            self.draft.remove(monitor_id);
+        }
+        match id {
+            Some(id) => {
+                self.active.insert(monitor_id.to_owned(), id);
+            }
+            None => {
+                self.active.remove(monitor_id);
+            }
+        }
+    }
+
     /// Remembers whatever profile is there now, unless Keystone made it.
     pub fn note_previous(&mut self, monitor_id: &str, now: Option<String>) {
         if let Some(name) = now.filter(|n| !is_ours(n) && !is_kept(n)) {
@@ -289,12 +320,18 @@ impl Store {
     }
 }
 
+pub const NEUTRAL: &str = "Keystone neutral.icc";
+
+fn is_neutral(file: &str) -> bool {
+    file == NEUTRAL
+}
+
+/// Files that are there only for a while. Version 3.2 also named profiles like this.
 pub fn is_ours(file: &str) -> bool {
     file.starts_with("Keystone ")
 }
 
-/// Whether Keystone saved this file to Windows for good. It stays in Windows' color
-/// settings when another look is used or its profile is deleted here.
+/// Whether this is a profile that Keystone handed over to Windows.
 pub fn is_kept(file: &str) -> bool {
     !is_ours(file) && file.contains(" (Keystone ") && file.ends_with(").icc")
 }
@@ -498,6 +535,36 @@ mod tests {
         assert!(!text.contains("parts"));
         let again = serde_json::from_str::<Store>(&text).unwrap().split();
         assert_eq!((again.profiles, again.active), (s.profiles, s.active));
+    }
+
+    #[test]
+    fn what_windows_uses_is_what_counts() {
+        let mut s = Store::default();
+        let mut add = |name: &str, contrast: f64| {
+            let mut p = profile("1", name, contrast);
+            p.file = format!("Monitor 1 - {name} (Keystone 1).icc");
+            s.put(p.clone());
+            (s.by_name("1", name).unwrap().id.clone(), p.file, p.sliders)
+        };
+        let (day, night) = (add("Day", 90.0), add("Night", 70.0));
+        s.active.insert("1".into(), day.0.clone());
+        s.draft.insert("1".into(), day.2);
+        s.follow("1", Some(NEUTRAL.into()));
+        s.follow("1", None);
+        s.follow("1", Some("Keystone old.icc".into()));
+        s.follow("1", Some(day.1));
+        assert_eq!((s.active["1"].clone(), s.draft.len()), (day.0, 1));
+        // Another one was chosen in Windows.
+        s.follow("1", Some(night.1));
+        assert_eq!((s.active["1"].clone(), s.draft.len()), (night.0, 0));
+        // One from elsewhere. Unsaved sliders stay.
+        s.draft.insert("1".into(), profile("1", "", 50.0).sliders);
+        s.follow("1", Some("Factory.icc".into()));
+        assert!(s.active.is_empty() && s.draft.len() == 1);
+        assert_eq!(s.previous["1"], "Factory.icc");
+        // And another, with none of ours in use.
+        s.follow("1", Some("Mine.icc".into()));
+        assert_eq!(s.previous["1"], "Mine.icc");
     }
 
     #[test]

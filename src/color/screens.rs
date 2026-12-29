@@ -85,6 +85,10 @@ pub fn all() -> Vec<Screen> {
             "Darkest and brightest",
             grays(&[0, 5, 10, 20, 30, 225, 235, 245, 250, 255]),
         ),
+        draw(GRAYS, "Gray and its shades", |x, y, _| match y < 0.6 {
+            true => [128.0 / 255.0; 3],
+            false => [[32.0, 80.0, 128.0, 176.0, 224.0][((x * 5.0) as usize).min(4)] / 255.0; 3],
+        }),
         draw(GRAYS, "Smooth ramps", smooth_gray),
         draw(GRAYS, "Tinted grays", tinted_grays),
         bars(
@@ -106,6 +110,15 @@ pub fn all() -> Vec<Screen> {
                 0xF4C7C3, 0xFCE8B2, 0xD5E8C8, 0xB7E1CD, 0xC3DDF4, 0xCFCBEF, 0xEBC9E4, 0xE9E4DA,
             ],
         ),
+        draw(COLORS, "Red and its shades", |x, y, _| {
+            pure_and_shades(x, y, 0)
+        }),
+        draw(COLORS, "Green and its shades", |x, y, _| {
+            pure_and_shades(x, y, 3)
+        }),
+        draw(COLORS, "Blue and its shades", |x, y, _| {
+            pure_and_shades(x, y, 5)
+        }),
         bars(COLORS, "Shades of red", shades(0)),
         bars(COLORS, "Shades of green", shades(3)),
         bars(COLORS, "Shades of blue", shades(5)),
@@ -153,6 +166,15 @@ pub fn all() -> Vec<Screen> {
         }
     }
     l
+}
+
+/// The pure color, over five shades of it: brightness and contrast hardly show on the
+/// pure color alone.
+fn pure_and_shades(x: f64, y: f64, band: usize) -> V3 {
+    match y < 0.6 {
+        true => from_hsv(engine::BAND_HUES[band], 1.0, 1.0),
+        false => shade_rows(((x * 5.0).floor().min(4.0) + 0.5) / 5.0, 0.0, [band; 3]),
+    }
 }
 
 /// A picture of the user's own.
@@ -622,6 +644,23 @@ mod tests {
         {
             let px = s.pixels(200, 100).unwrap();
             assert_eq!((px[0], px[20_000 - 1]), (c, c), "{}", s.name);
+        }
+    }
+
+    #[test]
+    fn the_guide_shows_the_pure_color_and_its_shades() {
+        for (name, pure) in [
+            ("Gray and its shades", 0x808080),
+            ("Red and its shades", 0xFF0000),
+            ("Green and its shades", 0x00FF00),
+            ("Blue and its shades", 0x0000FF),
+        ] {
+            let s = all().into_iter().find(|s| s.name == name).unwrap();
+            let px = s.pixels(200, 100).unwrap();
+            assert!(px[..200 * 59].iter().all(|p| *p == pure), "{name}");
+            let mut below: Vec<u32> = px[200 * 99..].to_vec();
+            below.dedup();
+            assert_eq!(below.len(), 5, "{name}");
         }
     }
 
