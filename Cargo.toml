@@ -1,9 +1,9 @@
 [package]
 name = "keystone-rs"
-version = "3.3.0"
+version = "3.4.0"
 edition = "2021"
 build = "build.rs"
-description = "Ultra-lightweight Windows tray utility hub: sticky notes, Hyper Key, Keep Awake, display presets and app launcher"
+description = "Windows 11 tray app that matches monitor colors, with display presets, a Hyper Key, app shortcuts, sticky notes and keep-awake"
 
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }

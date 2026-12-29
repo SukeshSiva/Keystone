@@ -5,8 +5,9 @@ use super::slider::{self, Slider};
 use super::theme::{self, glyph};
 use crate::color::badge::Badge;
 use crate::color::engine::{self, Settings, BAND, BANDS, BAND_HUES, V3};
-use crate::color::guide::{Guide, Knob, PURE_STEPS, STEPS};
+use crate::color::guide::{Guide, Knob, Rating, PURE_STEPS, STEPS};
 use crate::color::monitors::{self, Control, Monitor};
+use crate::color::panel::{self, Eye, Kind};
 use crate::color::patch::{self, Patches};
 use crate::color::screens::{self, Screen};
 use crate::color::store::{self, is_kept, Profile, Store};
@@ -419,8 +420,30 @@ impl ColorPage {
         self.monitors.iter().any(|m| self.changed(&m.id))
     }
 
+    /// Whether closing would lose something.
+    pub fn asks_to_close(&mut self) -> bool {
+        self.leave_untouched_guide();
+        self.is_dirty()
+    }
+
     pub fn close_now(&self) -> bool {
         self.close_now
+    }
+
+    /// Leaves a guide in which nothing was done yet. What it started with is only a guess.
+    fn leave_untouched_guide(&mut self) {
+        let Some(Guided::Running(g)) = &self.guided else {
+            return;
+        };
+        let same = self.value(&g.target).same(&g.first)
+            && self.control_values(&g.target) == self.guide_controls;
+        if g.step > 0 || !same {
+            return;
+        }
+        if let Some(Guided::Running(g)) = self.guided.take() {
+            self.undo_guide(&g);
+            self.commit();
+        }
     }
 
     pub fn ask_before_closing(&mut self) {
@@ -1979,7 +2002,11 @@ impl ColorPage {
             "Six quick tests with pure colors, then a few pictures if you like.",
         );
         ui.label(theme::bold("Which monitor looks best to you?", 14.0));
-        muted(ui, "It stays as it is. The other one is matched to it.");
+        muted(
+            ui,
+            "It stays as it is. The other one is matched to it, starting from the colors that \
+             both report.",
+        );
         let pair = self.chosen();
         let mut picked = None;
         for (i, m) in pair.iter().enumerate() {
@@ -1988,6 +2015,16 @@ impl ColorPage {
             if ui.add_sized([width, 32.0], b).clicked() {
                 picked = Some(i);
             }
+        }
+        ui.add_space(6.0);
+        ui.label(theme::bold("What kind of screens are they?", 14.0));
+        muted(
+            ui,
+            "Optional. It tells the guide which differences no slider can fix. You can find it \
+             in the monitor's specs online.",
+        );
+        for m in &pair {
+            self.panel_row(ui, m);
         }
         ui.add_space(4.0);
         if ui.button("Cancel").clicked() {
@@ -1998,8 +2035,46 @@ impl ColorPage {
             return Some(Guided::Setup);
         };
         let start = self.value(&target.id);
+        let first = panel::first_guess(&start, &target.specs, &reference.specs);
         self.guide_controls = self.control_values(&target.id);
-        self.start_step(Guide::new(reference.id.clone(), target.id.clone(), start))
+        self.values.insert(target.id.clone(), first);
+        let (reference, target) = (reference.id.clone(), target.id.clone());
+        self.start_step(Guide::new(reference, target, start, first))
+    }
+
+    /// What is known about a monitor's screen, with its kind to pick.
+    fn panel_row(&mut self, ui: &mut egui::Ui, m: &Monitor) {
+        let mut kind = self.store.panels.get(&m.id).copied().unwrap_or_default();
+        let before = kind;
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt(("panel", &m.id))
+                .width(90.0)
+                .selected_text(kind.name())
+                .show_ui(ui, |ui| {
+                    for k in Kind::ALL {
+                        ui.selectable_value(&mut kind, k, k.name());
+                    }
+                });
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add(egui::Label::new(&m.name).truncate());
+                let words = RichText::new(m.specs.words()).size(12.0);
+                ui.add(egui::Label::new(words.color(theme::TEXT_MUTED)).truncate());
+            });
+        });
+        if kind != before {
+            self.store.panels.insert(m.id.clone(), kind);
+            self.save_store();
+        }
+    }
+
+    /// How the matched monitor looks next to the other one.
+    fn eye(&self, g: &Guide) -> Eye {
+        let kind = |id: &String| self.store.panels.get(id).copied().unwrap_or_default();
+        let (specs, reported) = self
+            .monitor(&g.target)
+            .map_or_else(Default::default, |m| (m.specs, m.reported));
+        Eye::new((&specs, kind(&g.target)), kind(&g.reference), reported)
     }
 
     fn undo_guide(&mut self, g: &Guide) {
@@ -2043,9 +2118,22 @@ impl ColorPage {
             self.guide_slider(ui, &m, knob, label, low, high);
         }
         ui.add_space(4.0);
-        let mut go = false;
+        let mut go = None;
+        ui.horizontal(|ui| {
+            ui.label(theme::bold("How close are they now?", 13.0));
+            muted(
+                ui,
+                "Closer tests count more. Your answer opens the next one.",
+            );
+        });
         ui.horizontal_wrapped(|ui| {
-            go = theme::primary_button(ui, "They match, next").clicked();
+            for (rating, text) in Rating::ALL {
+                if ui.button(text).clicked() {
+                    go = Some(rating);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
             if g.step > 0 && ui.button("Back").clicked() {
                 g.back();
                 self.screen = self.find_screen(g.current().screen);
@@ -2061,13 +2149,13 @@ impl ColorPage {
             self.message = Some("Guide left. Your colors are as they were before it.".into());
             return None;
         }
-        if go {
+        if let Some(rating) = go {
             let now = self.value(&g.target);
             let screen = self
                 .find_screen(step.screen)
                 .map(|i| self.screens[i].clone());
             let more = match screen {
-                Some(s) => g.next(&s, &now),
+                Some(s) => g.next(&s, &now, rating),
                 None => false,
             };
             if g.step == PURE_STEPS {
@@ -2087,7 +2175,8 @@ impl ColorPage {
         title(ui, "Pure colors done", "That's the most important part.");
         ui.label(
             "Four pictures can catch what single colors don't show. If you change the same \
-             slider on several of them, Keystone works out the setting that suits all best.",
+             slider on several of them, Keystone works out the setting that suits all best, and \
+             listens most to the tests that you got closest.",
         );
         ui.add_space(4.0);
         let (mut pictures, mut done) = (false, false);
@@ -2106,8 +2195,7 @@ impl ColorPage {
 
     fn guide_finish(&mut self, g: Guide) -> Option<Guided> {
         self.screen = None;
-        let reported = self.monitor(&g.target).and_then(|m| m.reported);
-        let best = g.result(&self.value(&g.target), reported.as_ref());
+        let best = g.result(&self.value(&g.target), &self.eye(&g));
         self.values.insert(g.target.clone(), best);
         let name = match self.store.in_use(&g.target) {
             Some(p) => p.name.clone(),
@@ -2369,7 +2457,7 @@ impl eframe::App for ColorWindow {
         self.page.tick(ctx, &self.cfg);
         if self.page.close_now() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if ctx.input(|i| i.viewport().close_requested()) && self.page.is_dirty() {
+        } else if ctx.input(|i| i.viewport().close_requested()) && self.page.asks_to_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.page.ask_before_closing();
         }
@@ -2501,6 +2589,7 @@ mod tests {
             hdr: i == 2,
             origin: (i as i32 * 2560, 0),
             reported: Some(engine::SRGB),
+            specs: Default::default(),
         }
     }
 
@@ -2729,7 +2818,14 @@ mod tests {
             let mut p = page(3);
             p.guided = Some(Guided::Setup);
             check("guide setup", size, &mut p);
-            let guide = || Guide::new("id1".into(), "id0".into(), Settings::default());
+            let guide = || {
+                Guide::new(
+                    "id1".into(),
+                    "id0".into(),
+                    Settings::default(),
+                    Settings::default(),
+                )
+            };
             for (step, s) in STEPS.iter().enumerate() {
                 let mut g = guide();
                 g.step = step;
@@ -3117,6 +3213,37 @@ mod tests {
     }
 
     #[test]
+    fn a_slider_follows_from_the_first_points() {
+        let mut p = page(1);
+        let mut s = Screenless::new([560.0, 700.0]);
+        s.settle(&mut p);
+        let at = s.find("Contrast") + Vec2::new(150.0, 0.0);
+        let button = |pressed, pos| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::CTRL,
+        };
+        s.frame(&mut p, vec![Event::PointerMoved(at)], Modifiers::CTRL);
+        s.frame(&mut p, vec![button(true, at)], Modifiers::CTRL);
+        assert_eq!(contrast(&p), 100.0, "a click alone moved it");
+        // Four single points, which egui would still take for a click.
+        for i in 1..=4 {
+            let to = at + Vec2::new(i as f32, 0.0);
+            s.frame(&mut p, vec![Event::PointerMoved(to)], Modifiers::CTRL);
+        }
+        let four = contrast(&p) - 100.0;
+        for i in 5..=8 {
+            let to = at + Vec2::new(i as f32, 0.0);
+            s.frame(&mut p, vec![Event::PointerMoved(to)], Modifiers::CTRL);
+        }
+        let eight = contrast(&p) - 100.0;
+        assert!(four > 0.5, "stuck at the start");
+        assert!((eight - 2.0 * four).abs() < 1e-3, "{four} then {eight}");
+        s.frame(&mut p, vec![button(false, at)], Modifiers::CTRL);
+    }
+
+    #[test]
     fn undo_and_redo_go_through_the_changes() {
         let mut p = page(1);
         for v in [90.0, 80.0] {
@@ -3139,14 +3266,17 @@ mod tests {
         let mut s = Screenless::new([560.0, 900.0]);
         p.guided = Some(Guided::Setup);
         s.settle(&mut p);
-        s.press(&mut p, "BenQ EW270Q");
+        // Its button comes before its line in the list of screens.
+        let all = s.texts();
+        let button = all.iter().find(|t| t.0 == "BenQ EW270Q").unwrap();
+        s.click(&mut p, button.1.center());
         for step in &STEPS[..PURE_STEPS] {
             assert_eq!(p.screens[p.screen.unwrap()].name, step.screen);
             // One that no other step sets, as those are balanced at the end.
             let (_, _, _, high) = step.knobs[1];
             let at = s.find(high) - Vec2::new(100.0, 18.0);
             s.drag(&mut p, at, 40.0, Modifiers::NONE);
-            s.press(&mut p, "They match, next");
+            s.press(&mut p, "The same");
         }
         assert!(p.screen.is_none(), "the last color stayed on the screen");
         assert!(p.value("id1").is_neutral(), "the reference moved");
@@ -3154,7 +3284,7 @@ mod tests {
         assert!(!before.is_neutral());
         s.press(&mut p, "Check with pictures");
         while matches!(p.guided, Some(Guided::Running(_))) {
-            s.press(&mut p, "They match, next");
+            s.press(&mut p, "The same");
         }
         assert!(
             p.value("id0").same(&before),
@@ -3171,7 +3301,7 @@ mod tests {
         let mut start = Settings::default();
         start.set(engine::CONTRAST, 90.0);
         p.values.insert("id0".into(), start);
-        let g = Guide::new("id1".into(), "id0".into(), start);
+        let g = Guide::new("id1".into(), "id0".into(), start, start);
         p.guide_controls = p.control_values("id0");
         p.guided = p.start_step(g);
         p.values
@@ -3186,6 +3316,27 @@ mod tests {
         assert!(p.guided.is_none() && p.screen.is_none());
         assert_eq!(p.value("id0"), start);
         assert_eq!(p.control_values("id0")[&monitors::BACKLIGHT], 50);
+    }
+
+    #[test]
+    fn closing_an_untouched_guide_keeps_no_guess() {
+        let mut p = page(2);
+        let start = Settings::default();
+        let guess = engine::set_all(&[(BAND + 1, 12.0)]);
+        let begin = |p: &mut ColorPage| {
+            p.values.insert("id0".into(), guess);
+            p.guide_controls = p.control_values("id0");
+            let g = Guide::new("id1".into(), "id0".into(), start, guess);
+            p.guided = p.start_step(g);
+        };
+        begin(&mut p);
+        assert!(!p.asks_to_close());
+        assert!(p.guided.is_none() && p.value("id0") == start);
+        // Once something was set, it is worth asking.
+        begin(&mut p);
+        let v = p.values.get_mut("id0").unwrap();
+        v.set(engine::WHITE_RGB, 90.0);
+        assert!(p.asks_to_close());
     }
 
     #[test]

@@ -1,51 +1,178 @@
+<div align="center">
+
+<img src="docs/icon.png" width="96" alt="Keystone icon">
+
 # Keystone
 
-A small Windows 11 tray app for sticky notes, a Hyper Key, keep-awake, app shortcuts, monitor presets and monitor color matching. Written in Rust with native Win32 and [egui](https://github.com/emilk/egui).
+**One tiny Windows 11 tray app that makes your monitors match, turns Caps Lock into a superpower, and keeps your notes, apps and screen layouts one click away.**
 
-## Using it
+[![Latest release](https://img.shields.io/github/v/release/SukeshSiva/Keystone?label=release&color=4c6ef5)](https://github.com/SukeshSiva/Keystone/releases/latest)
+![Windows 11](https://img.shields.io/badge/Windows-11-0078d4)
+![Written in Rust](https://img.shields.io/badge/written%20in-Rust-b7410e)
+![One file under 4 MB](https://img.shields.io/badge/one%20file-under%204%20MB-2f9e44)
 
-- **Left-click the tray icon** for your sticky notes. Add one with **+**. Point at a note for icons to edit it in the panel or put it on the desktop, and right-click it to copy, recolour, archive or delete it.
-- **Right-click the tray icon** for the controls: Hyper Key, Keep Awake, your apps and display presets, and **Open Keystone** for the full app.
+[**Download**](https://github.com/SukeshSiva/Keystone/releases/latest) · [Features](#features) · [Color matching](#make-your-monitors-match) · [Command line](#command-line) · [Build it](#build-it-yourself)
+
+<img src="docs/hero.png" alt="Keystone's main window, sticky notes, quick controls and the guided color match">
+
+</div>
+
+## Why Keystone
+
+- **One app instead of five.** Color matching, display presets, a Hyper Key, sticky notes and keep-awake share one tray icon.
+- **Barely there.** The tray app uses about 2.5 MB of private memory. The windows only run while they are open.
+- **Yours.** No account, no ads, and it never goes online by itself. Notes are plain `.md` files in a folder you choose.
+- **Nothing to install.** It is a single `.exe`.
 
 ## Features
 
-- **Sticky notes**: frosted-glass notes in six colours. They save as you type, can stay on top, and open notes come back after a restart. Search them, undo a delete, make task lists with Ctrl+L, and change the text size with Ctrl and plus or minus. Shortcuts can add a note or hide them all. Keystone asks for a folder and keeps each note there as a `.md` file, with archived ones in `Archive`. Edits made to those files elsewhere are picked up, and deleted notes go to the Recycle Bin.
-- **Hyper Key**: hold Caps Lock for any mix of Ctrl, Alt, Shift and Win. A quick tap can still be Caps Lock, Escape or nothing. It can pause in fullscreen or in chosen apps.
-- **Keep Awake**: always, or for 30 minutes to 4 hours, with or without the screen.
-- **Apps**: shortcuts, including Hyper + key, that open or switch to programs, folders and links.
-- **Monitors**: save monitor layouts, switch between them, and apply one when Keystone starts.
-- **Color**: make your monitors look alike. **Calibrate colors** on the Monitors page opens a small window that stays on top and leaves the screens in view. A guided match starts with pure white, black, gray, red, green and blue on every screen, and can check a few pictures after that. Or use the sliders side by side, with more under **Advanced**: tones, red, green and blue for white and grays, and eight single colors. There are test screens, your own pictures, and a button that hides Keystone for a clear look. Each monitor has named profiles of its own. Saving one hands it over to Windows, which uses it everywhere from then on, also without Keystone. They can be exported as `.icc` files too. With more than two monitors, you choose the two to calibrate. Point at a column and that monitor shows its name on the screen.
-- **Command line**: `--preset "Name"`, `--cycle`, `--toggle`, `--on`, `--off`, `--list`, `--list-presets`, `--launch "App"`, `--new-note`, `--awake-for MINUTES`, `--awake-on/off/toggle`, `--hyper-on/off/toggle`.
+| | |
+|---|---|
+| 🎨 **Color matching** | Make different monitors look alike with your own eyes. No measuring device needed. |
+| 🖥️ **Display presets** | Save layouts such as Work, Gaming or Movie night, and switch with a click or a shortcut. |
+| ⌨️ **Hyper Key** | Hold Caps Lock for Ctrl + Alt + Shift + Win, or any mix of them. |
+| 🚀 **App shortcuts** | Open or switch to any program, folder or link, for example with Hyper + N. |
+| 📝 **Sticky notes** | Frosted-glass notes in six colors that save as you type. |
+| ☕ **Keep Awake** | Always, or for 30 minutes to 4 hours, with or without the screen. |
 
-## Install
+## Make your monitors match
 
-Download `keystone-rs.exe` from the [latest release](https://github.com/SukeshSiva/Keystone/releases/latest), put it in a folder of its own and run it. Then turn on **Start with Windows** under Settings. The file isn't signed, so Windows may ask before the first run.
+Two monitors side by side rarely show the same colors. Keystone fixes that in a few minutes.
 
-## Build and run
+<table>
+<tr>
+<td width="50%"><img src="docs/guide-start.png" alt="Choosing the monitor that looks best"></td>
+<td width="50%"><img src="docs/guide.png" alt="Matching the reds, with a rating at the end"></td>
+</tr>
+<tr>
+<td><b>1. Pick the monitor you like best.</b> Keystone reads the color range and color depth of both, and starts from there.</td>
+<td><b>2. Match the other one to it.</b> White, black, gray, red, green and blue fill the screens, one at a time. A few pictures can follow.</td>
+</tr>
+</table>
 
-Needs Rust with the MSVC toolchain and the Windows SDK.
+**3. Say how close each one got.** Your closest matches count the most, and Keystone works out the settings that suit all of them.
+
+**4. Save.** Windows uses the profile from then on, even when Keystone isn't running.
+
+<details>
+<summary><b>Prefer to do it by hand?</b></summary>
+<br>
+
+<img src="docs/calibrate.png" width="620" alt="Sliders for two monitors side by side">
+
+- Sliders for both monitors, side by side, with undo and a reset for each one
+- Contrast, whites, highlights, midtones, shadows, blacks, white and gray balance, and eight single colors
+- The monitor's own brightness, contrast and color controls, if it lets Windows change them
+- Test screens, your own pictures, and a button that hides Keystone for a clear look
+- Named profiles for each monitor, which can be exported as `.icc` files
+- More than two monitors: choose the two to compare
+
+</details>
+
+> [!NOTE]
+> Matching by eye gets monitors close to each other. For certified color work, use a measuring device.
+
+## Everything else
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<img src="docs/monitors.png" alt="Display presets">
+<h3>Display presets</h3>
+Save which monitors are on and how they are arranged. Switch from the tray, with a shortcut or from a script, and apply one when Keystone starts.
+</td>
+<td width="50%" valign="top">
+<img src="docs/hyper-key.png" alt="Hyper Key settings">
+<h3>Hyper Key</h3>
+Hold Caps Lock for shortcuts that no other app uses. A quick tap can still be Caps Lock, Escape or nothing. It can pause in fullscreen or in chosen games.
+</td>
+</tr>
+</table>
+
+<table>
+<tr>
+<td width="33%"><img src="docs/notes.png" alt="Sticky notes panel"></td>
+<td width="33%"><img src="docs/controls.png" alt="Quick controls panel"></td>
+<td valign="top">
+<h3>Sticky notes</h3>
+<b>Left-click</b> the tray icon. Search, color, archive and undo. Put notes on the desktop, keep them on top, and make task lists with Ctrl + L. Edits made to the <code>.md</code> files elsewhere are picked up.
+<h3>Quick controls</h3>
+<b>Right-click</b> the tray icon for the Hyper Key, Keep Awake, your presets and your apps.
+</td>
+</tr>
+</table>
+
+## Get started
+
+1. Download `keystone-rs.exe` from the [latest release](https://github.com/SukeshSiva/Keystone/releases/latest).
+2. Put it in a folder of its own and run it. Its icon appears in the tray.
+3. Right-click the icon, choose **Open Keystone**, and turn on **Start with Windows** under Settings.
+
+> [!IMPORTANT]
+> The file isn't signed, so Windows may warn you the first time. Only run it if you downloaded it from this page. Each release lists a SHA-256 checksum to compare.
+
+To update, quit Keystone from the tray and replace the file. Your settings stay.
+
+## Command line
+
+Everything can be scripted, for example from a Stream Deck or Task Scheduler.
+
+| Command | What it does |
+|---|---|
+| `--preset "Name"` | Applies a display preset |
+| `--cycle` | Goes to the next preset |
+| `--toggle`, `--on`, `--off` | Switches the monitors you ticked |
+| `--list`, `--list-presets` | Lists monitors or presets |
+| `--launch "App"` | Opens an app from your list |
+| `--new-note` | Adds a sticky note |
+| `--awake-for MINUTES` | Stays awake for a while |
+| `--awake-on`, `--awake-off`, `--awake-toggle` | Controls Keep Awake |
+| `--hyper-on`, `--hyper-off`, `--hyper-toggle` | Controls the Hyper Key |
 
 ```powershell
-cargo build --release
-.\target\release\keystone-rs.exe --tray   # tray app
-.\target\release\keystone-rs.exe --ui     # full app
+.\keystone-rs.exe --preset "Movie night"
 ```
 
-Turn on **Start with Windows** under Settings to run it at sign-in.
+## Build it yourself
 
-## How it works
+You need Rust with the MSVC toolchain and the Windows SDK.
 
-The tray process runs all the time and only uses Win32, so it stays at a few MB of private memory. The panels and the full app are separate processes that exist only while they are open, and talk to the tray process with window messages.
+```powershell
+git clone https://github.com/SukeshSiva/Keystone.git
+cd Keystone
+cargo build --release
+.\target\release\keystone-rs.exe
+```
 
-| File | What it does |
+`cargo test` runs the tests. The ones that change real monitors are skipped unless you ask for them.
+
+<details>
+<summary><b>How it works</b></summary>
+<br>
+
+The tray process runs all the time and only uses Win32. The panels and the main window are separate processes, made with [egui](https://github.com/emilk/egui), that exist only while they are open.
+
+Colors are previewed live with the graphics card's color curves, and saved as an ICC profile that Windows applies to the whole screen.
+
+| Path | What it does |
 |---|---|
 | `src/tray.rs` | Tray icon, messages, shortcuts |
-| `src/notes.rs` | Sticky note windows and storage |
-| `src/note_files.rs` | The `.md` file of each note |
-| `src/glass.rs` | Frosted glass backgrounds |
-| `src/icon.rs` | Draws the icon, also used by `build.rs` |
+| `src/notes.rs`, `src/note_files.rs` | Sticky notes and their `.md` files |
 | `src/core/` | Hyper Key, displays, launcher, keep-awake, autostart |
-| `src/color/` | Color curves, profiles, test screens and the guided match |
-| `src/ui/` | Tray panels, full app and theme |
+| `src/color/` | Color math, profiles, test screens and the guided match |
+| `src/ui/` | Panels, main window and theme |
+| `src/glass.rs`, `src/icon.rs` | Frosted glass and the icon |
 
-Settings are in `%APPDATA%\Keystone\keystone.json` and Keystone's own copy of the notes in `%APPDATA%\Keystone\notes.json`. Color profiles are in `color.json` and in `color\<monitor>\<profile>.icc` there. A `config.xml` from the old C# version is imported on the first run.
+</details>
+
+<details>
+<summary><b>Where your data is</b></summary>
+<br>
+
+| What | Where |
+|---|---|
+| Settings | `%APPDATA%\Keystone\keystone.json` |
+| Notes | The folder you chose, with a copy in `%APPDATA%\Keystone\notes.json` |
+| Color profiles | `%APPDATA%\Keystone\color.json` and `%APPDATA%\Keystone\color\` |
+
+</details>

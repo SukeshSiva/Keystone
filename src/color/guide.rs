@@ -1,6 +1,7 @@
 //! The guided match: one monitor is matched to another, one plain question at a time.
 
 use super::engine::{self, Settings, BAND, COUNT};
+use super::panel::Eye;
 use super::screens::Screen;
 use super::solve::{solve, Choice};
 
@@ -14,6 +15,34 @@ pub enum Knob {
     /// Green against red and blue.
     Green(usize),
     Slider(usize),
+}
+
+/// How close the two monitors look, as the user sees it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rating {
+    Same,
+    VeryClose,
+    BitOff,
+    FarOff,
+}
+
+impl Rating {
+    pub const ALL: [(Self, &str); 4] = [
+        (Self::Same, "The same"),
+        (Self::VeryClose, "Very close"),
+        (Self::BitOff, "A bit off"),
+        (Self::FarOff, "Far off"),
+    ];
+
+    /// Roughly how many visible steps that is.
+    fn off(self) -> f64 {
+        match self {
+            Self::Same => 1.0,
+            Self::VeryClose => 1.7,
+            Self::BitOff => 3.0,
+            Self::FarOff => 6.0,
+        }
+    }
 }
 
 pub struct Step {
@@ -193,20 +222,23 @@ pub struct Guide {
     pub reference: String,
     pub target: String,
     pub step: usize,
-    /// The target's sliders before the guide, and before the current step.
+    /// The target's sliders before the guide, as the guide began with them, and before
+    /// the current step.
     pub start: Settings,
+    pub first: Settings,
     before: Settings,
     choices: Vec<(usize, Choice)>,
 }
 
 impl Guide {
-    pub fn new(reference: String, target: String, start: Settings) -> Self {
+    pub fn new(reference: String, target: String, start: Settings, first: Settings) -> Self {
         Self {
             reference,
             target,
             step: 0,
             start,
-            before: start,
+            first,
+            before: first,
             choices: Vec::new(),
         }
     }
@@ -216,7 +248,7 @@ impl Guide {
     }
 
     /// Notes what was chosen on this step and goes to the next. Returns whether there is one.
-    pub fn next(&mut self, screen: &Screen, now: &Settings) -> bool {
+    pub fn next(&mut self, screen: &Screen, now: &Settings, rating: Rating) -> bool {
         self.choices.retain(|(step, _)| *step < self.step);
         if let Some(picture) = screen.sample() {
             let moved = (0..COUNT)
@@ -226,6 +258,7 @@ impl Guide {
                 picture,
                 settings: *now,
                 moved,
+                off: rating.off(),
             };
             self.choices.push((self.step, choice));
         }
@@ -238,22 +271,19 @@ impl Guide {
     pub fn back(&mut self) {
         self.step = self.step.saturating_sub(1);
         self.choices.retain(|(step, _)| *step < self.step);
-        self.before = self.choices.last().map_or(self.start, |(_, c)| c.settings);
+        self.before = self.choices.last().map_or(self.first, |(_, c)| c.settings);
     }
 
-    /// The settings that suit all steps best. Sliders that were set on only one step stay
-    /// exactly where they were put.
-    pub fn result(&self, now: &Settings, reported: Option<&[f64; 8]>) -> Settings {
+    /// The settings that suit all steps best.
+    pub fn result(&self, now: &Settings, eye: &Eye) -> Settings {
         let choices: Vec<Choice> = self.choices.iter().map(|(_, c)| c.clone()).collect();
         let times = |i: usize| choices.iter().filter(|c| c.moved.contains(&i)).count();
-        let shared: Vec<usize> = (0..COUNT).filter(|&i| times(i) > 1).collect();
-        if shared.is_empty() {
+        if (0..COUNT).all(|i| times(i) <= 1) {
             return *now;
         }
-        let best = solve(&self.start, &choices, reported);
-        let mut out = *now;
-        shared.into_iter().for_each(|i| out.set(i, best[i]));
-        out
+        // All of it belongs together: taking only some of the sliders from here would undo
+        // what the others make up for.
+        solve(&self.first, &choices, eye)
     }
 }
 
@@ -302,28 +332,28 @@ mod tests {
     }
 
     #[test]
-    fn a_slider_set_once_stays_exactly_there() {
+    fn sliders_that_were_all_set_once_stay_exactly_there() {
         let mut now = Settings::default();
-        let mut g = Guide::new("a".into(), "b".into(), now);
+        let mut g = Guide::new("a".into(), "b".into(), now, now);
         for step in 0..PURE_STEPS {
             if let Knob::Slider(i) = g.current().knobs[0].0 {
                 now.set(i, engine::PARAMS[i].default + 7.0);
             }
-            assert!(g.next(&screen(step), &now));
+            assert!(g.next(&screen(step), &now, Rating::Same));
         }
-        assert_eq!(g.result(&now, None), now);
+        assert_eq!(g.result(&now, &Eye::default()), now);
     }
 
     #[test]
     fn a_slider_set_on_several_pictures_is_balanced() {
         let mut now = Settings::default();
-        let mut g = Guide::new("a".into(), "b".into(), now);
+        let mut g = Guide::new("a".into(), "b".into(), now, now);
         g.step = PURE_STEPS;
         for (i, sat) in [90.0, 80.0].into_iter().enumerate() {
             now.set(engine::SATURATION, sat);
-            g.next(&screen(PURE_STEPS + i), &now);
+            g.next(&screen(PURE_STEPS + i), &now, Rating::Same);
         }
-        let r = g.result(&now, None)[engine::SATURATION];
+        let r = g.result(&now, &Eye::default())[engine::SATURATION];
         assert!(r > 80.0 && r < 90.0, "{r}");
     }
 
@@ -331,11 +361,11 @@ mod tests {
     fn going_back_forgets_what_came_after() {
         let start = Settings::default();
         let mut now = start;
-        let mut g = Guide::new("a".into(), "b".into(), start);
+        let mut g = Guide::new("a".into(), "b".into(), start, start);
         now.set(engine::WHITE_RGB, 90.0);
-        g.next(&screen(0), &now);
+        g.next(&screen(0), &now, Rating::Same);
         now.set(engine::BLACKS, 20.0);
-        g.next(&screen(1), &now);
+        g.next(&screen(1), &now, Rating::Same);
         g.back();
         assert_eq!((g.step, g.choices.len()), (1, 1));
         g.back();
@@ -363,5 +393,214 @@ mod tests {
         assert!(faint(engine::BLACKS, 50.0) > faint(engine::BLACKS, -50.0));
         assert!(curve(&set_all(&[(engine::BLACK_POINT, 5.0)]), 1, 0.0) > 0.0);
         assert!(curve(&set_all(&[(engine::MIDTONES, 130.0)]), 1, 0.5) > 0.5);
+    }
+}
+
+/// A made-up person matches a made-up monitor, whose real difference is known.
+#[cfg(test)]
+mod person {
+    use super::super::panel::{first_guess, Kind, Source, Specs};
+    use super::super::screens;
+    use super::*;
+    use engine::{M3, V3};
+
+    /// What a monitor really shows: its own tone curve, colors and black.
+    struct Panel {
+        xyz: M3,
+        gamma: f64,
+        black: f64,
+        white: V3,
+    }
+
+    fn lab(p: &Panel, white: &V3, s: Option<&Settings>, px: &[V3]) -> Vec<V3> {
+        let m = s.map_or(engine::IDENTITY, |s| engine::matrix(s, None));
+        px.iter()
+            .map(|&c| {
+                let c = engine::apply(&m, c);
+                let v: V3 = std::array::from_fn(|i| {
+                    let e = engine::encode(c[i]);
+                    let e = s.map_or(e, |s| engine::curve(s, i, e));
+                    p.black + (1.0 - p.black) * e.powf(p.gamma) * p.white[i]
+                });
+                let x = engine::apply(&p.xyz, v);
+                let f = |t: f64| {
+                    if t > 0.008856 {
+                        t.cbrt()
+                    } else {
+                        7.787 * t + 16.0 / 116.0
+                    }
+                };
+                let [x, y, z]: V3 = std::array::from_fn(|i| f(x[i] / white[i]));
+                [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
+            })
+            .collect()
+    }
+
+    fn off(a: &[V3], b: &[V3]) -> f64 {
+        let sum: f64 = a
+            .iter()
+            .zip(b)
+            .map(|(a, b)| {
+                let c = a[1].hypot(a[2]);
+                let dc = b[1].hypot(b[2]) - c;
+                let dl = b[0] - a[0];
+                let dab = (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2);
+                let dh2 = (dab - dc * dc).max(0.0);
+                (dl * dl + (dc / (1.0 + 0.045 * c)).powi(2) + dh2 / (1.0 + 0.015 * c).powi(2))
+                    .sqrt()
+            })
+            .sum();
+        sum / a.len() as f64
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn normal(&mut self) -> f64 {
+            (0..12).map(|_| self.next()).sum::<f64>() - 6.0
+        }
+    }
+
+    fn put(s: &Settings, k: Knob, v: f64) -> Settings {
+        let mut s = *s;
+        match k {
+            Knob::Slider(i) => s.set(i, v),
+            Knob::Warmth(f) => {
+                let g = s.tint(f).1;
+                s.set_tint(f, v, g)
+            }
+            Knob::Green(f) => {
+                let w = s.tint(f).0;
+                s.set_tint(f, w, v)
+            }
+            Knob::Backlight => {}
+        }
+        s
+    }
+    fn get(s: &Settings, k: Knob) -> (f64, f64) {
+        match k {
+            Knob::Slider(i) => (s[i], (engine::PARAMS[i].max - engine::PARAMS[i].min)),
+            Knob::Warmth(f) => (s.tint(f).0, 60.0),
+            Knob::Green(f) => (s.tint(f).1, 60.0),
+            Knob::Backlight => (0.0, 0.0),
+        }
+    }
+
+    /// How far off the pictures are at the end, on average: with the last sliders, and
+    /// with the balanced ones. `care` is how badly the person aims.
+    fn runs(care: f64, seed: u64) -> (f64, f64) {
+        let msi = [0.659, 0.333, 0.304, 0.625, 0.1436, 0.0645, 0.3127, 0.329];
+        let benq = [0.672, 0.316, 0.278, 0.637, 0.1445, 0.067, 0.3127, 0.329];
+        let specs = |g| Specs {
+            own_bits: Some(8),
+            sent_bits: Some(8),
+            gamut: Some((g, Source::Monitor)),
+        };
+        let all = screens::all();
+        let find = |n: &str| all.iter().find(|s| s.name == n);
+        let judge = [
+            "Skin tones",
+            "Sunset",
+            "Gray and its shades",
+            "Strong colors",
+        ];
+        let judge: Vec<Vec<V3>> = judge
+            .iter()
+            .map(|n| find(n).unwrap().sample().unwrap())
+            .collect();
+        let mut rng = Rng(seed);
+        let (mut last, mut balanced) = (0.0, 0.0);
+        for _ in 0..4 {
+            let gamma = 2.2 + 0.12 * rng.normal();
+            let tint: V3 = std::array::from_fn(|_| 1.0 - 0.05 * rng.next());
+            let r = Panel {
+                xyz: engine::rgb_to_xyz(&benq),
+                gamma: 2.2,
+                black: 0.001,
+                white: [1.0; 3],
+            };
+            let p = Panel {
+                xyz: engine::rgb_to_xyz(&msi),
+                gamma,
+                black: 0.001,
+                white: tint,
+            };
+            let white = engine::apply(&r.xyz, [1.0; 3]);
+            let see = |s: &Settings, px: &[V3]| lab(&p, &white, Some(s), px);
+            let start = Settings::default();
+            let mut now = first_guess(&start, &specs(msi), &specs(benq));
+            let mut g = Guide::new("r".into(), "t".into(), start, now);
+            for step in &STEPS {
+                let Some(screen) = find(step.screen) else {
+                    continue;
+                };
+                let px = &screen.sample().unwrap();
+                let goal = lab(&r, &white, None, px);
+                let mut best = off(&goal, &see(&now, px));
+                for round in 0..3 {
+                    for &(k, ..) in step.knobs {
+                        let (at, span) = get(&now, k);
+                        if span == 0.0 {
+                            continue;
+                        }
+                        let reach = span * [0.15, 0.06, 0.02][round];
+                        let (mut top, mut to) = (best, None);
+                        for i in -4..=4 {
+                            let v = at + reach * i as f64 / 4.0;
+                            let e = off(&goal, &see(&put(&now, k, v), px));
+                            if e < top - 0.15 {
+                                (top, to) = (e, Some(v));
+                            }
+                        }
+                        if let Some(v) = to {
+                            now = put(&now, k, v + span * 0.012 * care * rng.normal());
+                            best = off(&goal, &see(&now, px));
+                        }
+                    }
+                }
+                // Nobody rates exactly.
+                let felt = best * (0.25 * rng.normal()).exp();
+                let rating = match felt {
+                    f if f < 0.8 => Rating::Same,
+                    f if f < 1.6 => Rating::VeryClose,
+                    f if f < 3.0 => Rating::BitOff,
+                    _ => Rating::FarOff,
+                };
+                g.next(screen, &now, rating);
+            }
+            let eye = Eye::new((&specs(msi), Kind::Ips), Kind::Ips, Some(msi));
+            let score = |s: &Settings| {
+                let one = |px: &Vec<V3>| off(&lab(&r, &white, None, px), &see(s, px));
+                judge.iter().map(one).sum::<f64>() / judge.len() as f64 / 4.0
+            };
+            last += score(&now);
+            balanced += score(&g.result(&now, &eye));
+        }
+        (last, balanced)
+    }
+
+    #[test]
+    fn the_balance_beats_the_last_sliders() {
+        std::thread::scope(|sc| {
+            let all = [
+                (1.0, 88172645463325252),
+                (3.0, 88172645463333171),
+                (3.0, 7046029254386353131),
+            ];
+            let all = all.map(|(care, seed)| sc.spawn(move || (care, runs(care, seed))));
+            for h in all {
+                let (care, (last, balanced)) = h.join().unwrap();
+                println!("care {care}: last {last:.2}, balanced {balanced:.2}");
+                assert!(
+                    balanced < last * 0.95,
+                    "care {care}: {last:.2} to {balanced:.2}"
+                );
+            }
+        });
     }
 }
