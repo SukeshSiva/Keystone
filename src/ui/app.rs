@@ -8,6 +8,7 @@ use crate::core::keep_awake::KeepAwakeMode;
 use crate::core::launcher::{self, RunningProcess};
 use crate::ipc::{self, Messages};
 use crate::note_files;
+use crate::ui::color_card::ColorCard;
 use crate::ui::theme::{self, glyph};
 use eframe::egui::{self, Margin, RichText, Vec2};
 use std::time::{Duration, Instant, SystemTime};
@@ -15,7 +16,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LWIN, VK_R
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
-    Displays,
+    Monitors,
     HyperKey,
     Apps,
     Notes,
@@ -46,6 +47,7 @@ pub struct KeystoneUi {
     monitors: Vec<MonitorInfo>,
     manual_exe: String,
     autostart_on: bool,
+    color: ColorCard,
 
     // Modals
     show_proc_picker: bool,
@@ -81,13 +83,14 @@ impl KeystoneUi {
             ask_notes_folder: false,
             cfg,
             msgs,
-            tab: Tab::Displays,
+            tab: Tab::Monitors,
             status: String::new(),
             undo: None,
             cfg_seen: AppConfig::saved_at(),
             monitors,
             manual_exe: String::new(),
             autostart_on,
+            color: ColorCard::default(),
             show_proc_picker: false,
             pick_target: false,
             renaming: None,
@@ -382,7 +385,7 @@ impl eframe::App for KeystoneUi {
                 ui.add_space(18.0);
                 ui.spacing_mut().item_spacing.y = 4.0;
                 for (tab, icon, label) in [
-                    (Tab::Displays, glyph::DISPLAY, "Displays"),
+                    (Tab::Monitors, glyph::DISPLAY, "Monitors"),
                     (Tab::HyperKey, glyph::KEYBOARD, "Hyper Key"),
                     (Tab::Apps, glyph::APPS, "Apps"),
                     (Tab::Notes, glyph::NOTE, "Sticky notes"),
@@ -427,7 +430,7 @@ impl eframe::App for KeystoneUi {
                         // A comfortable measure on wide windows, clear of the scroll bar.
                         ui.set_max_width((ui.available_width() - 12.0).min(860.0));
                         match self.tab {
-                            Tab::Displays => self.draw_displays_tab(ui),
+                            Tab::Monitors => self.draw_monitors_tab(ui),
                             Tab::HyperKey => self.draw_hyper_tab(ui),
                             Tab::Apps => self.draw_apps_tab(ui),
                             Tab::Notes => self.draw_notes_tab(ui),
@@ -452,19 +455,20 @@ impl eframe::App for KeystoneUi {
         if self.recording.is_some() {
             ipc::notify_daemon(self.msgs.recording, 0, 0);
         }
+        self.color.finish();
         let (w, h) = (self.cfg.window_width, self.cfg.window_height);
         let _ = AppConfig::update(|c| (c.window_width, c.window_height) = (w, h));
     }
 }
 
 impl KeystoneUi {
-    fn draw_displays_tab(&mut self, ui: &mut egui::Ui) {
+    fn draw_monitors_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 theme::page_title(
                     ui,
-                    "Displays",
-                    "Save monitor layouts and switch between them.",
+                    "Monitors",
+                    "Switch between layouts and match the colors.",
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -592,7 +596,7 @@ impl KeystoneUi {
         // Monitors card
         theme::card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                theme::section(ui, "Monitors");
+                theme::section(ui, "Your monitors");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Toggle selected").clicked() {
                         let ids = self.cfg.selected_monitor_ids.clone();
@@ -667,6 +671,12 @@ impl KeystoneUi {
                 self.monitors = display::get_monitors(&mut self.cfg, false);
             }
         });
+
+        ui.add_space(12.0);
+        if let Some(m) = self.color.draw(ui, &self.cfg, &self.monitors) {
+            self.status = m;
+            self.undo = None;
+        }
 
         ui.add_space(12.0);
         theme::card_frame().show(ui, |ui| {

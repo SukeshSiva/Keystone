@@ -7,6 +7,7 @@ const HELP: &str = "\
 Keystone
   --tray                 Start in the tray
   --ui                   Open the full app
+  --color                Open the color calibration
   --new-note             Add a sticky note
   --launch NAME          Open one of your apps
   --list                 List monitors
@@ -22,6 +23,7 @@ Keystone
 pub struct CliArgs {
     pub tray: bool,
     pub ui: bool,
+    pub color: bool,
     pub panel: bool,
     pub controls: bool,
     pub list: bool,
@@ -52,6 +54,7 @@ impl CliArgs {
             match a.as_str() {
                 "--tray" | "-tray" => out.tray = true,
                 "--ui" | "-ui" => out.ui = true,
+                "--color" => out.color = true,
                 "--panel" => out.panel = true,
                 "--controls" => out.controls = true,
                 "--list" => out.list = true,

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cli;
+mod color;
 mod config;
 mod core;
 mod glass;
@@ -35,6 +36,13 @@ fn main() {
     if args.ui {
         if let Err(e) = ui::run_ui(cfg, msgs) {
             AppConfig::log(&format!("UI error: {e}"));
+        }
+        return;
+    }
+
+    if args.color {
+        if let Err(e) = ui::run_color(cfg) {
+            AppConfig::log(&format!("Color window error: {e}"));
         }
         return;
     }

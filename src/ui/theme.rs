@@ -51,6 +51,12 @@ pub mod glyph {
     pub const COPY: &str = "\u{E8C8}";
     pub const NOTE: &str = "\u{E70B}";
     pub const BACK: &str = "\u{E72B}";
+    pub const MORE: &str = "\u{E712}";
+    pub const UNDO: &str = "\u{E7A7}";
+    pub const REDO: &str = "\u{E7A6}";
+    pub const PREVIOUS: &str = "\u{E76B}";
+    pub const NEXT: &str = "\u{E76C}";
+    pub const PICTURE: &str = "\u{E8B9}";
 }
 
 fn semibold() -> FontFamily {
@@ -143,6 +149,22 @@ pub fn apply_theme(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+/// Everything a little smaller and closer together, for a window that shouldn't take
+/// much of the screen.
+pub fn compact(ctx: &egui::Context) {
+    ctx.style_mut(|style| {
+        style.spacing.item_spacing = Vec2::new(6.0, 5.0);
+        style.spacing.button_padding = Vec2::new(8.0, 3.0);
+        style.spacing.interact_size.y = 24.0;
+        style.spacing.window_margin = Margin::same(12);
+        let heading = FontId::new(15.0, semibold());
+        style.text_styles.insert(egui::TextStyle::Heading, heading);
+        for kind in [egui::TextStyle::Body, egui::TextStyle::Button] {
+            style.text_styles.insert(kind, FontId::proportional(13.0));
+        }
+    });
+}
+
 pub fn bold(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text)
         .font(FontId::new(size, semibold()))
@@ -197,7 +219,11 @@ pub fn danger_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 pub fn icon_button(ui: &mut egui::Ui, g: &str, tip: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::click());
+    sized_icon_button(ui, g, tip, 30.0)
+}
+
+pub fn sized_icon_button(ui: &mut egui::Ui, g: &str, tip: &str, size: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
     if resp.hovered() || resp.has_focus() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(8), CARD_HOVER);
@@ -211,7 +237,7 @@ pub fn icon_button(ui: &mut egui::Ui, g: &str, tip: &str) -> egui::Response {
         rect.center(),
         egui::Align2::CENTER_CENTER,
         g,
-        FontId::new(14.0, icons()),
+        FontId::new((size * 0.47).round(), icons()),
         color,
     );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
@@ -368,6 +394,69 @@ pub fn checkbox(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
         ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.5_f32, TEXT_MUTED);
         ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::new(1.5_f32, TEXT_PRIMARY);
         ui.checkbox(on, "")
+    })
+    .inner
+}
+
+pub fn icon_text(g: &str) -> RichText {
+    RichText::new(g).font(FontId::new(14.0, icons()))
+}
+
+/// A choice that can be on or off next to others.
+pub fn chip(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
+    let (fg, bg) = match on {
+        true => (ON_ACCENT, ACCENT),
+        false => (TEXT_SECONDARY, INPUT_BG),
+    };
+    let r = ui.add(egui::Button::new(RichText::new(text).color(fg)).fill(bg));
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, text));
+    r
+}
+
+/// A round color to pick, with a dot under it when that color was edited.
+pub fn swatch(
+    ui: &mut egui::Ui,
+    name: &str,
+    color: Color32,
+    active: bool,
+    edited: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 30.0), egui::Sense::click());
+    let center = rect.center_top() + Vec2::new(0.0, 12.0);
+    ui.painter().circle_filled(center, 8.0, color);
+    if active || resp.hovered() || resp.has_focus() {
+        let ring = if active { ACCENT } else { TEXT_MUTED };
+        ui.painter()
+            .circle_stroke(center, 10.5, Stroke::new(1.5_f32, ring));
+    }
+    if edited {
+        let dot = rect.center_bottom() - Vec2::new(0.0, 3.0);
+        ui.painter().circle_filled(dot, 2.0, TEXT_PRIMARY);
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, active, name)
+    });
+    resp.on_hover_text(name)
+}
+
+/// A list to choose from that is exactly this wide, and shortens what doesn't fit.
+pub fn dropdown(
+    ui: &mut egui::Ui,
+    id: &str,
+    text: impl Into<egui::WidgetText>,
+    (width, height): (f32, f32),
+    list: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let size = Vec2::new(width, ui.spacing().interact_size.y);
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(text)
+            .width(width)
+            .height(height)
+            .truncate()
+            .show_ui(ui, list)
+            .response
     })
     .inner
 }

@@ -2,13 +2,15 @@ use crate::config::{AppConfig, DisplayPreset, SavedMonitorProfile};
 use std::collections::{HashMap, HashSet};
 use windows_sys::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig,
-    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
-    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
-    QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_ALLOW_PATH_ORDER_CHANGES,
-    SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_SUPPLIED, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+    DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES,
+    SDC_ALLOW_PATH_ORDER_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_SUPPLIED,
+    SDC_USE_SUPPLIED_DISPLAY_CONFIG,
 };
-use windows_sys::Win32::Foundation::LUID;
+use windows_sys::Win32::Foundation::{LUID, POINT};
 
 const DISPLAYCONFIG_PATH_ACTIVE: u32 = 0x0000_0001;
 const DISPLAYCONFIG_PATH_MODE_IDX_INVALID: u32 = 0xFFFF_FFFF;
@@ -148,7 +150,6 @@ fn query_target_name(adapter: LUID, target_id: u32) -> DISPLAYCONFIG_TARGET_DEVI
     }
 }
 
-#[allow(dead_code)]
 fn query_source_gdi_name(adapter: LUID, source_id: u32) -> String {
     let mut req: DISPLAYCONFIG_SOURCE_DEVICE_NAME = unsafe { std::mem::zeroed() };
     req.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -228,6 +229,71 @@ fn read_source_geometry(mode: &DISPLAYCONFIG_MODE_INFO) -> (i32, i32, i32, i32) 
 fn write_source_position(mode: &mut DISPLAYCONFIG_MODE_INFO, x: i32, y: i32) {
     mode.Anonymous.sourceMode.position.x = x;
     mode.Anonymous.sourceMode.position.y = y;
+}
+
+/// A monitor that is on, with what the color page needs to address it.
+pub struct ActiveOutput {
+    pub stable_id: String,
+    pub hardware_name: String,
+    pub gdi_name: String,
+    pub adapter: LUID,
+    pub source_id: u32,
+    pub origin: POINT,
+    pub hdr: bool,
+}
+
+pub fn active_outputs() -> Vec<ActiveOutput> {
+    let (paths, modes) = query_config(QDC_ONLY_ACTIVE_PATHS).unwrap_or_default();
+    paths
+        .iter()
+        .map(|p| {
+            let (adapter, target) = (p.targetInfo.adapterId, p.targetInfo.id);
+            let tn = query_target_name(adapter, target);
+            let tech = format_tech(p.targetInfo.outputTechnology);
+            let hardware_name = build_friendly_name(&tn, &tech, target);
+            ActiveOutput {
+                stable_id: build_stable_id(&tn, target, &hardware_name),
+                hardware_name,
+                gdi_name: query_source_gdi_name(p.sourceInfo.adapterId, p.sourceInfo.id),
+                adapter: p.sourceInfo.adapterId,
+                source_id: p.sourceInfo.id,
+                origin: path_origin(p, &modes).unwrap_or(POINT { x: 0, y: 0 }),
+                hdr: is_hdr(adapter, target),
+            }
+        })
+        .collect()
+}
+
+fn path_origin(p: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -> Option<POINT> {
+    let i = unsafe { p.sourceInfo.Anonymous.modeInfoIdx };
+    let m = modes
+        .get(i as usize)
+        .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)?;
+    let (_, _, x, y) = read_source_geometry(m);
+    Some(POINT { x, y })
+}
+
+/// The top left corner of a screen on the desktop right now.
+pub fn source_origin(adapter: LUID, source_id: u32) -> Option<POINT> {
+    let (paths, modes) = query_config(QDC_ONLY_ACTIVE_PATHS)?;
+    let p = paths.iter().find(|p| {
+        p.sourceInfo.id == source_id && luid_key(p.sourceInfo.adapterId) == luid_key(adapter)
+    })?;
+    path_origin(p, &modes)
+}
+
+fn is_hdr(adapter: LUID, target_id: u32) -> bool {
+    unsafe {
+        let mut req: DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO = std::mem::zeroed();
+        req.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+            size: std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+            adapterId: adapter,
+            id: target_id,
+        };
+        // Bit 1: advanced color is on. Bit 2: only for wide color, which isn't HDR.
+        DisplayConfigGetDeviceInfo(&mut req.header) == 0 && req.Anonymous.value & 6 == 2
+    }
 }
 
 pub fn get_monitors(cfg: &mut AppConfig, update_profiles: bool) -> Vec<MonitorInfo> {
