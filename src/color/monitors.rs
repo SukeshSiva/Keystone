@@ -2,6 +2,8 @@
 //! profiles, the live gamma ramp and the monitor's own controls (DDC/CI).
 
 use super::engine::{self, Settings};
+use super::icc;
+use super::panel::{Source, Specs};
 use crate::core::display;
 use crate::ipc::wide;
 use std::path::Path;
@@ -37,6 +39,7 @@ pub struct Monitor {
     /// Its place on the desktop.
     pub origin: (i32, i32),
     pub reported: Option<[f64; 8]>,
+    pub specs: Specs,
 }
 
 impl Monitor {
@@ -68,11 +71,17 @@ pub fn connected(label: impl Fn(&str, &str) -> String) -> Vec<Monitor> {
             continue;
         }
         let model = model_of(&o.stable_id);
-        list.push((
+        let reported = reported_primaries(&model);
+        let mut m = (
             o.origin.x,
             Monitor {
                 name: label(&o.stable_id, &o.hardware_name),
-                reported: reported_primaries(&model),
+                reported,
+                specs: Specs {
+                    own_bits: edid(&model).and_then(|e| bits_from_edid(&e)),
+                    sent_bits: o.bits,
+                    gamut: reported.map(|g| (g, Source::Monitor)),
+                },
                 id: o.stable_id,
                 model,
                 device: o.gdi_name,
@@ -81,7 +90,11 @@ pub fn connected(label: impl Fn(&str, &str) -> String) -> Vec<Monitor> {
                 hdr: o.hdr,
                 origin: (o.origin.x, o.origin.y),
             },
-        ));
+        );
+        if reported.is_none() {
+            m.1.specs.gamut = windows_gamut(&m.1).map(|g| (g, Source::Windows));
+        }
+        list.push(m);
     }
     list.sort_by_key(|(x, _)| *x);
     let mut list: Vec<_> = list.into_iter().map(|(_, m)| m).collect();
@@ -139,13 +152,32 @@ fn model_of(stable_id: &str) -> String {
     }
 }
 
+/// The monitor's own description.
+fn edid(model: &str) -> Option<Vec<u8>> {
+    let root = format!("SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\{model}");
+    let read = |i: String| read_binary(&format!("{root}\\{i}\\Device Parameters"), "EDID");
+    let mut all = subkeys(&root).into_iter().filter_map(read);
+    all.find(|e| e.len() >= 128)
+}
+
 /// The primaries in the monitor's own description (EDID), if they are plausible.
 pub fn reported_primaries(model: &str) -> Option<[f64; 8]> {
-    let root = format!("SYSTEM\\CurrentControlSet\\Enum\\DISPLAY\\{model}");
-    subkeys(&root).into_iter().find_map(|instance| {
-        let e = read_binary(&format!("{root}\\{instance}\\Device Parameters"), "EDID")?;
-        primaries_from_edid(&e)
-    })
+    primaries_from_edid(&edid(model)?)
+}
+
+/// Bits per color. Only descriptions from version 1.4 on can have it.
+fn bits_from_edid(e: &[u8]) -> Option<u32> {
+    let (version, input) = (*e.get(19)?, *e.get(20)?);
+    let code = u32::from(input >> 4 & 7);
+    (version >= 4 && input & 0x80 != 0 && (1..=6).contains(&code)).then_some(4 + 2 * code)
+}
+
+/// The primaries in the color profile that Windows has for it, such as from its driver.
+fn windows_gamut(m: &Monitor) -> Option<[f64; 8]> {
+    let name = current_profile(m).filter(|n| !super::store::is_ours(n))?;
+    let root = std::env::var_os("WINDIR")?;
+    let folder = std::path::Path::new(&root).join("System32\\spool\\drivers\\color");
+    icc::primaries(&std::fs::read(folder.join(name)).ok()?)
 }
 
 fn primaries_from_edid(e: &[u8]) -> Option<[f64; 8]> {
@@ -260,10 +292,20 @@ pub fn read_ramp(device: &str) -> Option<Ramp> {
 /// Windows refuses ramps far from neutral. Applies as much as it takes and returns that
 /// share, or `None` if it takes nothing at all.
 pub fn write_live(device: &str, s: &Settings) -> Option<f64> {
-    (0..=20)
-        .rev()
-        .map(|i| i as f64 / 20.0)
-        .find(|&k| write_ramp(device, &ramp(s, k)))
+    let accepted = |i: u32| write_ramp(device, &ramp(s, i as f64 / 20.0));
+    if accepted(20) {
+        return Some(1.0);
+    }
+    // The most that Windows takes, in few tries, because each one takes time.
+    let (mut good, mut bad) = (None, 20);
+    while bad > good.map_or(0, |g| g + 1) {
+        let middle = (good.map_or(0, |g| g + 1) + bad) / 2;
+        match accepted(middle) {
+            true => good = Some(middle),
+            false => bad = middle,
+        }
+    }
+    good.map(|g| g as f64 / 20.0)
 }
 
 // ---- Windows color profiles ----
@@ -411,8 +453,9 @@ fn read(h: *mut core::ffi::c_void, code: u8) -> Option<Control> {
     })
 }
 
-pub fn read_controls(m: &Monitor) -> Vec<(u8, Control)> {
-    with_controls(m, |h| {
+/// Gives up with nothing when `busy` says that it would be in the way.
+pub fn read_controls(m: &Monitor, busy: impl Fn() -> bool) -> Option<Vec<(u8, Control)>> {
+    let list = with_controls(m, |h| {
         let mut out = Vec::new();
         let codes = CONTROLS.into_iter().chain([PICTURE_MODE]);
         for (i, code) in codes.filter(|&c| !ignores(&m.model, c)).enumerate() {
@@ -420,11 +463,14 @@ pub fn read_controls(m: &Monitor) -> Vec<(u8, Control)> {
             if i == 2 && out.is_empty() {
                 break;
             }
+            if busy() {
+                return None;
+            }
             out.extend(read_surely(h, code).map(|c| (code, c)));
         }
-        out
-    })
-    .unwrap_or_default()
+        Some(out)
+    });
+    list.unwrap_or(Some(Vec::new()))
 }
 
 /// Whether these are all the controls that Keystone has sliders for.
@@ -435,13 +481,21 @@ pub fn complete(m: &Monitor, known: impl Fn(u8) -> bool) -> bool {
 }
 
 /// Sets one control and returns what the monitor made of it. `None` if it didn't say.
-pub fn write_control(m: &Monitor, code: u8, value: u32) -> Option<Control> {
+pub fn write_control(
+    m: &Monitor,
+    code: u8,
+    value: u32,
+    enough: impl Fn() -> bool,
+) -> Option<Control> {
     with_controls(m, |h| {
         let _ = unsafe { SetVCPFeature(h, code, value) };
         // Many take a moment before they answer again, or before they show the new value.
         let mut now = None;
         for _ in 0..6 {
             std::thread::sleep(std::time::Duration::from_millis(100));
+            if enough() {
+                return None;
+            }
             now = read(h, code).or(now);
             if now.is_some_and(|n| n.now == value) {
                 break;
@@ -479,6 +533,7 @@ mod tests {
             hdr: false,
             origin: (0, 0),
             reported: None,
+            specs: Specs::default(),
         };
         let mut l = [m("Dell"), m("BenQ"), m("Dell")];
         number_twins(&mut l);
@@ -498,6 +553,7 @@ mod tests {
                 hdr: false,
                 origin: *o,
                 reported: None,
+                specs: Specs::default(),
             };
             at.iter().enumerate().map(one).collect()
         };
@@ -531,5 +587,25 @@ mod tests {
     fn nonsense_descriptions_are_ignored() {
         assert_eq!(primaries_from_edid(&[0; 128]), None);
         assert_eq!(primaries_from_edid(&[0; 20]), None);
+    }
+
+    #[test]
+    fn color_depth_comes_from_newer_descriptions_only() {
+        let mut e = [0; 128];
+        // As the BenQ EW270Q and the MSI MP275 have it.
+        (e[19], e[20]) = (4, 0xB5);
+        assert_eq!(bits_from_edid(&e), Some(10));
+        (e[19], e[20]) = (3, 0x80);
+        assert_eq!(bits_from_edid(&e), None);
+        (e[19], e[20]) = (4, 0x80);
+        assert_eq!(bits_from_edid(&e), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn zz_specs() {
+        for m in connected(|_, n| n.to_owned()) {
+            println!("SPECS {}: {} {:?}", m.name, m.specs.words(), m.specs);
+        }
     }
 }

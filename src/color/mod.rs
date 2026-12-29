@@ -5,6 +5,7 @@ pub mod engine;
 pub mod guide;
 pub mod icc;
 pub mod monitors;
+pub mod panel;
 pub mod patch;
 pub mod screens;
 pub mod solve;

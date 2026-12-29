@@ -193,6 +193,20 @@ fn tag<'a>(icc: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
     icc.get(from..from.checked_add(len)?)
 }
 
+/// The red, green, blue and white points of any monitor's profile, if they are plausible.
+pub fn primaries(icc: &[u8]) -> Option<[f64; 8]> {
+    let back = engine::inv(&bradford());
+    let mut out = engine::SRGB;
+    for (c, name) in [b"rXYZ", b"gXYZ", b"bXYZ"].into_iter().enumerate() {
+        let data = tag(icc, name)?.get(8..20)?;
+        let at = |i: usize| i32::from_be_bytes([0, 1, 2, 3].map(|k| data[i * 4 + k]));
+        let v = engine::apply(&back, std::array::from_fn(|i| at(i) as f64 / 65536.0));
+        let sum: f64 = v.iter().sum();
+        (out[c * 2], out[c * 2 + 1]) = (v[0] / sum, v[1] / sum);
+    }
+    (out[0] > 0.5 && out[3] > 0.45 && (0.01..0.2).contains(&out[5])).then_some(out)
+}
+
 /// The sliders a profile made by Keystone was saved with.
 pub fn read_tuning(icc: &[u8]) -> Option<Tuning> {
     let json = tag(icc, SLIDERS)?.get(8..)?;

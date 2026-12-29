@@ -88,6 +88,51 @@ fn number(ui: &mut egui::Ui, value: &mut f64, s: &Slider) {
     .then(|| *value = shown + s.neutral);
 }
 
+/// How far the held pointer went since the last frame. egui itself ignores the first few
+/// points of a drag, and stops at the edge of the desktop, which both feel stuck.
+fn moved(ui: &egui::Ui, id: egui::Id, resp: &egui::Response) -> f64 {
+    /// Less than this can still be a click.
+    const START: f32 = 1.5;
+    let gone = id.with("gone");
+    if !resp.is_pointer_button_down_on() {
+        ui.data_mut(|d| d.remove::<(f32, bool)>(gone));
+        return 0.0;
+    }
+    let (step, motion) = ui.input(|i| match i.pointer.any_pressed() {
+        true => (0.0, 0.0),
+        false => (i.pointer.delta().x, i.pointer.motion().map_or(0.0, |m| m.x)),
+    });
+    let step = match step == 0.0 && motion != 0.0 && at_edge(motion) {
+        true => motion / ui.ctx().pixels_per_point(),
+        false => step,
+    };
+    let (before, started) = ui.data(|d| d.get_temp(gone)).unwrap_or((0.0, false));
+    let sum = before + step;
+    let go = started || sum.abs() >= START;
+    // What was held back at the start isn't lost.
+    ui.data_mut(|d| d.insert_temp(gone, (if go { 0.0 } else { sum }, go)));
+    if go {
+        sum as f64
+    } else {
+        0.0
+    }
+}
+
+/// Whether the pointer can't go further that way.
+fn at_edge(way: f32) -> bool {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    unsafe {
+        let mut at = POINT { x: 0, y: 0 };
+        let next = if way > 0.0 { 1 } else { -1 };
+        GetCursorPos(&mut at) != 0 && {
+            at.x += next;
+            MonitorFromPoint(at, MONITOR_DEFAULTTONULL).is_null()
+        }
+    }
+}
+
 fn track(ui: &mut egui::Ui, id: egui::Id, width: f32, value: &mut f64, s: &Slider, signed: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, HEIGHT), egui::Sense::hover());
     let resp = ui.interact(rect, id, egui::Sense::click_and_drag());
@@ -95,7 +140,8 @@ fn track(ui: &mut egui::Ui, id: egui::Id, width: f32, value: &mut f64, s: &Slide
     let span = s.max - s.min;
 
     let mods = ui.input(|i| i.modifiers);
-    if resp.dragged() {
+    let moved = moved(ui, id, &resp);
+    if moved != 0.0 {
         let direct = span / bar.width().max(1.0) as f64;
         let slow = span / 1000.0;
         let per_point = match (s.direct, mods.shift, mods.ctrl) {
@@ -103,7 +149,7 @@ fn track(ui: &mut egui::Ui, id: egui::Id, width: f32, value: &mut f64, s: &Slide
             (false, true, _) => slow / 10.0,
             _ => slow,
         };
-        *value += resp.drag_delta().x as f64 * per_point;
+        *value += moved * per_point;
     }
     if let Some(home) = s.home.filter(|_| resp.double_clicked()) {
         *value = home;

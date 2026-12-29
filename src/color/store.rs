@@ -3,6 +3,7 @@
 use super::engine::Settings;
 use super::icc::{self, Tuning};
 use super::monitors::{self, Monitor};
+use super::panel::Kind;
 use crate::config::{new_id, unix_now, AppConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -89,6 +90,8 @@ pub struct Store {
     pub previous: BTreeMap<String, String>,
     /// The monitors' own controls before Keystone changed them.
     pub originals: BTreeMap<String, BTreeMap<u8, u32>>,
+    /// The kind of screen each monitor has, as the user said.
+    pub panels: BTreeMap<String, Kind>,
 }
 
 impl Store {
@@ -470,6 +473,7 @@ mod tests {
             hdr: false,
             origin: (0, 0),
             reported: None,
+            specs: Default::default(),
         }
     }
 

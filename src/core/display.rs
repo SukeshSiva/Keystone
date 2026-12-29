@@ -240,6 +240,8 @@ pub struct ActiveOutput {
     pub source_id: u32,
     pub origin: POINT,
     pub hdr: bool,
+    /// Bits per color that Windows sends, if it says.
+    pub bits: Option<u32>,
 }
 
 pub fn active_outputs() -> Vec<ActiveOutput> {
@@ -251,6 +253,7 @@ pub fn active_outputs() -> Vec<ActiveOutput> {
             let tn = query_target_name(adapter, target);
             let tech = format_tech(p.targetInfo.outputTechnology);
             let hardware_name = build_friendly_name(&tn, &tech, target);
+            let (hdr, bits) = color_info(adapter, target);
             ActiveOutput {
                 stable_id: build_stable_id(&tn, target, &hardware_name),
                 hardware_name,
@@ -258,7 +261,8 @@ pub fn active_outputs() -> Vec<ActiveOutput> {
                 adapter: p.sourceInfo.adapterId,
                 source_id: p.sourceInfo.id,
                 origin: path_origin(p, &modes).unwrap_or(POINT { x: 0, y: 0 }),
-                hdr: is_hdr(adapter, target),
+                hdr,
+                bits,
             }
         })
         .collect()
@@ -282,7 +286,7 @@ pub fn source_origin(adapter: LUID, source_id: u32) -> Option<POINT> {
     path_origin(p, &modes)
 }
 
-fn is_hdr(adapter: LUID, target_id: u32) -> bool {
+fn color_info(adapter: LUID, target_id: u32) -> (bool, Option<u32>) {
     unsafe {
         let mut req: DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO = std::mem::zeroed();
         req.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -292,7 +296,11 @@ fn is_hdr(adapter: LUID, target_id: u32) -> bool {
             id: target_id,
         };
         // Bit 1: advanced color is on. Bit 2: only for wide color, which isn't HDR.
-        DisplayConfigGetDeviceInfo(&mut req.header) == 0 && req.Anonymous.value & 6 == 2
+        if DisplayConfigGetDeviceInfo(&mut req.header) != 0 {
+            return (false, None);
+        }
+        let bits = Some(req.bitsPerColorChannel).filter(|b| (6..=16).contains(b));
+        (req.Anonymous.value & 6 == 2, bits)
     }
 }
 

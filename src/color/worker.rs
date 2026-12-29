@@ -1,5 +1,6 @@
-//! Puts the wanted look on the screens from its own thread, because Windows and the
-//! monitors can take their time. Only the newest wish counts.
+//! Puts the wanted look on the screens from its own threads, because Windows and the
+//! monitors can take their time. Only the newest wish counts. The monitors' own controls
+//! have a thread to themselves: they answer slowly, and the colors must not wait for it.
 
 use super::engine::Settings;
 use super::icc::Tuning;
@@ -101,60 +102,77 @@ struct Inbox {
     wishes: Option<Vec<Wish>>,
     /// Ask the monitors for their controls again.
     ask: bool,
+    /// The monitors changed, so what they said before is worth nothing.
+    forget: bool,
     stop: bool,
 }
 
+type Shared = Arc<(Mutex<Inbox>, Condvar)>;
+
+fn tell(inbox: &(Mutex<Inbox>, Condvar), what: impl FnOnce(&mut Inbox)) {
+    what(&mut inbox.0.lock().unwrap());
+    inbox.1.notify_one();
+}
+
 pub struct Worker {
-    inbox: Arc<(Mutex<Inbox>, Condvar)>,
+    looks: Shared,
+    controls: Shared,
     pub events: Receiver<Event>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Worker {
     /// `wake` is called after every event.
-    pub fn start(wake: impl Fn() + Send + 'static) -> Self {
+    pub fn start(wake: impl Fn() + Send + Sync + 'static) -> Self {
         Self::start_from(HashMap::new(), wake)
     }
 
     /// `looks` is what is known to be on the screens already.
-    pub fn start_from(looks: HashMap<String, Look>, wake: impl Fn() + Send + 'static) -> Self {
-        let inbox = Arc::new((Mutex::new(Inbox::default()), Condvar::new()));
+    pub fn start_from(
+        looks: HashMap<String, Look>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         let (tx, events) = std::sync::mpsc::channel();
-        let theirs = inbox.clone();
-        let thread = std::thread::spawn(move || {
-            let send = move |e| {
+        let wake = Arc::new(wake);
+        let sender = || {
+            let (tx, wake) = (tx.clone(), wake.clone());
+            move |e| {
                 let _ = tx.send(e);
                 wake();
-            };
-            run(&theirs, looks, &send);
-        });
+            }
+        };
+        let (for_looks, for_controls) = (Shared::default(), Shared::default());
+        let (mine, other, send) = (for_looks.clone(), for_controls.clone(), sender());
+        let first = std::thread::spawn(move || run_looks(&mine, &other, looks, &send));
+        let (mine, send) = (for_controls.clone(), sender());
+        let second = std::thread::spawn(move || run_controls(&mine, &send));
         Self {
-            inbox,
+            looks: for_looks,
+            controls: for_controls,
             events,
-            thread: Some(thread),
+            threads: vec![first, second],
         }
     }
 
     pub fn wish(&self, wishes: Vec<Wish>) {
-        self.inbox.0.lock().unwrap().wishes = Some(wishes);
-        self.inbox.1.notify_one();
+        tell(&self.looks, |i| i.wishes = Some(wishes.clone()));
+        tell(&self.controls, |i| i.wishes = Some(wishes));
     }
 
     /// Reads the monitors' own controls again, as they can be changed on the monitor.
     pub fn ask_again(&self) {
-        self.inbox.0.lock().unwrap().ask = true;
-        self.inbox.1.notify_one();
+        tell(&self.controls, |i| i.ask = true);
     }
 
     /// Carries out these last wishes and waits for it. Returns what went wrong.
     pub fn finish(mut self, wishes: Vec<Wish>) -> Option<String> {
-        {
-            let mut i = self.inbox.0.lock().unwrap();
-            i.wishes = Some(wishes);
-            i.stop = true;
+        for inbox in [&self.looks, &self.controls] {
+            tell(inbox, |i| {
+                i.wishes = Some(wishes.clone());
+                i.stop = true;
+            });
         }
-        self.inbox.1.notify_one();
-        if let Some(t) = self.thread.take() {
+        for t in self.threads.drain(..) {
             let _ = t.join();
         }
         self.events.try_iter().find_map(|e| match e {
@@ -171,23 +189,22 @@ fn layout() -> Vec<(String, i32, i32)> {
     l
 }
 
-fn run(inbox: &(Mutex<Inbox>, Condvar), mut looks: HashMap<String, Look>, send: &dyn Fn(Event)) {
-    let mut controls: HashMap<String, Known> = HashMap::new();
-    let mut ask = false;
+fn run_looks(
+    inbox: &(Mutex<Inbox>, Condvar),
+    controls: &(Mutex<Inbox>, Condvar),
+    mut looks: HashMap<String, Look>,
+    send: &dyn Fn(Event),
+) {
     let mut wishes: Vec<Wish> = Vec::new();
     let mut seen = layout();
-    let mut stop = false;
-    let mut pause = Duration::from_secs(2);
     loop {
-        let news = {
+        let (news, stop) = {
             let (lock, bell) = inbox;
             let mut i = lock.lock().unwrap();
-            if i.wishes.is_none() && !i.stop && !i.ask {
-                i = bell.wait_timeout(i, pause).unwrap().0;
+            if i.wishes.is_none() && !i.stop {
+                i = bell.wait_timeout(i, Duration::from_secs(2)).unwrap().0;
             }
-            stop |= i.stop;
-            ask |= std::mem::take(&mut i.ask);
-            i.wishes.take()
+            (i.wishes.take(), i.stop)
         };
         let fresh = news.is_some();
         if let Some(n) = news {
@@ -208,6 +225,44 @@ fn run(inbox: &(Mutex<Inbox>, Condvar), mut looks: HashMap<String, Look>, send: 
                 }
             }
         }
+        if stop {
+            return;
+        }
+        if !fresh {
+            let now = layout();
+            if now != seen {
+                seen = now;
+                looks.clear();
+                tell(controls, |i| i.forget = true);
+                send(Event::MonitorsChanged);
+            }
+        }
+    }
+}
+
+fn run_controls(inbox: &(Mutex<Inbox>, Condvar), send: &dyn Fn(Event)) {
+    let mut controls: HashMap<String, Known> = HashMap::new();
+    let (mut ask, mut stop) = (false, false);
+    let mut wishes: Vec<Wish> = Vec::new();
+    let mut pause = Duration::from_secs(2);
+    loop {
+        let news = {
+            let (lock, bell) = inbox;
+            let mut i = lock.lock().unwrap();
+            if i.wishes.is_none() && !i.stop && !i.ask && !i.forget {
+                i = bell.wait_timeout(i, pause).unwrap().0;
+            }
+            stop |= i.stop;
+            ask |= std::mem::take(&mut i.ask);
+            if std::mem::take(&mut i.forget) {
+                controls.clear();
+            }
+            i.wishes.take()
+        };
+        let fresh = news.is_some();
+        if let Some(n) = news {
+            wishes = n;
+        }
         // Monitors are slow to answer, so wait for the slider to rest first.
         let due = |known: &HashMap<String, Known>| {
             wishes.iter().any(|w| {
@@ -223,7 +278,7 @@ fn run(inbox: &(Mutex<Inbox>, Condvar), mut looks: HashMap<String, Look>, send: 
         pause = Duration::from_secs(2);
         let mut done = !wishes.is_empty();
         for w in &wishes {
-            // Something newer came in: the curves go first.
+            // Something newer came in.
             if !stop && inbox.0.lock().unwrap().wishes.is_some() {
                 done = false;
                 break;
@@ -233,17 +288,21 @@ fn run(inbox: &(Mutex<Inbox>, Condvar), mut looks: HashMap<String, Look>, send: 
             let known = controls.entry(id.clone()).or_default();
             let missing = !monitors::complete(&w.monitor, |c| known.now.contains_key(&c));
             let read = first || (!stop && (ask || (missing && known.asked < ASK && !fresh)));
-            if read && !stop && dragging() {
-                // Right after it.
-                pause = Duration::from_millis(250);
-                done = false;
-                if first {
-                    controls.remove(id);
+            if read {
+                let list = match !stop && dragging() {
+                    true => None,
+                    false => monitors::read_controls(&w.monitor, || !stop && dragging()),
+                };
+                let Some(list) = list else {
+                    // Right after the mouse is let go.
+                    pause = Duration::from_millis(250);
+                    done = false;
+                    if first {
+                        controls.remove(id);
+                    }
                     continue;
-                }
-            } else if read {
+                };
                 known.asked += 1;
-                let list = monitors::read_controls(&w.monitor);
                 known.take(&list);
                 if !list.is_empty() || first {
                     send(Event::Controls(id.clone(), list));
@@ -251,7 +310,14 @@ fn run(inbox: &(Mutex<Inbox>, Condvar), mut looks: HashMap<String, Look>, send: 
             }
             for (code, value) in known.changes(&w.controls) {
                 known.now.insert(code, value);
-                let now = monitors::write_control(&w.monitor, code, value);
+                // No need to wait for a value that is already replaced.
+                let newer = || {
+                    let i = inbox.0.lock().unwrap();
+                    let wishes = i.wishes.iter().flatten();
+                    let mut mine = wishes.filter(|n| n.monitor.id == *id);
+                    mine.any(|n| n.controls.get(&code).is_some_and(|v| *v != value))
+                };
+                let now = monitors::write_control(&w.monitor, code, value, newer);
                 if code != PICTURE_MODE {
                     send(Event::Set(id.clone(), code, value, now));
                 }
@@ -260,15 +326,6 @@ fn run(inbox: &(Mutex<Inbox>, Condvar), mut looks: HashMap<String, Look>, send: 
         ask &= !done;
         if stop {
             return;
-        }
-        if !fresh {
-            let now = layout();
-            if now != seen {
-                seen = now;
-                looks.clear();
-                controls.clear();
-                send(Event::MonitorsChanged);
-            }
         }
     }
 }
@@ -460,9 +517,9 @@ mod tests {
                 }
             }
             monitors::write_ramp(&m.device, ramp);
-            for (code, now) in monitors::read_controls(m) {
+            for (code, now) in monitors::read_controls(m, || false).unwrap() {
                 if let Some((_, v)) = controls.iter().find(|c| c.0 == code && c.1 != now.now) {
-                    monitors::write_control(m, code, *v);
+                    monitors::write_control(m, code, *v, || false);
                 }
             }
         }
@@ -478,7 +535,7 @@ mod tests {
         for m in &list {
             let before = (monitors::current_profile(m), monitors::read_ramp(&m.device));
             let neutral = monitors::ramp(&Settings::default(), 1.0);
-            let own = monitors::read_controls(m);
+            let own = monitors::read_controls(m, || false).unwrap();
             let own = own.iter().map(|(c, v)| (*c, v.now)).collect();
             let _restore = Restore(m.clone(), before.0.clone(), before.1.unwrap(), own);
             println!("{} {} hdr={} {:?}", m.name, m.device, m.hdr, before.0);

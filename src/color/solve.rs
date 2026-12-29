@@ -2,6 +2,7 @@
 //! each test.
 
 use super::engine::{self, Settings, COUNT, PARAMS, SRGB_LIMIT, V3};
+use super::panel::Eye;
 
 /// A slider left alone on a test says less than one that was set there.
 const LEFT_ALONE: f64 = 0.5;
@@ -15,20 +16,22 @@ pub struct Choice {
     pub settings: Settings,
     /// The sliders that were set on it.
     pub moved: Vec<usize>,
+    /// How far off it still looked, in visible steps.
+    pub off: f64,
 }
 
-type Reported<'a> = Option<&'a [f64; 8]>;
-
 /// One monitor's settings as fast tables: picture color in, visible color (Lab) out.
-struct Look {
+struct Look<'a> {
+    eye: &'a Eye,
     mix: engine::M3,
     curve: [Vec<f64>; 3],
 }
 
-impl Look {
-    fn new(s: &Settings, reported: Reported) -> Self {
+impl<'a> Look<'a> {
+    fn new(s: &Settings, eye: &'a Eye) -> Self {
         Self {
-            mix: engine::matrix(s, reported),
+            eye,
+            mix: engine::matrix(s, eye.reported.as_ref()),
             curve: std::array::from_fn(|c| {
                 (0..=1024)
                     .map(|i| engine::decode(engine::curve(s, c, i as f64 / 1024.0)))
@@ -38,13 +41,6 @@ impl Look {
     }
 
     fn see(&self, linear: &[V3]) -> Vec<V3> {
-        let f = |t: f64| {
-            if t > 0.008856 {
-                t.cbrt()
-            } else {
-                7.787 * t + 16.0 / 116.0
-            }
-        };
         linear
             .iter()
             .map(|&p| {
@@ -55,10 +51,7 @@ impl Look {
                     let t = &self.curve[c];
                     t[n] + (t[n + 1] - t[n]) * (x - n as f64)
                 });
-                let fx = f((0.4124 * v[0] + 0.3576 * v[1] + 0.1805 * v[2]) / 0.9505);
-                let fy = f(0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]);
-                let fz = f((0.0193 * v[0] + 0.1192 * v[1] + 0.9505 * v[2]) / 1.089);
-                [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+                self.eye.lab(v)
             })
             .collect()
     }
@@ -66,11 +59,12 @@ impl Look {
 
 /// The difference `b - a` in visible steps (CIE94): the eye is strict about tint near
 /// gray and forgiving in vivid colors.
-fn visible(at: &[V3], a: &[V3], b: &[V3]) -> Vec<V3> {
+fn visible(eye: &Eye, at: &[V3], a: &[V3], b: &[V3]) -> Vec<V3> {
     at.iter()
         .zip(a.iter().zip(b))
         .map(|(at, (a, b))| {
-            let d: V3 = std::array::from_fn(|i| b[i] - a[i]);
+            let clear = eye.clear(at[0]);
+            let d: V3 = std::array::from_fn(|i| (b[i] - a[i]) * clear);
             let c = at[1].hypot(at[2]);
             if c < 1e-6 {
                 return d;
@@ -94,35 +88,18 @@ fn dot(a: &[V3], b: &[V3]) -> f64 {
 }
 
 /// The look a little below and above one slider's value, and how far apart they are.
-fn nudged(s: &Settings, i: usize, reported: Reported) -> ([Look; 2], f64) {
+fn nudged<'a>(s: &Settings, i: usize, eye: &'a Eye) -> ([Look<'a>; 2], f64) {
     let step = (PARAMS[i].max - PARAMS[i].min) * 0.01;
     let (mut low, mut high) = (*s, *s);
     low.set(i, s[i] - step);
     high.set(i, s[i] + step);
-    let looks = [Look::new(&low, reported), Look::new(&high, reported)];
+    let looks = [Look::new(&low, eye), Look::new(&high, eye)];
     (looks, high[i] - low[i])
 }
 
-/// Every test gets the same total say, spent on the sliders it actually shows. One that
-/// shows next to nothing is not blown up.
-fn balance(sensitivity: &[Vec<f64>]) -> Vec<f64> {
-    let top = |k: usize| sensitivity.iter().map(|s| s[k]).fold(0.0, f64::max);
-    let tops: Vec<f64> = (0..COUNT).map(top).collect();
-    sensitivity
-        .iter()
-        .map(|s| {
-            let total: f64 = s
-                .iter()
-                .zip(&tops)
-                .filter(|(_, &top)| top > 1e-12)
-                .map(|(v, top)| v / top)
-                .sum();
-            1.0 / total.max(1.0)
-        })
-        .collect()
-}
-
-pub fn solve(start: &Settings, choices: &[Choice], reported: Reported) -> Settings {
+/// Each answer says "with these sliders, this picture looked right". Finds the sliders that
+/// come closest to how all of the pictures looked, and trusts the best matches most.
+pub fn solve(start: &Settings, choices: &[Choice], eye: &Eye) -> Settings {
     let Some(last) = choices.last() else {
         return *start;
     };
@@ -141,17 +118,19 @@ pub fn solve(start: &Settings, choices: &[Choice], reported: Reported) -> Settin
     }
 
     // [test][slider]: mean squared visible change for one unit of that slider.
-    let now = Look::new(&last.settings, reported);
+    let now = Look::new(&last.settings, eye);
     let seen: Vec<_> = choices.iter().map(|c| now.see(&c.picture)).collect();
     let mut sens = vec![vec![0.0; COUNT]; choices.len()];
     for k in (0..COUNT).filter(|&k| k != SRGB_LIMIT) {
-        let ([low, high], width) = nudged(&last.settings, k, reported);
+        let ([low, high], width) = nudged(&last.settings, k, eye);
         for (i, c) in choices.iter().enumerate() {
-            let v = visible(&seen[i], &low.see(&c.picture), &high.see(&c.picture));
+            let v = visible(eye, &seen[i], &low.see(&c.picture), &high.see(&c.picture));
             sens[i][k] = dot(&v, &v) / (width * width);
         }
     }
-    let w = balance(&sens);
+    // The closer it looked, the more it says: by the square, as for any measurement.
+    let trust = |c: &Choice| 1.0 / (c.off.powi(2) + eye.blur.powi(2));
+    let w: Vec<f64> = choices.iter().map(trust).collect();
 
     // First guess: each slider alone, weighted by how visibly it changes each test.
     let mut guess = Vec::new();
@@ -173,34 +152,18 @@ pub fn solve(start: &Settings, choices: &[Choice], reported: Reported) -> Settin
         scale.push(total);
     }
 
-    // Then all together, so sliders that trade off against each other end up as a pair
-    // that works. Each test speaks twice: in full about the sliders set on it, and more
-    // quietly about how it looked as a whole.
+    // Then all together, so sliders that trade off against each other, such as contrast and
+    // shadows, end up as a pair that works.
     let whole: Vec<_> = choices
         .iter()
-        .map(|c| Look::new(&c.settings, reported).see(&c.picture))
+        .map(|c| Look::new(&c.settings, eye).see(&c.picture))
         .collect();
-    let goals = |v: &Settings| -> Vec<Option<Vec<V3>>> {
-        choices
-            .iter()
-            .map(|c| {
-                let mut mine = *v;
-                c.moved.iter().for_each(|&k| mine.set(k, c.settings[k]));
-                (!c.moved.is_empty()).then(|| Look::new(&mine, reported).see(&c.picture))
-            })
-            .collect()
-    };
     let cost = |v: &Settings| -> f64 {
-        let look = Look::new(v, reported);
+        let look = Look::new(v, eye);
         let mut sum = 0.0;
-        for (i, goal) in goals(v).iter().enumerate() {
-            let now = look.see(&choices[i].picture);
-            if let Some(goal) = goal {
-                let e = visible(&whole[i], &now, goal);
-                sum += w[i] * dot(&e, &e);
-            }
-            let f = visible(&whole[i], &now, &whole[i]);
-            sum += LEFT_ALONE * w[i] * dot(&f, &f);
+        for (i, c) in choices.iter().enumerate() {
+            let missed = visible(eye, &whole[i], &look.see(&c.picture), &whole[i]);
+            sum += w[i] * dot(&missed, &missed);
         }
         for (j, &k) in active.iter().enumerate() {
             sum += HOLD * scale[j] * (v[k] - guess[j]).powi(2);
@@ -212,31 +175,23 @@ pub fn solve(start: &Settings, choices: &[Choice], reported: Reported) -> Settin
     let mut best = cost(&x);
     for _ in 0..6 {
         let mut a = vec![vec![0.0; n + 1]; n];
-        let look = Look::new(&x, reported);
-        let steps: Vec<_> = active.iter().map(|&k| nudged(&x, k, reported)).collect();
-        for (i, goal) in goals(&x).iter().enumerate() {
-            let c = &choices[i];
+        let look = Look::new(&x, eye);
+        let steps: Vec<_> = active.iter().map(|&k| nudged(&x, k, eye)).collect();
+        for (i, c) in choices.iter().enumerate() {
             let now = look.see(&c.picture);
-            let missed = visible(&whole[i], &now, &whole[i]);
-            let error = goal.as_ref().map(|g| visible(&whole[i], &now, g));
+            let missed = visible(eye, &whole[i], &now, &whole[i]);
             let push: Vec<_> = steps
                 .iter()
                 .map(|([low, high], width)| {
-                    let v = visible(&whole[i], &low.see(&c.picture), &high.see(&c.picture));
+                    let v = visible(eye, &whole[i], &low.see(&c.picture), &high.see(&c.picture));
                     (v, *width)
                 })
                 .collect();
-            let mine: Vec<bool> = active.iter().map(|k| c.moved.contains(k)).collect();
             for j in 0..n {
                 for k in 0..n {
-                    let say = LEFT_ALONE + f64::from(u8::from(mine[j] && mine[k]));
-                    a[j][k] += w[i] * say * dot(&push[j].0, &push[k].0) / (push[j].1 * push[k].1);
+                    a[j][k] += w[i] * dot(&push[j].0, &push[k].0) / (push[j].1 * push[k].1);
                 }
-                let own = match &error {
-                    Some(e) if mine[j] => dot(&push[j].0, e),
-                    _ => 0.0,
-                };
-                a[j][n] += w[i] * (LEFT_ALONE * dot(&push[j].0, &missed) + own) / push[j].1;
+                a[j][n] += w[i] * dot(&push[j].0, &missed) / push[j].1;
             }
         }
         for j in 0..n {
@@ -298,6 +253,12 @@ mod tests {
             .unwrap()
     }
 
+    /// How far off the answers of a test looked.
+    fn rated(mut c: Choice, off: f64) -> Choice {
+        c.off = off;
+        c
+    }
+
     fn choose(name: &str, base: &Settings, set: &[(usize, f64)]) -> Choice {
         let mut settings = *base;
         set.iter().for_each(|&(k, v)| settings.set(k, v));
@@ -305,6 +266,7 @@ mod tests {
             picture: picture(name),
             settings,
             moved: set.iter().map(|&(k, _)| k).collect(),
+            off: 1.0,
         }
     }
 
@@ -317,8 +279,8 @@ mod tests {
     #[test]
     fn nothing_moved_means_nothing_changes() {
         let s = Settings::default();
-        assert_eq!(solve(&s, &[], None), s);
-        assert_eq!(solve(&s, &[choose("White", &s, &[])], None), s);
+        assert_eq!(solve(&s, &[], &Eye::default()), s);
+        assert_eq!(solve(&s, &[choose("White", &s, &[])], &Eye::default()), s);
     }
 
     #[test]
@@ -326,7 +288,7 @@ mod tests {
         let s = Settings::default();
         let set = [(CONTRAST, 85.0), (SATURATION, 80.0)];
         let l = ["Sunset", "Skin tones", "Snow"].map(|n| choose(n, &s, &set));
-        let x = solve(&s, &l, None);
+        let x = solve(&s, &l, &Eye::default());
         assert!((x[CONTRAST] - 85.0).abs() < 0.2 && (x[SATURATION] - 80.0).abs() < 0.2);
     }
 
@@ -339,8 +301,22 @@ mod tests {
             choose("Strong colors", &s, &[(SATURATION, 90.0)]),
             choose("Sunset", &s, &[(SATURATION, 80.0)]),
         ];
-        let x = solve(&s, &l, None)[SATURATION];
+        let x = solve(&s, &l, &Eye::default())[SATURATION];
         assert!(x > 80.0 && x < 90.0, "{x}");
+    }
+
+    #[test]
+    fn a_closer_match_counts_more() {
+        let s = Settings::default();
+        let at = |good: f64, bad: f64| {
+            let a = rated(choose("Sunset", &s, &[(CONTRAST, 90.0)]), good);
+            let b = rated(choose("Sunset", &s, &[(CONTRAST, 120.0)]), bad);
+            solve(&s, &[a, b], &Eye::default())[CONTRAST]
+        };
+        let (even, first) = (at(1.0, 1.0), at(1.0, 6.0));
+        assert!((100.0..110.0).contains(&even), "{even}");
+        assert!((90.0..92.0).contains(&first), "{first}");
+        assert!(at(6.0, 1.0) > 118.0);
     }
 
     #[test]
@@ -348,7 +324,7 @@ mod tests {
         let s = Settings::default();
         let white = choose("White", &s, &[(WHITE_RGB, 92.0)]);
         let later = choose("Red", &white.settings, &[(SATURATION, 95.0)]);
-        let x = solve(&s, &[white, later], None);
+        let x = solve(&s, &[white, later], &Eye::default());
         assert!((x[WHITE_RGB] - 92.0).abs() < 1.0, "{}", x[WHITE_RGB]);
     }
 }
