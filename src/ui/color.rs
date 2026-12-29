@@ -32,6 +32,7 @@ type Shown = (
     String,
     Vec<(String, engine::M3)>,
     Option<&'static str>,
+    u32,
     Vec<Badge>,
 );
 
@@ -123,6 +124,8 @@ pub struct ColorPage {
     compare: bool,
     screens: Vec<Screen>,
     screen: Option<usize>,
+    /// How often a test screen was picked, also the same one again.
+    picked: u32,
     outputs: Option<Outputs>,
     /// Whether files are written. Not in tests.
     files: bool,
@@ -273,6 +276,7 @@ impl ColorPage {
             compare: false,
             screens: screens::all(),
             screen: None,
+            picked: 0,
             outputs: None,
             files: false,
             undo: Vec::new(),
@@ -409,7 +413,7 @@ impl ColorPage {
         self.monitors.iter().map(wish).collect()
     }
 
-    fn push_outputs(&mut self) {
+    fn push_outputs(&mut self, ctx: &egui::Context) {
         let Some(out) = &self.outputs else {
             return;
         };
@@ -443,7 +447,7 @@ impl ColorPage {
         };
         let name = screen.as_ref().map_or(String::new(), |s| s.name.clone());
         let badges = self.badges();
-        let shown = (name, mixes, caption, badges.clone());
+        let shown = (name, mixes, caption, self.picked, badges.clone());
         let send_looks = looks != out.looks;
         let send_show = out.shown.as_ref() != Some(&shown);
 
@@ -455,14 +459,17 @@ impl ColorPage {
             out.worker.wish(wishes);
         }
         if send_show {
+            let areas: Vec<_> = on.iter().map(|m| m.work_area()).collect();
+            let lost = areas.iter().any(|a| a.is_none());
             let targets = on
                 .iter()
                 .zip(&shown.1)
-                .filter_map(|(m, (_, mix))| {
+                .zip(areas)
+                .filter_map(|((m, (_, mix)), area)| {
                     Some(patch::Target {
                         id: m.id.clone(),
                         name: m.name.clone(),
-                        area: m.work_area()?,
+                        area: area?,
                         mix: *mix,
                     })
                 })
@@ -471,9 +478,14 @@ impl ColorPage {
                 screen,
                 targets,
                 caption,
+                picked: self.picked,
                 badges,
             });
-            out.shown = Some(shown);
+            // Windows can be too busy to say where a monitor is. Then try again.
+            out.shown = (!lost).then_some(shown);
+            if lost {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
         }
     }
 
@@ -529,7 +541,7 @@ impl ColorPage {
         }
         self.keep_history(ctx);
         self.fit_window(ctx);
-        self.push_outputs();
+        self.push_outputs(ctx);
     }
 
     fn on_worker(&mut self, e: worker::Event, cfg: &AppConfig) {
@@ -615,6 +627,7 @@ impl ColorPage {
             None => n - 1,
         };
         self.screen = Some(next.rem_euclid(n) as usize);
+        self.picked += 1;
     }
 
     /// Makes room for a column per monitor, whenever their number changes.
@@ -1303,6 +1316,7 @@ impl ColorPage {
             let text = pick.map_or("No test screen".into(), name);
             theme::dropdown(ui, "test screen", text, (width, 280.0), |ui| {
                 ui.selectable_value(&mut pick, None, "No test screen");
+                let mut hit = false;
                 let mut group = "";
                 for (i, s) in self.screens.iter().enumerate() {
                     if s.group != group {
@@ -1310,8 +1324,9 @@ impl ColorPage {
                         ui.add_space(4.0);
                         muted(ui, group);
                     }
-                    ui.selectable_value(&mut pick, Some(i), &s.name);
+                    hit |= ui.selectable_value(&mut pick, Some(i), &s.name).clicked();
                 }
+                self.picked += hit as u32;
             });
             self.screen = pick;
             if icon(ui, glyph::PREVIOUS, "Previous test screen").clicked() {
@@ -2960,6 +2975,23 @@ mod tests {
         s.settle(&mut p);
         s.find("70");
         assert!(!s.texts().iter().any(|t| t.0 == "Ask again"));
+    }
+
+    #[test]
+    fn a_test_screen_comes_to_the_front_only_when_picked() {
+        let mut p = page(2);
+        let mut s = Screenless::new([MIN_WIDTH, HEIGHT]);
+        s.settle(&mut p);
+        assert_eq!(p.picked, 0);
+        s.press(&mut p, glyph::NEXT);
+        assert_eq!((p.screen, p.picked), (Some(0), 1));
+        s.settle(&mut p);
+        assert_eq!(p.picked, 1, "it would keep covering other windows");
+        // The same one again, from the list.
+        let name = p.screens[0].name.clone();
+        s.press(&mut p, &name);
+        s.press(&mut p, &name);
+        assert_eq!((p.screen, p.picked), (Some(0), 2));
     }
 
     #[test]
