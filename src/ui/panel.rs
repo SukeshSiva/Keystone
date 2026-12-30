@@ -1,6 +1,7 @@
-//! The two flyouts of the tray icon: sticky notes on a left click, controls on a
-//! right click. They share one size and place.
+//! The two flyouts of the tray icon: sticky notes and brightness on a left click,
+//! controls on a right click. They share one size and place.
 
+use crate::color::monitors;
 use crate::config::{unix_now, AppConfig};
 use crate::core::keep_awake::KeepAwakeMode;
 use crate::core::{display, launcher};
@@ -8,6 +9,7 @@ use crate::glass;
 use crate::ipc::{self, Messages};
 use crate::note_files;
 use crate::notes::{self, Note};
+use crate::ui::brightness::Brightness;
 use crate::ui::theme::{self, glyph};
 use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, RichText, Sense, Vec2};
 use std::path::PathBuf;
@@ -53,6 +55,8 @@ pub struct Panel {
     show_archive: bool,
     search: String,
     undo: Option<Undo>,
+    /// Only next to the notes, so that the controls leave the monitors alone.
+    brightness: Option<Brightness>,
 }
 
 struct Undo {
@@ -74,6 +78,10 @@ enum Action {
 impl Panel {
     pub fn new(ctx: &egui::Context, msgs: Messages, controls: bool) -> Self {
         let (cfg, _) = AppConfig::load();
+        let brightness = (!controls).then(|| {
+            let list = monitors::connected(|id, own| cfg.get_display_label(id, own));
+            Brightness::new(ctx, list)
+        });
         let mut panel = Self {
             controls,
             cfg,
@@ -94,6 +102,7 @@ impl Panel {
             show_archive: false,
             search: String::new(),
             undo: None,
+            brightness,
         };
         panel.refresh_notes();
         panel
@@ -559,12 +568,16 @@ impl eframe::App for Panel {
                 if self.controls {
                     self.draw_controls(ui);
                 } else {
+                    self.brightness_row(ui);
                     self.sticky_notes(ui);
                 }
             });
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(b) = &mut self.brightness {
+            b.finish();
+        }
         self.stop_reading();
         if !self.closing {
             ipc::notify_daemon(self.msgs.panel_closed, self.controls as usize, 0);
@@ -577,8 +590,24 @@ impl Panel {
         ui.horizontal(|ui| {
             ui.image((self.logo.id(), Vec2::splat(24.0)));
             ui.label(theme::bold("Keystone", 15.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::danger_button(ui, "Quit").clicked() {
+                    ipc::notify_daemon(self.msgs.quit, 0, 0);
+                    self.close(ui.ctx());
+                }
+                if theme::primary_button(ui, "Open Keystone").clicked() {
+                    self.open_app(ui.ctx());
+                }
+            });
         });
         ui.add_space(8.0);
+        // There can be more presets and shortcuts than fit.
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.quick_controls(ui));
+    }
+
+    fn quick_controls(&mut self, ui: &mut egui::Ui) {
         self.tiles(ui);
 
         ui.add_space(8.0);
@@ -604,20 +633,6 @@ impl Panel {
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).size(12.0).color(theme::RED));
         }
-
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.horizontal(|ui| {
-                if theme::primary_button(ui, "Open Keystone").clicked() {
-                    self.open_app(ui.ctx());
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::danger_button(ui, "Quit").clicked() {
-                        ipc::notify_daemon(self.msgs.quit, 0, 0);
-                        self.close(ui.ctx());
-                    }
-                });
-            });
-        });
     }
 
     fn open_app(&mut self, ctx: &egui::Context) {
@@ -681,7 +696,7 @@ impl Panel {
         }
         if !self.cfg.app_shortcuts.is_empty() {
             ui.add_space(8.0);
-            ui.label(theme::bold("Apps", 13.5));
+            ui.label(theme::bold("App shortcuts", 13.5));
             ui.horizontal_wrapped(|ui| {
                 for a in self.cfg.app_shortcuts.iter().take(8) {
                     if ui.button(&a.name).clicked() {
@@ -730,6 +745,20 @@ impl Panel {
             }
         });
         ui.add_space(4.0);
+    }
+
+    /// Stays at the bottom, below the notes. An open note gets all the room.
+    fn brightness_row(&mut self, ui: &mut egui::Ui) {
+        let Some(b) = self.brightness.as_mut().filter(|_| self.reading.is_none()) else {
+            return;
+        };
+        egui::TopBottomPanel::bottom("brightness")
+            .frame(egui::Frame::new().inner_margin(Margin {
+                top: 8,
+                ..Margin::ZERO
+            }))
+            .show_separator_line(false)
+            .show_inside(ui, |ui| b.show(ui));
     }
 
     fn sticky_notes(&mut self, ui: &mut egui::Ui) {

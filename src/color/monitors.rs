@@ -505,6 +505,23 @@ pub fn write_control(
     })?
 }
 
+/// The brightness alone, which is much quicker than all the controls.
+pub fn read_backlight(m: &Monitor) -> Option<Control> {
+    with_controls(m, |h| read_surely(h, BACKLIGHT))?
+}
+
+/// Sets the brightness without asking for it back, because answers are what is slow.
+pub fn write_backlight(m: &Monitor, value: u32) -> bool {
+    let set = |h| unsafe { SetVCPFeature(h, BACKLIGHT, value) != 0 };
+    let twice = |h| {
+        set(h) || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            set(h)
+        }
+    };
+    with_controls(m, twice).unwrap_or(false)
+}
+
 /// Controls a monitor accepts but does nothing with, found by testing.
 fn ignores(model: &str, code: u8) -> bool {
     model == "BNQ812D" && matches!(code, RED | GREEN | BLUE)

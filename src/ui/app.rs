@@ -9,6 +9,7 @@ use crate::core::launcher::{self, RunningProcess};
 use crate::ipc::{self, Messages};
 use crate::note_files;
 use crate::ui::color_card::ColorCard;
+use crate::ui::startup::StartupPage;
 use crate::ui::theme::{self, glyph};
 use eframe::egui::{self, Margin, RichText, Vec2};
 use std::time::{Duration, Instant, SystemTime};
@@ -20,6 +21,7 @@ enum Tab {
     HyperKey,
     Apps,
     Notes,
+    Startup,
     Settings,
 }
 
@@ -48,6 +50,7 @@ pub struct KeystoneUi {
     manual_exe: String,
     autostart_on: bool,
     color: ColorCard,
+    startup: StartupPage,
 
     // Modals
     show_proc_picker: bool,
@@ -91,6 +94,7 @@ impl KeystoneUi {
             manual_exe: String::new(),
             autostart_on,
             color: ColorCard::default(),
+            startup: StartupPage::default(),
             show_proc_picker: false,
             pick_target: false,
             renaming: None,
@@ -387,11 +391,15 @@ impl eframe::App for KeystoneUi {
                 for (tab, icon, label) in [
                     (Tab::Monitors, glyph::DISPLAY, "Monitors"),
                     (Tab::HyperKey, glyph::KEYBOARD, "Hyper Key"),
-                    (Tab::Apps, glyph::APPS, "Apps"),
+                    (Tab::Apps, glyph::APPS, "App shortcuts"),
                     (Tab::Notes, glyph::NOTE, "Sticky notes"),
+                    (Tab::Startup, glyph::POWER, "Startup"),
                     (Tab::Settings, glyph::SETTINGS, "Settings"),
                 ] {
                     if theme::nav_item(ui, icon, label, self.tab == tab).clicked() {
+                        if tab == Tab::Startup && self.tab != tab {
+                            self.startup.refresh();
+                        }
                         self.tab = tab;
                         self.status.clear();
                         self.undo = None;
@@ -428,12 +436,25 @@ impl eframe::App for KeystoneUi {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         // A comfortable measure on wide windows, clear of the scroll bar.
-                        ui.set_max_width((ui.available_width() - 12.0).min(860.0));
+                        // The list of what starts has more to say in a line.
+                        let most = if self.tab == Tab::Startup {
+                            1300.0
+                        } else {
+                            860.0
+                        };
+                        ui.set_max_width((ui.available_width() - 12.0).min(most));
                         match self.tab {
                             Tab::Monitors => self.draw_monitors_tab(ui),
                             Tab::HyperKey => self.draw_hyper_tab(ui),
                             Tab::Apps => self.draw_apps_tab(ui),
                             Tab::Notes => self.draw_notes_tab(ui),
+                            Tab::Startup => {
+                                let address = &self.cfg.startup_list_address;
+                                if let Some(m) = self.startup.draw(ui, address) {
+                                    self.status = m;
+                                    self.autostart_on = autostart::is_enabled();
+                                }
+                            }
                             Tab::Settings => self.draw_settings_tab(ui),
                         }
                     });
@@ -456,6 +477,7 @@ impl eframe::App for KeystoneUi {
             ipc::notify_daemon(self.msgs.recording, 0, 0);
         }
         self.color.finish();
+        self.startup.finish();
         let (w, h) = (self.cfg.window_width, self.cfg.window_height);
         let _ = AppConfig::update(|c| (c.window_width, c.window_height) = (w, h));
     }
@@ -850,7 +872,11 @@ impl KeystoneUi {
     fn draw_apps_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                theme::page_title(ui, "Apps", "Open or switch to anything with a shortcut.");
+                theme::page_title(
+                    ui,
+                    "App shortcuts",
+                    "Open or switch to anything with a shortcut.",
+                );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::primary_button(ui, "New shortcut").clicked() {
@@ -1106,6 +1132,8 @@ impl KeystoneUi {
             theme::setting_row(ui, "Keystone", version, |ui| {
                 if theme::danger_button(ui, "Quit").clicked() {
                     ipc::notify_daemon(self.msgs.quit, 0, 0);
+                    // Also when the tray isn't running.
+                    super::close_windows();
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });

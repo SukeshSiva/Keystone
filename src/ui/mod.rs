@@ -1,20 +1,28 @@
 pub mod app;
+pub mod app_icon;
+pub mod brightness;
 pub mod color;
 pub mod color_card;
 pub mod panel;
 pub mod slider;
+pub mod startup;
 pub mod theme;
 
 use crate::config::AppConfig;
+use crate::core::launcher;
 use crate::glass;
 use crate::icon;
 use crate::ipc::{self, wide, Messages};
 use crate::{note_files, notes};
 use eframe::egui;
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
+use windows_sys::Win32::Foundation::{
+    GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM,
+};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    EnumWindows, FindWindowW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    PostMessageW, SetForegroundWindow, ShowWindow, ShowWindowAsync, SW_RESTORE, SW_SHOWMINNOACTIVE,
+    WM_CLOSE,
 };
 
 const UI_TITLE: &str = "Keystone";
@@ -74,6 +82,38 @@ fn bring_back(title: &str) {
             SetForegroundWindow(hwnd);
         }
     }
+}
+
+/// Asks every window of Keystone to close. Each is a process of its own, so quitting the
+/// tray alone would leave them open.
+pub fn close_windows() {
+    unsafe extern "system" fn each(hwnd: HWND, _: LPARAM) -> BOOL {
+        let mut buf = [0u16; 64];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+        let title = String::from_utf16_lossy(&buf[..len]);
+        let titles = [
+            UI_TITLE,
+            COLOR_TITLE,
+            panel::title(true),
+            panel::title(false),
+        ];
+        if titles.contains(&title.as_str()) {
+            let mut id = 0;
+            GetWindowThreadProcessId(hwnd, &mut id);
+            // Other programs can have a window with this title too.
+            let path = launcher::query_process_path(id).unwrap_or_default();
+            let name = path.rsplit('\\').next().unwrap_or("").to_lowercase();
+            if name.starts_with("keystone-rs") {
+                // A hidden window doesn't draw, and only one that draws gets to close.
+                if IsWindowVisible(hwnd) == 0 {
+                    ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE);
+                }
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        1
+    }
+    unsafe { EnumWindows(Some(each), 0) };
 }
 
 /// Starts Keystone once more for one of its other windows.

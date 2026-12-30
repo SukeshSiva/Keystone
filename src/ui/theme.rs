@@ -57,6 +57,12 @@ pub mod glyph {
     pub const PREVIOUS: &str = "\u{E76B}";
     pub const NEXT: &str = "\u{E76C}";
     pub const PICTURE: &str = "\u{E8B9}";
+    pub const POWER: &str = "\u{E7E8}";
+    pub const LOCK: &str = "\u{E72E}";
+    pub const OPEN: &str = "\u{E70D}";
+    pub const UP: &str = "\u{E70E}";
+    pub const STAR: &str = "\u{E734}";
+    pub const STARRED: &str = "\u{E735}";
 }
 
 fn semibold() -> FontFamily {

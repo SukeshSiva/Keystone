@@ -267,7 +267,7 @@ pub fn list_running_apps() -> Vec<RunningProcess> {
     results
 }
 
-unsafe fn query_process_path(pid: u32) -> Option<String> {
+pub unsafe fn query_process_path(pid: u32) -> Option<String> {
     let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
     if h.is_null() {
         return None;
