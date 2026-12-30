@@ -88,7 +88,7 @@ pub fn render(size: u32, style: Style) -> Vec<u8> {
 pub fn render_glow(size: u32, light: bool, paused: bool, colors: &[[u8; 3]]) -> Vec<u8> {
     const SCALE: f32 = 0.48;
     /// The part at the edge of the icon where the glow fades out.
-    const FADE: f32 = 0.27;
+    const FADE: f32 = 0.33;
     let s = size as f32;
     let part = |dx: f32, dy: f32| {
         let turn = std::f32::consts::TAU;
@@ -118,9 +118,12 @@ pub fn render_glow(size: u32, light: bool, paused: bool, colors: &[[u8; 3]]) -> 
                 // Fades out to the edge of the icon, which is as large as Windows lets it
                 // be. Most of the fading is far out, so that it can be seen from far away.
                 false => {
-                    let far = (x.powi(4) + y.powi(4)).powf(0.25);
+                    let far = (x.abs().powf(2.4) + y.abs().powf(2.4)).powf(1.0 / 2.4);
                     let near = ((0.5 - far) / FADE).clamp(0.0, 1.0);
-                    (part(x, y), 1.0 - (1.0 - near).powi(2))
+                    // Light is brighter close to where it comes from.
+                    let hot = 0.4 * (1.0 - d / 0.09).clamp(0.0, 1.0);
+                    let c = part(x, y).map(|c| (c as f32 + (255.0 - c as f32) * hot) as u8);
+                    (c, 1.0 - (1.0 - near).powi(2))
                 }
             };
             for (sum, c) in color.iter_mut().zip(c) {
@@ -193,7 +196,10 @@ mod tests {
             assert!(*least > 300 && most - least < most / 3, "{each:?}");
             assert_eq!(image[3], 0, "the corner is clear");
             let strong = image.chunks(4).filter(|p| p[3] > 128).count();
-            assert!(strong > 64 * 64 / 2, "only {strong} can be seen from afar");
+            assert!(
+                strong > 64 * 64 * 2 / 5,
+                "only {strong} can be seen from afar"
+            );
         }
         // The microphone is on the left, and the screen on the right.
         let two = render_glow(64, true, false, &[COLORS[0], COLORS[2]]);
