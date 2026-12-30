@@ -1,9 +1,11 @@
 //! The brightness row of the notes panel: one slider for all monitors, and one for
-//! each when unfolded. Monitors answer slowly, so each has a thread that talks to it.
-//! It asks once when the panel opens, and after that only sends what the user picks.
+//! each when unfolded. Nothing is sent to a monitor until the user moves its slider: the
+//! levels shown are the remembered ones. Only a monitor that was never set is asked, once,
+//! and only on a click. Monitors are slow, so each has a thread that talks to it.
 
 use super::slider;
 use super::theme::{self, glyph};
+use crate::color::levels::Levels;
 use crate::color::monitors::{self, Control, Monitor};
 use eframe::egui::{self, Color32, RichText, Vec2};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -18,6 +20,8 @@ const PACE: Duration = Duration::from_millis(80);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Answer {
+    /// Nothing is known, and nobody asked.
+    Unasked,
     Waiting,
     Silent,
     Has(Control),
@@ -25,6 +29,8 @@ enum Answer {
 
 struct State {
     answer: Answer,
+    /// What the monitor said, or accepted, since the panel opened.
+    news: Option<Control>,
     /// The newest value to set, in the monitor's own units.
     wish: Option<u32>,
     failed: bool,
@@ -43,6 +49,7 @@ impl Shared {
 }
 
 struct Row {
+    id: String,
     name: String,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
@@ -53,17 +60,18 @@ struct Row {
 }
 
 impl Row {
-    fn new(ctx: &egui::Context, m: Monitor) -> Self {
+    fn new(ctx: &egui::Context, m: Monitor, known: Option<Control>) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                answer: Answer::Waiting,
+                answer: known.map_or(Answer::Unasked, Answer::Has),
+                news: None,
                 wish: None,
                 failed: false,
                 quit: false,
             }),
             changed: Condvar::new(),
         });
-        let name = m.name.clone();
+        let (id, name) = (m.id.clone(), m.name.clone());
         let (theirs, ctx) = (shared.clone(), ctx.clone());
         let thread = std::thread::Builder::new()
             .spawn(move || talk(&m, &theirs, &ctx))
@@ -72,12 +80,18 @@ impl Row {
             shared.lock().answer = Answer::Silent;
         }
         Self {
+            id,
             name,
             shared,
             thread,
             max: None,
             level: 0.0,
         }
+    }
+
+    fn ask(&self) {
+        self.shared.lock().answer = Answer::Waiting;
+        self.shared.changed.notify_one();
     }
 
     fn send(&self) {
@@ -90,33 +104,41 @@ impl Row {
 }
 
 fn talk(m: &Monitor, shared: &Shared, ctx: &egui::Context) {
-    let answer = monitors::read_backlight(m).map_or(Answer::Silent, Answer::Has);
-    shared.lock().answer = answer;
-    ctx.request_repaint();
-    let Answer::Has(mut has) = answer else {
-        return;
-    };
+    let mut sent = None;
     loop {
         let mut state = shared.lock();
-        while state.wish.is_none() && !state.quit {
+        while state.wish.is_none() && state.answer != Answer::Waiting && !state.quit {
             state = shared
                 .changed
                 .wait(state)
                 .unwrap_or_else(|e| e.into_inner());
+        }
+        if state.answer == Answer::Waiting && !state.quit {
+            drop(state);
+            let has = monitors::read_backlight(m);
+            let mut state = shared.lock();
+            state.answer = has.map_or(Answer::Silent, Answer::Has);
+            state.news = has;
+            drop(state);
+            ctx.request_repaint();
+            continue;
         }
         // The last wish still counts when the panel closes.
         let Some(value) = state.wish.take() else {
             return;
         };
         drop(state);
-        if value == has.now {
+        if sent == Some(value) {
             continue;
         }
         let ok = monitors::write_backlight(m, value);
-        if ok {
-            has.now = value;
+        let mut state = shared.lock();
+        if let (true, Answer::Has(c)) = (ok, state.answer) {
+            sent = Some(value);
+            state.news = Some(Control { now: value, ..c });
         }
-        let was = std::mem::replace(&mut shared.lock().failed, !ok);
+        let was = std::mem::replace(&mut state.failed, !ok);
+        drop(state);
         if was == ok {
             ctx.request_repaint();
         }
@@ -134,9 +156,13 @@ pub struct Brightness {
 }
 
 impl Brightness {
-    pub fn new(ctx: &egui::Context, list: Vec<Monitor>) -> Self {
+    pub fn new(ctx: &egui::Context, list: Vec<Monitor>, known: &Levels) -> Self {
+        let row = |m: Monitor| {
+            let known = known.get(&m.id).copied();
+            Row::new(ctx, m, known)
+        };
         Self {
-            rows: list.into_iter().map(|m| Row::new(ctx, m)).collect(),
+            rows: list.into_iter().map(row).collect(),
             unfolded: false,
             all: 0.0,
             start: Vec::new(),
@@ -171,6 +197,15 @@ impl Brightness {
         self.listen();
         ui.label(theme::bold("Brightness", 13.5));
         let known = self.levels().len();
+        let unasked = |r: &Row| r.shared.lock().answer == Answer::Unasked;
+        if known == 0 && self.rows.iter().any(unasked) {
+            let tip = "Asks your monitors once. After that Keystone remembers it.";
+            let button = ui.button("Get the current brightness");
+            if button.on_hover_text(tip).clicked() {
+                self.rows.iter().filter(|r| unasked(r)).for_each(Row::ask);
+            }
+            return;
+        }
         if known == 0 {
             let waiting = |r: &Row| r.shared.lock().answer == Answer::Waiting;
             let text = match self.rows.iter().any(waiting) {
@@ -192,6 +227,11 @@ impl Brightness {
                         if level(ui, ("brightness", i), &name, &mut r.level) {
                             r.send();
                             changed = true;
+                        }
+                    }
+                    Answer::Unasked => {
+                        if ui.button("Get the current one").clicked() {
+                            r.ask();
                         }
                     }
                     Answer::Waiting => note(ui, "Asking..."),
@@ -244,7 +284,8 @@ impl Brightness {
     }
 
     /// Lets the last changes reach the monitors, but doesn't wait for a stuck one.
-    pub fn finish(&mut self) {
+    /// Returns what is new, to be remembered.
+    pub fn finish(&mut self) -> Levels {
         for r in &self.rows {
             r.shared.lock().quit = true;
             r.shared.changed.notify_one();
@@ -254,6 +295,8 @@ impl Brightness {
         while self.rows.iter().any(busy) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
         }
+        let news = |r: &Row| Some((r.id.clone(), r.shared.lock().news?));
+        self.rows.iter().filter_map(news).collect()
     }
 }
 
@@ -349,10 +392,12 @@ mod tests {
 
     fn answered(name: &str, now: u32, max: u32) -> Row {
         Row {
+            id: name.into(),
             name: name.into(),
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
                     answer: Answer::Has(Control { now, max }),
+                    news: None,
                     wish: None,
                     failed: false,
                     quit: false,
@@ -454,6 +499,53 @@ mod tests {
         assert!((b.all - average(&b.levels())).abs() < 1e-9);
     }
 
+    fn nowhere(id: &str) -> Monitor {
+        Monitor {
+            id: id.into(),
+            name: id.into(),
+            model: String::new(),
+            device: String::new(),
+            adapter: (0, 0),
+            source: 0,
+            hdr: false,
+            origin: (0, 0),
+            reported: None,
+            specs: Default::default(),
+        }
+    }
+
+    /// Opening, looking and closing must leave the monitors alone.
+    #[test]
+    fn only_looking_asks_and_sends_nothing() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let away = egui::pos2(1.0, 190.0);
+        let known = Levels::from([("a".to_owned(), Control { now: 66, max: 100 })]);
+        let mut b = Brightness::new(&ctx, vec![nowhere("a"), nowhere("new")], &known);
+        b.unfolded = true;
+        for _ in 0..5 {
+            drive(&ctx, &mut b, &[(away, None)]);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let state = |i: usize| b.rows[i].shared.lock();
+        assert_eq!(b.levels(), [66.0], "the remembered level is shown");
+        assert_eq!(state(1).answer, Answer::Unasked);
+        // A thread that had talked to these monitors would have failed, or have news.
+        for i in 0..2 {
+            assert!(state(i).wish.is_none() && !state(i).failed && state(i).news.is_none());
+        }
+        assert!(b.finish().is_empty());
+
+        // The same thread does notice when it is asked for something.
+        let mut b = Brightness::new(&ctx, vec![nowhere("new")], &Levels::new());
+        b.rows[0].ask();
+        while b.rows[0].shared.lock().answer == Answer::Waiting {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(b.rows[0].shared.lock().answer, Answer::Silent);
+        b.finish();
+    }
+
     /// Dims each real monitor a little as the panel closes, and puts it back.
     #[test]
     #[ignore]
@@ -463,15 +555,13 @@ mod tests {
             let Some(c) = monitors::read_backlight(&m) else {
                 continue;
             };
-            let mut b = Brightness::new(&ctx, vec![m.clone()]);
-            while b.levels().is_empty() {
-                std::thread::sleep(PACE);
-                b.listen();
-            }
+            let mut b = Brightness::new(&ctx, vec![m.clone()], &Levels::from([(m.id.clone(), c)]));
+            b.listen();
             b.rows[0].level -= 5.0;
             b.rows[0].send();
             let t = Instant::now();
-            b.finish();
+            let news = b.finish();
+            assert_eq!(news[&m.id].now, c.now - 5);
             let took = t.elapsed().as_millis();
             std::thread::sleep(Duration::from_millis(200));
             let after = monitors::read_backlight(&m).map(|c| c.now);

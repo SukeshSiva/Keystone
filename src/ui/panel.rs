@@ -1,7 +1,7 @@
 //! The two flyouts of the tray icon: sticky notes and brightness on a left click,
 //! controls on a right click. They share one size and place.
 
-use crate::color::monitors;
+use crate::color::{levels, monitors};
 use crate::config::{unix_now, AppConfig};
 use crate::core::keep_awake::KeepAwakeMode;
 use crate::core::{display, launcher};
@@ -80,7 +80,7 @@ impl Panel {
         let (cfg, _) = AppConfig::load();
         let brightness = (!controls).then(|| {
             let list = monitors::connected(|id, own| cfg.get_display_label(id, own));
-            Brightness::new(ctx, list)
+            Brightness::new(ctx, list, &levels::load())
         });
         let mut panel = Self {
             controls,
@@ -576,7 +576,10 @@ impl eframe::App for Panel {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Some(b) = &mut self.brightness {
-            b.finish();
+            let news = b.finish();
+            if !news.is_empty() {
+                levels::remember(news);
+            }
         }
         self.stop_reading();
         if !self.closing {

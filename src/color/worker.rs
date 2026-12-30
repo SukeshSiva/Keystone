@@ -4,6 +4,7 @@
 
 use super::engine::Settings;
 use super::icc::Tuning;
+use super::levels::{self, Levels};
 use super::monitors::{self, Control, Monitor};
 use super::store::{self, is_kept, is_ours};
 use super::{icc, monitors::PICTURE_MODE};
@@ -304,6 +305,7 @@ fn run_controls(inbox: &(Mutex<Inbox>, Condvar), send: &dyn Fn(Event)) {
                 };
                 known.asked += 1;
                 known.take(&list);
+                remember(id, &list);
                 if !list.is_empty() || first {
                     send(Event::Controls(id.clone(), list));
                 }
@@ -318,6 +320,7 @@ fn run_controls(inbox: &(Mutex<Inbox>, Condvar), send: &dyn Fn(Event)) {
                     mine.any(|n| n.controls.get(&code).is_some_and(|v| *v != value))
                 };
                 let now = monitors::write_control(&w.monitor, code, value, newer);
+                remember(id, &now.map(|n| (code, n)).into_iter().collect::<Vec<_>>());
                 if code != PICTURE_MODE {
                     send(Event::Set(id.clone(), code, value, now));
                 }
@@ -327,6 +330,13 @@ fn run_controls(inbox: &(Mutex<Inbox>, Condvar), send: &dyn Fn(Event)) {
         if stop {
             return;
         }
+    }
+}
+
+/// Tells the brightness sliders next to the notes, which don't ask the monitor.
+fn remember(id: &str, list: &[(u8, Control)]) {
+    if let Some((_, c)) = list.iter().find(|(code, _)| *code == monitors::BACKLIGHT) {
+        levels::remember(Levels::from([(id.to_owned(), *c)]));
     }
 }
 

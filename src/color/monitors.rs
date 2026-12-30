@@ -405,7 +405,7 @@ pub fn is_valid_profile(icc: &[u8]) -> bool {
 // ---- the monitor's own controls ----
 
 /// A control's value and its highest value.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Control {
     pub now: u32,
     pub max: u32,
