@@ -409,9 +409,22 @@ impl AppConfig {
         m
     }
 
-    /// What the Hyper Key sends while Shift is held too. See `with_shift`.
-    pub fn hyper_shift_flags(&self) -> u32 {
-        with_shift(self.hyper_modifier_flags())
+    /// How a shortcut with these modifiers is made with the Hyper Key, such as "Hyper" or
+    /// "Hyper + Shift".
+    pub fn hyper_name(&self, mods: u32) -> Option<&'static str> {
+        let hyper = self.hyper_modifier_flags();
+        if !self.hyper_key_enabled || mods.count_ones() < 2 {
+            return None;
+        }
+        let names = [
+            (0, "Hyper"),
+            (0x0004, "Hyper + Shift"),
+            (0x0002, "Hyper + Ctrl"),
+            (0x0001, "Hyper + Alt"),
+            (0x0008, "Hyper + Win"),
+        ];
+        let made = |(held, _): &&(u32, &str)| with_held(hyper, *held) == mods;
+        names.iter().find(made).map(|n| n.1)
     }
 
     pub fn format_hyper_chord(&self) -> String {
@@ -437,13 +450,9 @@ impl AppConfig {
 
     /// A shortcut for display, shortened to "Hyper" where Caps Lock can send it.
     pub fn format_hotkey(&self, mods: u32, vk: u32) -> String {
-        let hyper = vk != 0 && self.hyper_key_enabled && mods.count_ones() > 1;
-        if hyper && mods == self.hyper_modifier_flags() {
-            format!("Hyper + {}", format_vk(vk))
-        } else if hyper && mods == self.hyper_shift_flags() {
-            format!("Hyper + Shift + {}", format_vk(vk))
-        } else {
-            format_hotkey(mods, vk)
+        match self.hyper_name(mods) {
+            Some(name) if vk != 0 => format!("{name} + {}", format_vk(vk)),
+            _ => format_hotkey(mods, vk),
         }
     }
 
@@ -619,12 +628,14 @@ pub fn normalize_exe_name(raw: &str) -> String {
     name.to_lowercase()
 }
 
-/// Shift can't be added to a Hyper Key that already has it, so it is left out instead.
-/// Either way it makes another shortcut.
-pub fn with_shift(hyper: u32) -> u32 {
-    match hyper ^ 0x0004 {
-        0 => hyper,
-        other => other,
+/// What the Hyper Key sends while other modifiers are held too. One that it already has
+/// can't be added, so it is left out instead. Either way it makes another shortcut.
+pub fn with_held(hyper: u32, held: u32) -> u32 {
+    let mods = hyper ^ held;
+    // Shift alone would only type a capital letter.
+    match hyper != 0 && mods & !0x0004 == 0 {
+        true => hyper,
+        false => mods,
     }
 }
 

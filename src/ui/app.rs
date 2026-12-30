@@ -194,13 +194,8 @@ impl KeystoneUi {
             return Some(format!("Already used for {}. Try another.", b.label));
         }
         // The Hyper Key works even where another app has the same keys.
-        let hyper = self.cfg.hyper_key_enabled
-            && [
-                self.cfg.hyper_modifier_flags(),
-                self.cfg.hyper_shift_flags(),
-            ]
-            .contains(&mods);
-        if !hyper && !hotkeys::is_free(mods, vk) {
+        let hyper = mods == self.cfg.hyper_modifier_flags() && self.cfg.hyper_key_enabled;
+        if !hyper && self.cfg.hyper_name(mods).is_none() && !hotkeys::is_free(mods, vk) {
             return Some("Windows or another app already uses that. Try another.".into());
         }
         None
@@ -771,10 +766,7 @@ impl KeystoneUi {
         theme::card_frame().show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
             let mut changed = false;
-            let mut chord = format!("Sends {}", self.cfg.format_hyper_chord());
-            if self.cfg.hyper_shift_flags() != self.cfg.hyper_modifier_flags() {
-                chord += ". Hold Shift too for other shortcuts.";
-            }
+            let chord = format!("Sends {}", self.cfg.format_hyper_chord());
             theme::setting_row(ui, "While held", &chord, |ui| {
                 // Laid out from the right.
                 for (on, label) in [
@@ -795,6 +787,12 @@ impl KeystoneUi {
                     }
                 }
             });
+            theme::setting_row(
+                ui,
+                "More shortcuts",
+                "Hold Shift, Ctrl, Alt or Win with it for another set each",
+                |_| {},
+            );
             theme::setting_row(ui, "When tapped", "", |ui| {
                 let options = [
                     ("CapsLock", "Caps Lock"),

@@ -1,4 +1,4 @@
-use crate::config::{normalize_exe_name, with_shift, AppConfig};
+use crate::config::{normalize_exe_name, with_held, AppConfig};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -34,6 +34,7 @@ const WM_APP_REINSTALL: u32 = 0x8001;
 /// Windows silently drops a hook that answered too late, such as while the PC was very
 /// busy, and never says so. So it is put in place again this often.
 const REFRESH_MS: u32 = 15_000;
+const NO_KEY: u16 = 0xE8;
 const SELF_MARKER: usize = 0x4B45_5953; // "KEYS"
 
 #[derive(Debug, Clone)]
@@ -105,8 +106,8 @@ struct CapsState {
     caps_used_as_hyper: bool,
     caps_down_at: Option<Instant>,
     active_hyper_vks: Vec<u16>,
-    /// The Shift keys held with Caps Lock. Apps don't see them until it is let go.
-    shifts: HashSet<u32>,
+    /// The other modifiers held with Caps Lock. Apps don't see them.
+    held: HashSet<u32>,
     swallowed_keys: HashSet<u32>,
 }
 
@@ -322,7 +323,7 @@ fn reset_key_state(state: &HookState) {
         cs.caps_held = false;
         cs.caps_used_as_hyper = false;
         cs.caps_down_at = None;
-        cs.shifts.clear();
+        cs.held.clear();
         cs.swallowed_keys.clear();
     }
     send_modifiers_up(&held);
@@ -336,6 +337,8 @@ enum Verdict {
     /// Let go of these modifiers, and pass the key on.
     ReleaseAndPass(Vec<u16>),
     ReleaseAndSwallow(Vec<u16>),
+    /// The same for modifiers that the user pressed, which no other key followed yet.
+    Lift(Vec<u16>),
     /// Let go of the first modifiers, hold the others, and press the key in its place.
     Hyper(Vec<u16>, Vec<u16>),
     Tap(String),
@@ -366,6 +369,12 @@ unsafe extern "system" fn hook_callback(n_code: i32, w_param: WPARAM, l_param: L
             return pass();
         }
         Verdict::ReleaseAndSwallow(vks) => send_modifiers_up(&vks),
+        Verdict::Lift(vks) => {
+            // Win alone opens Start, and Alt alone the menu of an app. A key that means
+            // nothing prevents both.
+            send_key(NO_KEY);
+            send_modifiers_up(&vks);
+        }
         Verdict::Hyper(up, down) => {
             let extended = (kb.flags & LLKHF_EXTENDED) != 0;
             send_modifiers_up(&up);
@@ -409,15 +418,16 @@ fn decide(state: &HookState, vk: u32, is_down: bool) -> Verdict {
         cs.caps_used_as_hyper = false;
         cs.hyper_down = false;
         cs.caps_down_at = Some(Instant::now());
-        // A Shift that came first is already down for the apps.
-        let held = [VK_LSHIFT, VK_RSHIFT]
-            .into_iter()
-            .filter(|vk| unsafe { GetAsyncKeyState(*vk as i32) } < 0);
-        let held: Vec<u16> = held.collect();
-        cs.shifts = held.iter().map(|vk| *vk as u32).collect();
+        // Modifiers that came first are already down for the apps. The first 8 are real keys.
+        let held: Vec<u16> = MODIFIERS[..8]
+            .iter()
+            .map(|m| m.0)
+            .filter(|vk| unsafe { GetAsyncKeyState(*vk as i32) } < 0)
+            .collect();
+        cs.held = held.iter().map(|vk| *vk as u32).collect();
         return match held.is_empty() {
             true => Verdict::Swallow,
-            false => Verdict::ReleaseAndSwallow(held),
+            false => Verdict::Lift(held),
         };
     }
     if is_caps {
@@ -425,7 +435,7 @@ fn decide(state: &HookState, vk: u32, is_down: bool) -> Verdict {
             return Verdict::Pass;
         }
         cs.caps_held = false;
-        cs.shifts.clear();
+        cs.held.clear();
         let used = std::mem::take(&mut cs.caps_used_as_hyper);
         if std::mem::take(&mut cs.hyper_down) {
             return Verdict::ReleaseAndSwallow(std::mem::take(&mut cs.active_hyper_vks));
@@ -441,9 +451,8 @@ fn decide(state: &HookState, vk: u32, is_down: bool) -> Verdict {
     if !cs.caps_held {
         return Verdict::Pass;
     }
-    let is_shift = matches!(vk as u16, VK_SHIFT | VK_LSHIFT | VK_RSHIFT);
     if !is_down {
-        return match is_shift && cs.shifts.remove(&vk) {
+        return match cs.held.remove(&vk) {
             true => Verdict::Swallow,
             false => Verdict::Pass,
         };
@@ -455,31 +464,26 @@ fn decide(state: &HookState, vk: u32, is_down: bool) -> Verdict {
         cs.caps_held = false;
         cs.caps_used_as_hyper = false;
         cs.caps_down_at = None;
-        cs.shifts.clear();
+        cs.held.clear();
         return Verdict::Pass;
     }
     if unsafe { should_bypass_foreground(&settings, state.own_pid) } {
         cs.caps_held = false;
         cs.caps_used_as_hyper = false;
-        cs.shifts.clear();
+        cs.held.clear();
         cs.swallowed_keys.clear();
         return match std::mem::take(&mut cs.hyper_down) {
             true => Verdict::ReleaseAndPass(std::mem::take(&mut cs.active_hyper_vks)),
             false => Verdict::Pass,
         };
     }
-    if is_shift {
-        cs.shifts.insert(vk);
+    if modifier_flag(vk).is_some() {
+        cs.held.insert(vk);
         cs.caps_used_as_hyper = true;
         return Verdict::Swallow;
     }
-    if is_modifier_vk(vk) {
-        return Verdict::Pass;
-    }
-    let mut mods = settings.modifier_flags();
-    if !cs.shifts.is_empty() {
-        mods = with_shift(mods);
-    }
+    let held = cs.held.iter().filter_map(|vk| modifier_flag(*vk));
+    let mods = with_held(settings.modifier_flags(), held.fold(0, |all, m| all | m));
     if mods != 0 {
         let direct = state.direct_cb.read().ok().and_then(|g| g.clone());
         if direct.is_some_and(|cb| cb(mods, vk)) {
@@ -492,7 +496,7 @@ fn decide(state: &HookState, vk: u32, is_down: bool) -> Verdict {
     if cs.hyper_down && cs.active_hyper_vks == vks {
         return Verdict::Pass;
     }
-    // Shift can come and go while Caps Lock stays down.
+    // The others can come and go while Caps Lock stays down.
     let old = std::mem::replace(&mut cs.active_hyper_vks, vks.clone());
     cs.caps_used_as_hyper = true;
     cs.hyper_down = true;
@@ -500,21 +504,27 @@ fn decide(state: &HookState, vk: u32, is_down: bool) -> Verdict {
     Verdict::Hyper(only(&old, &vks), only(&vks, &old))
 }
 
-fn is_modifier_vk(vk: u32) -> bool {
-    matches!(
-        vk as u16,
-        VK_SHIFT
-            | VK_LSHIFT
-            | VK_RSHIFT
-            | VK_CONTROL
-            | VK_LCONTROL
-            | VK_RCONTROL
-            | VK_MENU
-            | VK_LMENU
-            | VK_RMENU
-            | VK_LWIN
-            | VK_RWIN
-    )
+const MODIFIERS: [(u16, u32); 11] = [
+    (VK_LSHIFT, 0x0004),
+    (VK_RSHIFT, 0x0004),
+    (VK_LCONTROL, 0x0002),
+    (VK_RCONTROL, 0x0002),
+    (VK_LMENU, 0x0001),
+    (VK_RMENU, 0x0001),
+    (VK_LWIN, 0x0008),
+    (VK_RWIN, 0x0008),
+    (VK_SHIFT, 0x0004),
+    (VK_CONTROL, 0x0002),
+    (VK_MENU, 0x0001),
+];
+
+fn modifier_flag(vk: u32) -> Option<u32> {
+    let found = MODIFIERS.iter().find(|m| m.0 as u32 == vk);
+    found.map(|m| m.1)
+}
+
+fn is_extended(vk: u16) -> bool {
+    matches!(vk, VK_LWIN | VK_RWIN | VK_RCONTROL | VK_RMENU)
 }
 
 fn build_hyper_vks(mods: u32) -> Vec<u16> {
@@ -641,7 +651,7 @@ fn make_key_input(vk: u16, scan: u16, key_up: bool, extended: bool) -> INPUT {
 fn send_hyper_down_with_key(vks: &[u16], chord_vk: u16, chord_scan: u16, chord_ext: bool) {
     let mut inputs = Vec::with_capacity(vks.len() + 1);
     for &vk in vks {
-        inputs.push(make_key_input(vk, 0, false, vk == VK_LWIN));
+        inputs.push(make_key_input(vk, 0, false, is_extended(vk)));
     }
     inputs.push(make_key_input(chord_vk, chord_scan, false, chord_ext));
     unsafe {
@@ -659,7 +669,7 @@ fn send_modifiers_up(vks: &[u16]) {
     }
     let mut inputs = Vec::with_capacity(vks.len());
     for &vk in vks.iter().rev() {
-        inputs.push(make_key_input(vk, 0, true, vk == VK_LWIN));
+        inputs.push(make_key_input(vk, 0, true, is_extended(vk)));
     }
     unsafe {
         SendInput(
@@ -676,6 +686,10 @@ fn send_tap_action(action: &str) {
         "escape" => VK_ESCAPE,
         _ => VK_CAPITAL,
     };
+    send_key(vk);
+}
+
+fn send_key(vk: u16) {
     let inputs = [
         make_key_input(vk, 0, false, false),
         make_key_input(vk, 0, true, false),
@@ -696,7 +710,7 @@ mod tests {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F24;
 
     fn press(vk: u16, up: bool) {
-        let mut input = make_key_input(vk, 0, up, false);
+        let mut input = make_key_input(vk, 0, up, is_extended(vk));
         // Like a real key, so the hook doesn't take it for its own.
         input.Anonymous.ki.dwExtraInfo = 0;
         unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) };
@@ -768,14 +782,20 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.format_hotkey(0b1111, 0x4B), "Hyper + K");
         assert_eq!(cfg.format_hotkey(0b1011, 0x4B), "Hyper + Shift + K");
-        assert_eq!(with_shift(0b0011), 0b0111);
-        assert_eq!(with_shift(0b0100), 0b0100);
+        assert_eq!(cfg.format_hotkey(0b1101, 0x4B), "Hyper + Ctrl + K");
+        assert_eq!(cfg.format_hotkey(0b1110, 0x4B), "Hyper + Alt + K");
+        assert_eq!(cfg.format_hotkey(0b0111, 0x4B), "Hyper + Win + K");
+        assert_eq!(cfg.format_hotkey(0b0011, 0x4B), "Ctrl + Alt + K");
+        assert_eq!(with_held(0b0011, 0b0100), 0b0111);
+        assert_eq!(with_held(0b0100, 0b0100), 0b0100);
+        assert_eq!(with_held(0b1111, 0b1011), 0b1111);
+        assert_eq!(with_held(0, 0b0010), 0b0010);
     }
 
     /// Presses real keys, in every order.
     #[test]
     #[ignore]
-    fn zz_shift_with_real_keys() {
+    fn zz_layers_with_real_keys() {
         let mut engine = HyperKeyEngine::new(&AppConfig::default());
         engine.start();
         let held = || {
@@ -783,8 +803,29 @@ mod tests {
                 .map(|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0)
         };
         let mut seen = Vec::new();
-        for order in [[VK_CAPITAL, VK_LSHIFT], [VK_LSHIFT, VK_CAPITAL]] {
-            for up in [order, [order[1], order[0]]] {
+        let mut expected = Vec::new();
+        let front = unsafe { GetForegroundWindow() };
+        let keys = [
+            (VK_LCONTROL, 0),
+            (VK_RCONTROL, 0),
+            (VK_LMENU, 1),
+            (VK_RMENU, 1),
+            (VK_LSHIFT, 2),
+            (VK_RSHIFT, 2),
+            (VK_LWIN, 3),
+            (VK_RWIN, 3),
+        ];
+        for (key, place) in keys {
+            let order = [VK_CAPITAL, key];
+            let back = [key, VK_CAPITAL];
+            for (order, up) in [(order, order), (order, back), (back, order), (back, back)] {
+                let mut left = [true; 4];
+                left[place] = false;
+                expected.extend([left, [false; 4]]);
+                // Another Keystone may have put its hook first meanwhile.
+                let tid = engine.thread_id.load(Ordering::SeqCst);
+                unsafe { PostThreadMessageW(tid, WM_TIMER, 0, 0) };
+                thread::sleep(Duration::from_millis(10));
                 order.iter().for_each(|vk| press(*vk, false));
                 press(VK_F24, false);
                 seen.push(held());
@@ -795,7 +836,10 @@ mod tests {
         }
         let plain = hyper_works();
         engine.stop();
-        assert_eq!(seen, [[true, true, false, true], [false; 4]].repeat(4));
+        assert_eq!(seen, expected);
+        thread::sleep(Duration::from_millis(400));
+        let now = unsafe { GetForegroundWindow() };
+        assert_eq!(front, now, "Start or a menu opened");
         assert!(plain, "Hyper without Shift");
         assert_eq!(held(), [false; 4]);
     }
