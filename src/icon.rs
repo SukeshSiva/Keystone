@@ -83,12 +83,10 @@ pub fn render(size: u32, style: Style) -> Vec<u8> {
     out
 }
 
-/// The mark, a bit smaller, with a glow around it that is split between one to three colors.
+/// The mark, smaller, with a glow around it that is split between one to three colors.
 #[allow(dead_code)]
 pub fn render_glow(size: u32, light: bool, paused: bool, colors: &[[u8; 3]]) -> Vec<u8> {
-    const SCALE: f32 = 0.68;
-    // How far the glow reaches from the mark.
-    const REACH: f32 = 0.23;
+    const SCALE: f32 = 0.56;
     let s = size as f32;
     let part = |dx: f32, dy: f32| {
         let turn = std::f32::consts::TAU;
@@ -115,10 +113,13 @@ pub fn render_glow(size: u32, light: bool, paused: bool, colors: &[[u8; 3]]) -> 
             };
             let (c, a) = match mark {
                 true => ([if light { 255 } else { 28 }; 3], 1.0),
-                // Strong at the mark, and softer further out.
+                // Full at the mark, and gone right at the edge of the icon, which is as
+                // large as Windows lets it be.
                 false => {
-                    let near = (1.0 - d.max(0.0) / REACH).clamp(0.0, 1.0);
-                    (part(x, y), near * (2.0 - near))
+                    let far = (x.abs().powi(3) + y.abs().powi(3)).cbrt();
+                    let (d, left) = (d.max(0.0), (0.5 - far).max(0.0));
+                    let near = (1.25 * left / (d + left + 0.001)).min(1.0);
+                    (part(x, y), near * near * (3.0 - 2.0 * near))
                 }
             };
             for (sum, c) in color.iter_mut().zip(c) {
