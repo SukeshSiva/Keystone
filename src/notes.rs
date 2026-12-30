@@ -998,6 +998,10 @@ unsafe extern "system" fn edit_proc(
     if msg == WM_PASTE || (msg == WM_KEYDOWN && wp == 0x2D && GetKeyState(0x10) < 0) {
         return note_edit::paste(hwnd);
     }
+    // The text box takes Enter when the key goes down, not as a character.
+    if msg == WM_KEYDOWN && wp == 13 && continue_list(hwnd) {
+        return 0;
+    }
     if msg == WM_LBUTTONDOWN && click_text(hwnd, lp, ctrl) {
         return 0;
     }
@@ -1005,7 +1009,6 @@ unsafe extern "system" fn edit_proc(
         match wp {
             // The characters of the shortcuts above.
             0..=0x1F | 0x7F if ctrl => return 0,
-            13 if continue_list(hwnd) => return 0,
             _ => {}
         }
     }
@@ -1240,6 +1243,119 @@ mod tests {
             assert!(click(6));
             assert_eq!(note_edit::text(edit), "one\n- [ ] two\n[x] no");
             note_edit::forget(edit);
+            DestroyWindow(parent);
+        }
+    }
+
+    /// Types into a real note with real keys. APPDATA has to be a folder made for this:
+    /// `APPDATA=dir KEYSTONE_SANDBOX=dir cargo test zz_a_real_note -- --ignored`
+    #[test]
+    #[ignore]
+    fn zz_a_real_note() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+        let sandbox = std::env::var("KEYSTONE_SANDBOX").unwrap();
+        assert_eq!(std::env::var("APPDATA").unwrap(), sandbox);
+        assert!(path().starts_with(&sandbox));
+        fn pump(ms: u64) {
+            let start = std::time::Instant::now();
+            while start.elapsed().as_millis() < ms as u128 {
+                unsafe {
+                    let mut msg: MSG = std::mem::zeroed();
+                    while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        unsafe {
+            windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
+                windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            );
+            init();
+            create();
+            pump(300);
+            let (id, edit) = with(|s| {
+                let (id, w) = s.wins.iter().max_by_key(|w| w.0).unwrap();
+                (*id, w.edit as HWND)
+            });
+            let send = |vk: u16, unicode: u16, up: bool| {
+                assert_eq!(GetFocus(), edit, "the note lost the focus");
+                let mut i: INPUT = std::mem::zeroed();
+                i.r#type = INPUT_KEYBOARD;
+                i.Anonymous.ki.wVk = vk;
+                i.Anonymous.ki.wScan = unicode;
+                let kind = if unicode != 0 { KEYEVENTF_UNICODE } else { 0 };
+                i.Anonymous.ki.dwFlags = kind | if up { KEYEVENTF_KEYUP } else { 0 };
+                SendInput(1, &i, std::mem::size_of::<INPUT>() as i32);
+                pump(12);
+            };
+            let text = |t: &str| {
+                for c in t.encode_utf16() {
+                    let (vk, c) = if c == 10 { (VK_RETURN, 0) } else { (0, c) };
+                    send(vk, c, false);
+                    send(vk, c, true);
+                }
+            };
+            let ctrl = |key: u16| {
+                send(VK_CONTROL, 0, false);
+                send(key, 0, false);
+                send(key, 0, true);
+                send(VK_CONTROL, 0, true);
+            };
+            text("# Plan\nSome ");
+            ctrl(VK_B);
+            text("bold");
+            assert_eq!(note_edit::text(edit), "# Plan\nSome **bold**");
+            send(VK_END, 0, false);
+            send(VK_END, 0, true);
+            text(" and ");
+            ctrl(VK_I);
+            text("italic");
+            send(VK_END, 0, false);
+            send(VK_END, 0, true);
+            text("\n- [ ] Milk\nBread\n\nEnd {\\rtf1 x}");
+            let typed =
+                "# Plan\nSome **bold** and *italic*\n- [ ] Milk\n- [ ] Bread\nEnd {\\rtf1 x}";
+            assert_eq!(note_edit::text(edit), typed);
+            text("Z");
+            ctrl(VK_Z);
+            assert!(note_edit::text(edit).starts_with("# Plan\nSome **bold** and *italic*"));
+            println!("after undo: {:?}", note_edit::text(edit));
+            SetWindowPos(GetParent(edit), HWND_TOPMOST, 900, 500, 0, 0, SWP_NOSIZE);
+            pump(1500);
+            flush();
+            let saved = read().unwrap();
+            let saved = &saved.iter().find(|n| n.id == id).unwrap().text;
+            assert_eq!(*saved, note_edit::text(edit));
+            pump(3000);
+        }
+    }
+
+    #[test]
+    fn enter_goes_on_with_a_list() {
+        unsafe {
+            let _one = note_edit::tests::ONE_AT_A_TIME.lock();
+            let (parent, edit) = note_edit::tests::window(false);
+            SetWindowSubclass(edit, Some(edit_proc), 1, 0);
+            // As Windows sends it for one press.
+            let enter = || {
+                SendMessageW(edit, WM_KEYDOWN, 13, 0);
+                SendMessageW(edit, WM_CHAR, 13, 0);
+            };
+            for (text, once, twice) in [
+                ("- [x] a", "- [x] a\n- [ ] ", "- [x] a\n"),
+                ("1. a", "1. a\n2. ", "1. a\n"),
+                ("a", "a\n", "a\n\n"),
+            ] {
+                note_edit::set_text(edit, text);
+                SendMessageW(edit, EM_SETSEL, text.len(), text.len() as isize);
+                enter();
+                assert_eq!(note_edit::text(edit), once);
+                enter();
+                assert_eq!(note_edit::text(edit), twice);
+            }
             DestroyWindow(parent);
         }
     }
