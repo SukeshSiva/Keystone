@@ -8,6 +8,8 @@
 use crate::config::AppConfig;
 use crate::glass;
 use crate::ipc::{force_foreground, wide};
+use crate::markdown;
+use crate::note_edit;
 use crate::note_files;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -18,19 +20,19 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW,
     GetStockObject, InvalidateRect, MonitorFromPoint, MonitorFromRect, ScreenToClient,
-    SelectObject, SetBkColor, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BLACK_BRUSH, DT_CENTER,
-    DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONULL,
+    SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BLACK_BRUSH, DT_CENTER,
+    DT_SINGLELINE, DT_VCENTER, HBRUSH, HFONT, MONITORINFO, MONITOR_DEFAULTTONULL,
     MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    InitCommonControls, SetWindowTheme, EM_GETSEL, EM_REPLACESEL, EM_SCROLLCARET, EM_SETSEL,
-    TTF_SUBCLASS, TTM_ADDTOOLW, TTM_NEWTOOLRECTW, TTM_SETTIPBKCOLOR, TTM_SETTIPTEXTCOLOR,
-    TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+    InitCommonControls, SetWindowTheme, EM_GETSEL, EM_SCROLLCARET, EM_SETSEL, NMHDR, TTF_SUBCLASS,
+    TTM_ADDTOOLW, TTM_NEWTOOLRECTW, TTM_SETTIPBKCOLOR, TTM_SETTIPTEXTCOLOR, TTS_ALWAYSTIP,
+    TTS_NOPREFIX, TTTOOLINFOW,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU};
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -89,7 +91,6 @@ pub fn read() -> Option<Vec<Note>> {
 struct Win {
     hwnd: usize,
     edit: usize,
-    font: usize,
     icons: usize,
     tips: usize,
 }
@@ -229,7 +230,7 @@ fn sync(id: u32) {
     match synced {
         Some((Ok(true), text, Some(edit))) => unsafe {
             // Edited elsewhere while it is on the desktop.
-            SetWindowTextW(edit as HWND, wide(&text.replace('\n', "\r\n")).as_ptr());
+            note_edit::set_text(edit as HWND, &text);
         },
         Some((Err(e), ..)) => AppConfig::log(&format!("Saving a note file failed: {e}")),
         _ => {}
@@ -331,7 +332,7 @@ fn set_color(id: u32, color: usize) {
     if let Some((hwnd, edit)) = with(|s| s.wins.get(&id).map(|w| (w.hwnd, w.edit))) {
         unsafe {
             glass::frost(hwnd as HWND, palette(color).0, TINT);
-            InvalidateRect(edit as HWND, std::ptr::null(), 1);
+            note_edit::set_look(edit as HWND, look(id, hwnd as HWND));
             InvalidateRect(hwnd as HWND, std::ptr::null(), 1);
         }
     }
@@ -340,9 +341,8 @@ fn set_color(id: u32, color: usize) {
 
 /// Takes over text typed in the panel. Its file follows when the panel closes.
 pub fn set_text(id: u32, text: String) -> bool {
-    let shown = text.replace('\n', "\r\n");
     let found = with_note(id, |n| {
-        n.text = text;
+        n.text.clone_from(&text);
         n.updated = now();
     });
     if found.is_none() {
@@ -350,7 +350,7 @@ pub fn set_text(id: u32, text: String) -> bool {
     }
     mark_dirty();
     if let Some(edit) = with(|s| s.wins.get(&id).map(|w| w.edit)) {
-        unsafe { SetWindowTextW(edit as HWND, wide(&shown).as_ptr()) };
+        unsafe { note_edit::set_text(edit as HWND, &text) };
     }
     flush();
     true
@@ -509,31 +509,12 @@ fn show(id: u32, activate: bool) {
         }
         glass::frost(hwnd, palette(note.color).0, TINT);
 
-        let edit_class = wide("EDIT");
-        let text = wide(&note.text.replace('\n', "\r\n"));
-        let edit = CreateWindowExW(
-            0,
-            edit_class.as_ptr(),
-            text.as_ptr(),
-            WS_CHILD
-                | WS_VISIBLE
-                | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL) as u32,
-            0,
-            0,
-            0,
-            0,
-            hwnd,
-            std::ptr::null_mut(),
-            GetModuleHandleW(std::ptr::null()),
-            std::ptr::null(),
-        );
+        let edit = note_edit::create(hwnd);
         SetWindowSubclass(edit, Some(edit_proc), 1, 0);
-        SendMessageW(edit, windows_sys::Win32::UI::Controls::EM_LIMITTEXT, 0, 0);
 
         let win = Win {
             hwnd: hwnd as usize,
             edit: edit as usize,
-            font: 0,
             icons: 0,
             tips: create_tips(hwnd) as usize,
         };
@@ -547,7 +528,8 @@ fn show(id: u32, activate: bool) {
         });
         apply_fonts(id, hwnd);
         layout(id, hwnd);
-        let end = GetWindowTextLengthW(edit) as usize;
+        note_edit::set_text(edit, &note.text);
+        let end = note_edit::units(edit).len();
         SendMessageW(edit, EM_SETSEL, end, end as isize);
         ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
         if activate {
@@ -581,21 +563,25 @@ unsafe fn make_font(face: &str, px: i32) -> HFONT {
 }
 
 unsafe fn apply_fonts(id: u32, hwnd: HWND) {
-    let zoom = with_note(id, |n| n.zoom).unwrap_or(0);
-    let font = make_font("Segoe UI", dp(hwnd, TEXT + zoom));
     let icons = make_font("Segoe Fluent Icons", dp(hwnd, 13));
     let old = with(|s| {
-        s.wins.get_mut(&id).map(|w| {
-            let old = (w.font, w.icons, w.edit);
-            w.font = font as usize;
-            w.icons = icons as usize;
-            old
-        })
+        let w = s.wins.get_mut(&id)?;
+        Some((std::mem::replace(&mut w.icons, icons as usize), w.edit))
     });
-    if let Some((old_font, old_icons, edit)) = old {
-        SendMessageW(edit as HWND, WM_SETFONT, font as usize, 1);
-        DeleteObject(old_font as _);
-        DeleteObject(old_icons as _);
+    if let Some((old, edit)) = old {
+        DeleteObject(old as _);
+        note_edit::set_look(edit as HWND, look(id, hwnd));
+    }
+}
+
+/// The size and the colors of a note's text.
+fn look(id: u32, hwnd: HWND) -> note_edit::Look {
+    let (zoom, color) = with_note(id, |n| (n.zoom, n.color)).unwrap_or_default();
+    let (_, text, dim) = palette(color);
+    note_edit::Look {
+        size: dp(hwnd, TEXT + zoom),
+        text,
+        dim,
     }
 }
 
@@ -894,19 +880,18 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             return 0;
         }
-        WM_CTLCOLOREDIT => {
-            if let Some(color) = with_note(id, |n| n.color) {
-                SetTextColor(wp as HDC, rgb(palette(color).1));
-                SetBkColor(wp as HDC, 0);
-                return GetStockObject(BLACK_BRUSH) as LRESULT;
-            }
+        // The marks of the Markdown show in the line with the caret.
+        WM_COMMAND if matches!((wp >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) => {
+            note_edit::restyle(lp as HWND);
+            return 0;
+        }
+        WM_NOTIFY if (*(lp as *const NMHDR)).code == note_edit::EN_SELCHANGE => {
+            note_edit::restyle((*(lp as *const NMHDR)).hwndFrom);
+            return 0;
         }
         WM_COMMAND if (wp >> 16) as u32 == EN_CHANGE => {
             let edit = lp as HWND;
-            let len = GetWindowTextLengthW(edit);
-            let mut buf = vec![0u16; len as usize + 1];
-            let got = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
-            let text = String::from_utf16_lossy(&buf[..got.max(0) as usize]).replace("\r\n", "\n");
+            let text = note_edit::text(edit);
             // Also sent for text set by the window itself, which is no change.
             let changed = with_note(id, |n| {
                 let changed = n.text != text;
@@ -916,6 +901,7 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
                 changed
             });
+            note_edit::restyle(edit);
             if changed == Some(true) {
                 mark_dirty();
                 SetTimer(hwnd, TIMER_SAVE, 400, None);
@@ -938,7 +924,6 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_ACTIVATE if wp & 0xFFFF == 0 => sync(id), // Clicked away.
         WM_NCDESTROY => {
             if let Some(w) = with(|s| s.wins.remove(&id)) {
-                DeleteObject(w.font as _);
                 DeleteObject(w.icons as _);
             }
         }
@@ -960,6 +945,9 @@ unsafe extern "system" fn edit_proc(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        note_edit::forget(hwnd);
+    }
     let parent = GetParent(hwnd);
     let ctrl = GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(VK_MENU as i32) >= 0;
     if msg == WM_KEYDOWN && ctrl {
@@ -981,26 +969,42 @@ unsafe extern "system" fn edit_proc(
                 edit_lines(hwnd, toggle_task);
                 return 0;
             }
+            0x42 => return surround(hwnd, "**"),
+            0x49 => return surround(hwnd, "*"),
+            0x56 => return note_edit::paste(hwnd),
+            // Ctrl+Backspace
+            0x08 => {
+                delete_word(hwnd);
+                return 0;
+            }
             // = and - on the main keys and the number pad, and 0.
             0xBB | 0x6B => return zoom(parent, Some(1)),
             0xBD | 0x6D => return zoom(parent, Some(-1)),
             0x30 | 0x60 => return zoom(parent, None),
-            _ => {}
+            // Copy, cut, undo, redo, and moving the caret. The others would format the
+            // text in ways that a Markdown file can't keep.
+            0x43 | 0x58 | 0x59 | 0x5A | 0x10..=0x12 | 0x21..=0x28 | 0x2D | 0x2E => {}
+            _ => return 0,
         }
     }
     if msg == WM_MOUSEWHEEL && ctrl {
         let up = (wp >> 16) as i16 > 0;
         return zoom(parent, Some(if up { 1 } else { -1 }));
     }
+    if msg == WM_MOUSEWHEEL {
+        note_edit::wheel(hwnd, (wp >> 16) as i16 as i32);
+        return 0;
+    }
+    if msg == WM_PASTE || (msg == WM_KEYDOWN && wp == 0x2D && GetKeyState(0x10) < 0) {
+        return note_edit::paste(hwnd);
+    }
+    if msg == WM_LBUTTONDOWN && click_text(hwnd, lp, ctrl) {
+        return 0;
+    }
     if msg == WM_CHAR {
         match wp {
-            // The characters of the shortcuts above, which would beep.
-            1 | 12 | 14 | 23 => return 0,
-            // Ctrl+Backspace, which the edit control types as a box.
-            0x7F => {
-                delete_word(hwnd);
-                return 0;
-            }
+            // The characters of the shortcuts above.
+            0..=0x1F | 0x7F if ctrl => return 0,
             13 if continue_list(hwnd) => return 0,
             _ => {}
         }
@@ -1020,13 +1024,6 @@ unsafe fn zoom(hwnd: HWND, step: Option<i32>) -> LRESULT {
     0
 }
 
-unsafe fn edit_text(edit: HWND) -> Vec<u16> {
-    let mut buf = vec![0u16; GetWindowTextLengthW(edit) as usize + 1];
-    let got = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
-    buf.truncate(got.max(0) as usize);
-    buf
-}
-
 unsafe fn selection(edit: HWND) -> (usize, usize) {
     let (mut from, mut to) = (0u32, 0u32);
     let (a, b) = (&mut from as *mut u32, &mut to as *mut u32);
@@ -1036,26 +1033,96 @@ unsafe fn selection(edit: HWND) -> (usize, usize) {
 
 /// Replaces a part of the text so that Ctrl+Z can undo it.
 unsafe fn replace(edit: HWND, from: usize, to: usize, text: &str) {
-    SendMessageW(edit, EM_SETSEL, from, to as isize);
-    SendMessageW(edit, EM_REPLACESEL, 1, wide(text).as_ptr() as LPARAM);
+    let end = from + note_edit::replace(edit, from, to, text);
+    SendMessageW(edit, EM_SETSEL, end, end as isize);
     SendMessageW(edit, EM_SCROLLCARET, 0, 0);
 }
 
 /// The start and end of the lines that a selection touches.
 fn line_bounds(text: &[u16], from: usize, to: usize) -> (usize, usize) {
-    let newline = |c: &u16| *c == 10;
+    let newline = |c: &u16| *c == 13;
     let start = text[..from].iter().rposition(newline).map_or(0, |i| i + 1);
     let end = text[to..].iter().position(|c| *c == 13);
     (start, end.map_or(text.len(), |i| to + i))
 }
 
 unsafe fn edit_lines(edit: HWND, change: impl Fn(&str) -> String) {
-    let text = edit_text(edit);
+    let text = note_edit::units(edit);
     let (from, to) = selection(edit);
     let (start, end) = line_bounds(&text, from, to);
     let old = String::from_utf16_lossy(&text[start..end]);
-    let new: Vec<String> = old.split("\r\n").map(change).collect();
-    replace(edit, start, end, &new.join("\r\n"));
+    let new: Vec<String> = old.split('\r').map(change).collect();
+    replace(edit, start, end, &new.join("\r"));
+}
+
+/// Puts marks around the selection, or takes them away. Without a selection the caret
+/// goes between them.
+unsafe fn surround(edit: HWND, mark: &str) -> LRESULT {
+    let text = note_edit::units(edit);
+    let (from, to) = selection(edit);
+    let (start, end, new, caret) = surrounded(&text, from, to, mark);
+    note_edit::replace(edit, start, end, &new);
+    SendMessageW(edit, EM_SETSEL, caret.0, caret.1 as isize);
+    0
+}
+
+/// What to replace, with what, and the selection after it.
+fn surrounded(
+    text: &[u16],
+    from: usize,
+    to: usize,
+    mark: &str,
+) -> (usize, usize, String, (usize, usize)) {
+    let len = mark.len();
+    let star = mark.as_bytes()[0] as u16;
+    let stars = |side: &mut dyn Iterator<Item = &u16>| side.take_while(|c| **c == star).count();
+    let around = stars(&mut text[..from].iter().rev()).min(stars(&mut text[to..].iter()));
+    // Three are bold and italic, so either can go.
+    let marked = around == len || around >= 3;
+    let inside = String::from_utf16_lossy(&text[from..to]);
+    if marked {
+        let caret = (from - len, to - len);
+        (from - len, to + len, inside, caret)
+    } else {
+        let caret = (from + len, to + len);
+        (from, to, format!("{mark}{inside}{mark}"), caret)
+    }
+}
+
+/// Ticks a task whose box was clicked, or opens a web address with Ctrl.
+unsafe fn click_text(edit: HWND, lp: LPARAM, ctrl: bool) -> bool {
+    let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
+    let Some(at) = note_edit::unit_at(edit, x, y) else {
+        return false;
+    };
+    let text = note_edit::units(edit);
+    let (start, end) = line_bounds(&text, at, at);
+    let line = String::from_utf16_lossy(&text[start..end]);
+    let before = String::from_utf16_lossy(&text[start..at]).len();
+    if ctrl {
+        let Some(url) = markdown::web_link(&line, before) else {
+            return false;
+        };
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            wide("open").as_ptr(),
+            wide(&url).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+        return true;
+    }
+    let Some(task) = markdown::task_box(&line).filter(|b| b.contains(&before)) else {
+        return false;
+    };
+    // Only spaces, digits and marks come before it, which are as long in both.
+    let at = start + task.start + 1;
+    let (from, to) = selection(edit);
+    let open = text[at] == b' ' as u16;
+    note_edit::replace(edit, at, at + 1, if open { "x" } else { " " });
+    SendMessageW(edit, EM_SETSEL, from, to as isize);
+    true
 }
 
 /// Goes from a plain line to an open task, a done one and back.
@@ -1097,7 +1164,7 @@ unsafe fn continue_list(edit: HWND) -> bool {
     if from != to {
         return false;
     }
-    let text = edit_text(edit);
+    let text = note_edit::units(edit);
     let (start, end) = line_bounds(&text, from, to);
     let line = String::from_utf16_lossy(&text[start..end]);
     let Some((len, next)) = list_marker(&line) else {
@@ -1109,7 +1176,7 @@ unsafe fn continue_list(edit: HWND) -> bool {
     if line.len() == len {
         replace(edit, start, end, "");
     } else {
-        replace(edit, from, from, &format!("\r\n{next}"));
+        replace(edit, from, from, &format!("\r{next}"));
     }
     true
 }
@@ -1117,7 +1184,7 @@ unsafe fn continue_list(edit: HWND) -> bool {
 unsafe fn delete_word(edit: HWND) {
     let (from, to) = selection(edit);
     let start = if from == to {
-        word_start(&edit_text(edit), from)
+        word_start(&note_edit::units(edit), from)
     } else {
         from
     };
@@ -1128,13 +1195,13 @@ unsafe fn delete_word(edit: HWND) {
 fn word_start(text: &[u16], caret: usize) -> usize {
     let at = |i: usize| text[i - 1];
     let mut i = caret;
-    if i >= 2 && at(i) == 10 {
-        return i - 2;
+    if i >= 1 && at(i) == 13 {
+        return i - 1;
     }
     while i > 0 && matches!(at(i), 32 | 9) {
         i -= 1;
     }
-    while i > 0 && !matches!(at(i), 32 | 9 | 10) {
+    while i > 0 && !matches!(at(i), 32 | 9 | 13) {
         i -= 1;
     }
     i
@@ -1155,6 +1222,43 @@ mod tests {
     }
 
     #[test]
+    fn a_click_ticks_the_box() {
+        unsafe {
+            let _one = note_edit::tests::ONE_AT_A_TIME.lock();
+            let (parent, edit) = note_edit::tests::window(false);
+            note_edit::set_text(edit, "one\n- [ ] two\n[x] no");
+            let click = |unit: isize| {
+                let mut p = POINT { x: 0, y: 0 };
+                let to = &mut p as *mut _ as usize;
+                SendMessageW(edit, note_edit::EM_POSFROMCHAR, to, unit);
+                click_text(edit, ((p.y + 5) << 16 | (p.x + 2)) as LPARAM, false)
+            };
+            assert!(!click(0) && !click(10) && !click(15));
+            assert!(click(6));
+            note_edit::restyle(edit);
+            assert_eq!(note_edit::text(edit), "one\n- [x] two\n[x] no");
+            assert!(click(6));
+            assert_eq!(note_edit::text(edit), "one\n- [ ] two\n[x] no");
+            note_edit::forget(edit);
+            DestroyWindow(parent);
+        }
+    }
+
+    #[test]
+    fn marks_go_around_and_away() {
+        let run = |text: &str, from, to, mark| {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let (start, end, new, caret) = surrounded(&units, from, to, mark);
+            (format!("{}{new}{}", &text[..start], &text[end..]), caret)
+        };
+        assert_eq!(run("a b c", 2, 3, "**"), ("a **b** c".into(), (4, 5)));
+        assert_eq!(run("a **b** c", 4, 5, "**"), ("a b c".into(), (2, 3)));
+        assert_eq!(run("**b**", 2, 3, "*"), ("***b***".into(), (3, 4)));
+        assert_eq!(run("***b***", 3, 4, "**"), ("*b*".into(), (1, 2)));
+        assert_eq!(run("", 0, 0, "*"), ("**".into(), (1, 1)));
+    }
+
+    #[test]
     fn lists_continue() {
         assert_eq!(list_marker("- [x] a"), Some((6, "- [ ] ".into())));
         assert_eq!(list_marker(" * a"), Some((3, " * ".into())));
@@ -1165,11 +1269,11 @@ mod tests {
 
     #[test]
     fn words_and_lines() {
-        let t: Vec<u16> = "one two \r\nend".encode_utf16().collect();
+        let t: Vec<u16> = "one two \rend".encode_utf16().collect();
         assert_eq!(word_start(&t, 8), 4);
-        assert_eq!(word_start(&t, 10), 8);
-        assert_eq!(word_start(&t, 13), 10);
+        assert_eq!(word_start(&t, 9), 8);
+        assert_eq!(word_start(&t, 12), 9);
         assert_eq!(line_bounds(&t, 2, 2), (0, 8));
-        assert_eq!(line_bounds(&t, 2, 11), (0, 13));
+        assert_eq!(line_bounds(&t, 2, 10), (0, 12));
     }
 }

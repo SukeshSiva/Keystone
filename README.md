@@ -96,7 +96,7 @@ Hold Caps Lock for shortcuts that no other app uses. A quick tap can still be Ca
 <td width="33%"><img src="docs/controls.png" alt="Quick controls panel"></td>
 <td valign="top">
 <h3>Sticky notes</h3>
-<b>Left-click</b> the tray icon. Search, color, archive and undo. Put notes on the desktop, keep them on top, and make task lists with Ctrl + L. Edits made to the <code>.md</code> files elsewhere are picked up. The brightness of your monitors is at the bottom, together or one by one. Keystone only talks to a monitor when you move its slider. The moon above it turns off the screens until you move the mouse or press a key, while the PC keeps running. They wake up dim, and turn off again if it was only a bump.
+<b>Left-click</b> the tray icon. Search, color, archive and undo. Put notes on the desktop, keep them on top, and make task lists with Ctrl + L. Markdown is shown as you type, like in Obsidian: headings, bold, italic, highlights, lists, tasks, quotes, code, links and tags. The marks hide until the caret is in their line. Ctrl + B and Ctrl + I format, a click ticks a task, and Ctrl + click opens a web link. Edits made to the <code>.md</code> files elsewhere are picked up. The brightness of your monitors is at the bottom, together or one by one. Keystone only talks to a monitor when you move its slider. The moon above it turns off the screens until you move the mouse or press a key, while the PC keeps running. They wake up dim, and turn off again if it was only a bump.
 <h3>Quick controls</h3>
 <b>Right-click</b> the tray icon for the Hyper Key, Keep Awake, your presets and your apps.
 <h3>Privacy lights</h3>
@@ -161,7 +161,8 @@ Colors are previewed live with the graphics card's color curves, and saved as an
 | Path | What it does |
 |---|---|
 | `src/tray.rs` | Tray icon, messages, shortcuts |
-| `src/notes.rs`, `src/note_files.rs` | Sticky notes and their `.md` files |
+| `src/notes.rs`, `src/note_edit.rs`, `src/note_files.rs` | Sticky notes, their text box and their `.md` files |
+| `src/markdown.rs` | Reads the formatting in a note |
 | `src/lights.rs`, `src/core/in_use.rs` | Privacy lights, and finding out who uses the microphone, camera and screen |
 | `src/core/` | Hyper Key, displays, launcher, keep-awake, autostart |
 | `src/color/` | Color math, profiles, test screens and the guided match |

@@ -1,6 +1,7 @@
 //! The two flyouts of the tray icon: sticky notes and brightness on a left click,
 //! controls on a right click. They share one size and place.
 
+use super::note_text;
 use crate::color::{levels, monitors};
 use crate::config::{unix_now, AppConfig};
 use crate::core::keep_awake::KeepAwakeMode;
@@ -331,6 +332,16 @@ fn tile(ui: &mut egui::Ui, width: f32, g: &str, title: &str, detail: &str, on: b
     resp.clicked()
 }
 
+/// Like `note_colors`, for formatted text.
+fn note_look(note: &Note, size: f32) -> note_text::Look {
+    let (_, _, [r, g, b]) = notes::PALETTE[note.color % notes::PALETTE.len()];
+    note_text::Look {
+        size,
+        text: note_colors(note).1,
+        dim: Color32::from_rgb(r, g, b),
+    }
+}
+
 fn note_colors(note: &Note) -> (Color32, Color32) {
     let ([r, g, b], [tr, tg, tb], _) = notes::PALETTE[note.color % notes::PALETTE.len()];
     // Lifted a little, since the panel behind it is dark too.
@@ -442,17 +453,13 @@ fn note_menu(resp: &egui::Response, note: &Note) -> Option<Action> {
 
 fn note_card(ui: &mut egui::Ui, width: f32, note: &Note) -> Option<Action> {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 92.0), Sense::click());
-    let (bg, fg) = note_colors(note);
+    let (bg, _) = note_colors(note);
     let p = ui.painter_at(rect);
     p.rect_filled(rect, CornerRadius::same(10), bg);
     let text = note.text.trim();
     let shown = if text.is_empty() { "Empty note" } else { text };
-    let mut job = egui::text::LayoutJob::simple(
-        shown.to_owned(),
-        FontId::proportional(12.5),
-        fg,
-        width - 22.0,
-    );
+    let mut job = note_text::readable(shown, &note_look(note, 12.5));
+    job.wrap.max_width = width - 22.0;
     job.wrap.max_rows = 4;
     let galley = ui.fonts(|f| f.layout_job(job));
     p.galley(
@@ -937,6 +944,7 @@ impl Panel {
             self.draft = note.text.clone(); // Changed on the desktop meanwhile.
         }
         let (bg, fg) = note_colors(note);
+        let look = note_look(note, 14.0);
         let frame = egui::Frame::new()
             .fill(bg)
             .corner_radius(CornerRadius::same(12))
@@ -946,12 +954,27 @@ impl Panel {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if note.archived {
-                        let text = RichText::new(note.text.trim()).size(14.0).color(fg);
+                        let text = note_text::readable(note.text.trim(), &look);
                         ui.add(egui::Label::new(text).wrap().selectable(true));
                         return;
                     }
+                    let id = egui::Id::new(("note text", note.id));
+                    // Where the caret was in the last frame, which is close enough.
+                    let caret = egui::TextEdit::load_state(ui.ctx(), id)
+                        .filter(|_| ui.memory(|m| m.has_focus(id)))
+                        .and_then(|s| s.cursor.char_range())
+                        .map(|r| {
+                            let (a, b) = (r.primary.index, r.secondary.index);
+                            (a.min(b), a.max(b))
+                        });
+                    let mut layout = |ui: &egui::Ui, text: &str, width: f32| {
+                        let mut job = note_text::editable(text, &look, caret);
+                        job.wrap.max_width = width;
+                        ui.fonts(|f| f.layout_job(job))
+                    };
                     let edit = egui::TextEdit::multiline(&mut self.draft)
-                        .id(egui::Id::new(("note text", note.id)))
+                        .id(id)
+                        .layouter(&mut layout)
                         .frame(false)
                         .margin(Margin::ZERO)
                         .font(FontId::proportional(14.0))

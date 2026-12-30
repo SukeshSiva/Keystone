@@ -3,6 +3,7 @@ pub mod app_icon;
 pub mod brightness;
 pub mod color;
 pub mod color_card;
+mod note_text;
 pub mod panel;
 pub mod slider;
 pub mod startup;

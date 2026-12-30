@@ -3,6 +3,7 @@
 //! Windows has no single list that covers all of it, so each comes from where it can be
 //! told. Nothing here opens the microphone, the camera or the picture on the screen.
 
+use super::com::Com;
 use super::launcher::query_process_path;
 use super::signature;
 use crate::ipc::wide;
@@ -120,51 +121,6 @@ impl Watcher {
     }
 }
 
-/// A COM object, which `windows-sys` has no types for.
-struct Com(*mut c_void);
-
-impl Com {
-    /// The function at this place in the object's table.
-    ///
-    /// # Safety
-    /// `F` must be the type of that function.
-    unsafe fn method<F: Copy>(&self, index: usize) -> F {
-        let table = *(self.0 as *const *const *const c_void);
-        std::mem::transmute_copy(&*table.add(index))
-    }
-
-    /// The object that `make` hands out, if it does.
-    unsafe fn from(make: impl FnOnce(*mut *mut c_void) -> i32) -> Option<Self> {
-        let mut out = std::ptr::null_mut();
-        let code = make(&mut out);
-        // Not `then_some`, which would make and release one even without an object.
-        (code >= 0 && !out.is_null()).then(|| Self(out))
-    }
-
-    /// One of the many functions that only fill in a number.
-    unsafe fn number(&self, index: usize) -> Option<u32> {
-        let mut out = 0u32;
-        let f: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 = self.method(index);
-        (f(self.0, &mut out) >= 0).then_some(out)
-    }
-
-    /// One of the many functions that hand out the object with a number.
-    unsafe fn item(&self, index: usize, n: u32) -> Option<Self> {
-        let f: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
-            self.method(index);
-        Self::from(|out| f(self.0, n, out))
-    }
-}
-
-impl Drop for Com {
-    fn drop(&mut self) {
-        unsafe {
-            let release: unsafe extern "system" fn(*mut c_void) -> u32 = self.method(2);
-            release(self.0);
-        }
-    }
-}
-
 const DEVICE_ENUMERATOR: GUID = GUID::from_u128(0xbcde0395_e52f_467c_8e3d_c4579291692e);
 const I_DEVICE_ENUMERATOR: GUID = GUID::from_u128(0xa95664d2_9614_4f35_a746_de8db63617e6);
 const I_SESSION_MANAGER: GUID = GUID::from_u128(0x77aa99a0_1bd6_484f_8bc7_2c654c9a9b6f);
@@ -201,10 +157,7 @@ fn microphone() -> Pids {
             let Some(session) = sessions.item(4, i) else {
                 continue;
             };
-            type Query =
-                unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
-            let query: Query = session.method(0);
-            let control = Com::from(|out| query(session.0, &I_SESSION_CONTROL, out));
+            let control = session.query(&I_SESSION_CONTROL);
             if let Some(control) = control.filter(|c| c.number(3) == Some(ACTIVE)) {
                 pids.extend(control.number(14));
             }

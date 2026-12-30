@@ -8,6 +8,8 @@ mod glass;
 mod icon;
 mod ipc;
 mod lights;
+mod markdown;
+mod note_edit;
 mod note_files;
 mod notes;
 mod tray;

@@ -1,4 +1,5 @@
 pub mod autostart;
+pub mod com;
 pub mod display;
 pub mod hotkeys;
 pub mod hyperkey;

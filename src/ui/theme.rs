@@ -66,7 +66,7 @@ pub mod glyph {
     pub const STARRED: &str = "\u{E735}";
 }
 
-fn semibold() -> FontFamily {
+pub fn semibold() -> FontFamily {
     FontFamily::Name("semibold".into())
 }
 
