@@ -83,10 +83,12 @@ pub fn render(size: u32, style: Style) -> Vec<u8> {
     out
 }
 
-/// The mark, smaller and dark, on a glow that is split between one to three colors.
+/// The mark, a bit smaller, with a glow around it that is split between one to three colors.
 #[allow(dead_code)]
-pub fn render_glow(size: u32, paused: bool, colors: &[[u8; 3]]) -> Vec<u8> {
-    const SCALE: f32 = 0.56;
+pub fn render_glow(size: u32, light: bool, paused: bool, colors: &[[u8; 3]]) -> Vec<u8> {
+    const SCALE: f32 = 0.68;
+    // How far the glow reaches from the mark.
+    const REACH: f32 = 0.23;
     let s = size as f32;
     let part = |dx: f32, dy: f32| {
         let turn = std::f32::consts::TAU;
@@ -103,21 +105,26 @@ pub fn render_glow(size: u32, paused: bool, colors: &[[u8; 3]]) -> Vec<u8> {
         for n in 0..16 {
             let x = ((i % size) as f32 + (n % 4) as f32 / 4.0 + 0.125) / s - 0.5;
             let y = ((i / size) as f32 + (n / 4) as f32 / 4.0 + 0.125) / s - 0.5;
-            // Full up to here, and then fading out.
-            let glow = ((0.51 - x.hypot(y)) / 0.09).clamp(0.0, 1.0);
             let d = mark_distance(x / SCALE + 0.5, y / SCALE + 0.5) * SCALE;
             let mark = match paused {
                 true => {
-                    let half = 0.55 / s;
+                    let half = (0.045f32).max(0.7 / s) * 0.8;
                     (d + half).abs() <= half
                 }
                 false => d <= 0.0,
             };
-            let c = if mark { [16, 16, 18] } else { part(x, y) };
+            let (c, a) = match mark {
+                true => ([if light { 255 } else { 28 }; 3], 1.0),
+                // Strong at the mark, and softer further out.
+                false => {
+                    let near = (1.0 - d.max(0.0) / REACH).clamp(0.0, 1.0);
+                    (part(x, y), near * (2.0 - near))
+                }
+            };
             for (sum, c) in color.iter_mut().zip(c) {
-                *sum += c as f32 * glow;
+                *sum += c as f32 * a;
             }
-            alpha += glow;
+            alpha += a;
         }
         out.extend(color.map(|c| (c / f32::max(alpha, 0.001)).round() as u8));
         out.push((alpha / 16.0 * 255.0).round() as u8);
@@ -177,7 +184,7 @@ mod tests {
     #[test]
     fn the_glow_is_split_evenly() {
         for count in 1..=3 {
-            let image = render_glow(64, false, &COLORS[..count]);
+            let image = render_glow(64, true, false, &COLORS[..count]);
             let of = |c: [u8; 3]| image.chunks(4).filter(|p| p[..3] == c && p[3] > 0).count();
             let each: Vec<_> = COLORS[..count].iter().map(|c| of(*c)).collect();
             let (least, most) = (each.iter().min().unwrap(), each.iter().max().unwrap());
@@ -185,7 +192,7 @@ mod tests {
             assert_eq!(image[3], 0, "the corner is clear");
         }
         // The microphone is on the left, and the screen on the right.
-        let two = render_glow(64, false, &[COLORS[0], COLORS[2]]);
+        let two = render_glow(64, true, false, &[COLORS[0], COLORS[2]]);
         let at = |x: usize| &two[(32 * 64 + x) * 4..][..3];
         assert_eq!((at(6), at(57)), (&COLORS[0][..], &COLORS[2][..]));
     }
@@ -219,7 +226,7 @@ mod tests {
                 let colors: Vec<_> = set.iter().map(|i| COLORS[*i]).collect();
                 let image = match colors.is_empty() {
                     true => render(size, Style::Tray { light, paused }),
-                    false => render_glow(size, paused, &colors),
+                    false => render_glow(size, light, paused, &colors),
                 };
                 let size = size as usize;
                 let back = if light { 32.0 } else { 238.0 };

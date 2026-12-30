@@ -647,7 +647,7 @@ unsafe fn create_icons(light: bool, glow: &[[u8; 3]]) -> (HICON, HICON) {
     let make = |paused| {
         let image = match glow.is_empty() {
             true => icon::render(size, icon::Style::Tray { light, paused }),
-            false => icon::render_glow(size, paused, glow),
+            false => icon::render_glow(size, light, paused, glow),
         };
         to_hicon(&image, size)
     };
