@@ -15,6 +15,7 @@ Keystone
   --preset NAME          Apply a display preset
   --cycle                Apply the next preset
   --toggle, --on, --off  Switch the selected monitors
+  --screens-off          Turn off the screens until the mouse or a key wakes them
   --awake-on, --awake-off, --awake-toggle
   --awake-for MINUTES    Stay awake for a while
   --hyper-on, --hyper-off, --hyper-toggle";
@@ -26,6 +27,7 @@ pub struct CliArgs {
     pub color: bool,
     pub panel: bool,
     pub controls: bool,
+    pub screens_off: bool,
     pub list: bool,
     pub list_presets: bool,
     pub cycle: bool,
@@ -61,6 +63,7 @@ impl CliArgs {
                 "--color" => out.color = true,
                 "--panel" => out.panel = true,
                 "--controls" => out.controls = true,
+                "--screens-off" => out.screens_off = true,
                 "--list" => out.list = true,
                 "--list-presets" => out.list_presets = true,
                 "--cycle" => out.cycle = true,

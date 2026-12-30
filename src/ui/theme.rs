@@ -60,6 +60,7 @@ pub mod glyph {
     pub const POWER: &str = "\u{E7E8}";
     pub const LOCK: &str = "\u{E72E}";
     pub const OPEN: &str = "\u{E70D}";
+    pub const MOON: &str = "\u{E708}";
     pub const UP: &str = "\u{E70E}";
     pub const STAR: &str = "\u{E734}";
     pub const STARRED: &str = "\u{E735}";

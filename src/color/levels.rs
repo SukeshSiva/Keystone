@@ -44,9 +44,24 @@ fn add(path: &Path, new: Levels) -> std::io::Result<()> {
     std::fs::write(path, serde_json::to_string_pretty(&all)?)
 }
 
+/// Moves a monitor down to `percent`, unless it is darker already.
+pub fn dimmed(c: Control, percent: u32) -> Control {
+    let low = (c.max * percent).div_ceil(100);
+    Control {
+        now: c.now.min(low),
+        ..c
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dimming_never_brightens() {
+        let at = |now, max| dimmed(Control { now, max }, 10).now;
+        assert_eq!([at(100, 100), at(255, 255), at(4, 100)], [10, 26, 4]);
+    }
 
     #[test]
     fn levels_are_kept_per_monitor() {

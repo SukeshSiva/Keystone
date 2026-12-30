@@ -23,12 +23,16 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetMessageW,
-    GetWindowRect, GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG,
-    PM_NOREMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    GetWindowRect, GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW, SetTimer,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
+    LLKHF_EXTENDED, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER,
 };
 
 const WM_APP_REINSTALL: u32 = 0x8001;
+/// Windows silently drops a hook that answered too late, such as while the PC was very
+/// busy, and never says so. So it is put in place again this often.
+const REFRESH_MS: u32 = 15_000;
 const SELF_MARKER: usize = 0x4B45_5953; // "KEYS"
 
 #[derive(Debug, Clone)]
@@ -189,6 +193,7 @@ impl HyperKeyEngine {
                     cs.hook_id = hook as usize;
                 }
                 let _ = tx.send(());
+                SetTimer(std::ptr::null_mut(), 0, REFRESH_MS, None);
 
                 while running.load(Ordering::SeqCst) {
                     let ret = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
@@ -202,6 +207,10 @@ impl HyperKeyEngine {
                         if let Ok(mut cs) = state.caps_held.lock() {
                             cs.hook_id = h as usize;
                         }
+                        continue;
+                    }
+                    if msg.message == WM_TIMER {
+                        refresh_hook(&state);
                         continue;
                     }
                     TranslateMessage(&msg);
@@ -263,9 +272,22 @@ impl Drop for HyperKeyEngine {
     }
 }
 
-unsafe fn install_hook() -> HHOOK {
+unsafe fn set_hook() -> HHOOK {
     let hmod = GetModuleHandleW(std::ptr::null());
-    let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_callback), hmod, 0);
+    SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_callback), hmod, 0)
+}
+
+/// The new hook comes before the old one goes, and what is held stays held, so this can
+/// happen in the middle of a shortcut.
+unsafe fn refresh_hook(state: &HookState) {
+    let new = set_hook();
+    if !new.is_null() {
+        swap_hook(state, new as usize);
+    }
+}
+
+unsafe fn install_hook() -> HHOOK {
+    let hook = set_hook();
     if hook.is_null() {
         AppConfig::log("HyperKey SetWindowsHookExW failed");
     } else {
@@ -274,180 +296,174 @@ unsafe fn install_hook() -> HHOOK {
     hook
 }
 
-fn uninstall_hook(state: &HookState) {
-    if let Ok(mut cs) = state.caps_held.lock() {
-        if cs.hook_id != 0 {
-            unsafe {
-                UnhookWindowsHookEx(cs.hook_id as HHOOK);
-            }
-            cs.hook_id = 0;
-        }
+/// Notes the new hook, and takes away the one before.
+fn swap_hook(state: &HookState, new: usize) {
+    let old = match state.caps_held.lock() {
+        Ok(mut cs) => std::mem::replace(&mut cs.hook_id, new),
+        Err(_) => return,
+    };
+    if old != 0 {
+        unsafe { UnhookWindowsHookEx(old as HHOOK) };
     }
 }
 
+fn uninstall_hook(state: &HookState) {
+    swap_hook(state, 0);
+}
+
 fn reset_key_state(state: &HookState) {
+    let mut held = Vec::new();
     if let Ok(mut cs) = state.caps_held.lock() {
-        if cs.hyper_down && !cs.active_hyper_vks.is_empty() {
-            let vks = std::mem::take(&mut cs.active_hyper_vks);
-            send_modifiers_up(&vks);
-        }
+        held = std::mem::take(&mut cs.active_hyper_vks);
         cs.hyper_down = false;
         cs.caps_held = false;
         cs.caps_used_as_hyper = false;
         cs.caps_down_at = None;
         cs.swallowed_keys.clear();
     }
+    send_modifiers_up(&held);
 }
 
+/// What to do with a key.
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Pass,
+    Swallow,
+    /// Let go of these modifiers, and pass the key on.
+    ReleaseAndPass(Vec<u16>),
+    ReleaseAndSwallow(Vec<u16>),
+    /// Hold these modifiers and press the key in its place.
+    Hyper(Vec<u16>),
+    Tap(String),
+}
+
+/// Other programs' hooks and SendInput can call this again before they return, on the
+/// same thread. So the state must not be locked by then: it would wait for itself forever.
 unsafe extern "system" fn hook_callback(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
-    let state = match GLOBAL_STATE.get() {
-        Some(s) => s,
-        None => return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param),
+    let pass = || CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param);
+    let Some(state) = GLOBAL_STATE.get().filter(|_| n_code >= 0) else {
+        return pass();
     };
-
-    if n_code < 0 {
-        return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param);
-    }
-
-    let msg = w_param as u32;
-    let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-    let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-    if !is_down && !is_up {
-        return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param);
-    }
-
+    let is_down = match w_param as u32 {
+        WM_KEYDOWN | WM_SYSKEYDOWN => true,
+        WM_KEYUP | WM_SYSKEYUP => false,
+        _ => return pass(),
+    };
     let kb = &*(l_param as *const KBDLLHOOKSTRUCT);
-
     // Ignore our own synthetic SendInput events
     if kb.dwExtraInfo == SELF_MARKER {
-        return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param);
+        return pass();
     }
+    match decide(state, kb.vkCode, is_down) {
+        Verdict::Pass => return pass(),
+        Verdict::Swallow => {}
+        Verdict::ReleaseAndPass(vks) => {
+            send_modifiers_up(&vks);
+            return pass();
+        }
+        Verdict::ReleaseAndSwallow(vks) => send_modifiers_up(&vks),
+        Verdict::Hyper(vks) => {
+            let extended = (kb.flags & LLKHF_EXTENDED) != 0;
+            send_hyper_down_with_key(&vks, kb.vkCode as u16, kb.scanCode as u16, extended);
+        }
+        Verdict::Tap(action) => send_tap_action(&action),
+    }
+    1
+}
 
-    let mut cs = match state.caps_held.lock() {
-        Ok(g) => g,
-        Err(_) => return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param),
+fn decide(state: &HookState, vk: u32, is_down: bool) -> Verdict {
+    let is_caps = vk == VK_CAPITAL as u32;
+    let Ok(mut cs) = state.caps_held.lock() else {
+        return Verdict::Pass;
     };
-    let hook_id = cs.hook_id as HHOOK;
-
     // Ordinary typing: nothing to do, and this runs for every key press.
-    if kb.vkCode != VK_CAPITAL as u32 && !cs.caps_held && cs.swallowed_keys.is_empty() {
-        return CallNextHookEx(hook_id, n_code, w_param, l_param);
+    if !is_caps && !cs.caps_held && cs.swallowed_keys.is_empty() {
+        return Verdict::Pass;
     }
     let settings = match state.settings.read() {
         Ok(g) if g.enabled => g.clone(),
-        _ => return CallNextHookEx(hook_id, n_code, w_param, l_param),
+        _ => return Verdict::Pass,
     };
 
     // Swallow key-ups/repeats for direct chords already handled in-process
-    if is_up && cs.swallowed_keys.remove(&kb.vkCode) {
-        return 1;
+    if !is_down && cs.swallowed_keys.remove(&vk) {
+        return Verdict::Swallow;
     }
-    if is_down && cs.swallowed_keys.contains(&kb.vkCode) {
-        return 1;
+    if is_down && cs.swallowed_keys.contains(&vk) {
+        return Verdict::Swallow;
     }
 
-    if kb.vkCode == VK_CAPITAL as u32 {
-        if is_down {
-            if cs.caps_held {
-                return 1; // auto-repeat
-            }
-            drop(cs);
-            if should_bypass_foreground(&settings, state.own_pid) {
-                return CallNextHookEx(hook_id, n_code, w_param, l_param);
-            }
-            if let Ok(mut cs2) = state.caps_held.lock() {
-                cs2.caps_held = true;
-                cs2.caps_used_as_hyper = false;
-                cs2.hyper_down = false;
-                cs2.caps_down_at = Some(Instant::now());
-            }
-            return 1;
-        } else {
-            if !cs.caps_held {
-                return CallNextHookEx(hook_id, n_code, w_param, l_param);
-            }
-            cs.caps_held = false;
-            if cs.hyper_down {
-                let vks = std::mem::take(&mut cs.active_hyper_vks);
-                cs.hyper_down = false;
-                cs.caps_used_as_hyper = false;
-                drop(cs);
-                send_modifiers_up(&vks);
-            } else if !cs.caps_used_as_hyper {
-                let elapsed_ms = cs
-                    .caps_down_at
-                    .map(|t| t.elapsed().as_millis() as u32)
-                    .unwrap_or(u32::MAX);
-                cs.caps_used_as_hyper = false;
-                drop(cs);
-                if elapsed_ms <= settings.tap_timeout_ms {
-                    send_tap_action(&settings.tap_action);
-                }
-            } else {
-                cs.caps_used_as_hyper = false;
-            }
-            return 1;
+    if is_caps && is_down {
+        if cs.caps_held {
+            return Verdict::Swallow; // auto-repeat
         }
-    } else if cs.caps_held && is_down {
-        // Recover if held for >10s with no chord (e.g., missed key-up across UAC)
-        if !cs.hyper_down {
-            if let Some(t) = cs.caps_down_at {
-                if t.elapsed().as_secs() > 10 {
-                    cs.caps_held = false;
-                    cs.caps_used_as_hyper = false;
-                    cs.caps_down_at = None;
-                    return CallNextHookEx(hook_id, n_code, w_param, l_param);
-                }
-            }
+        if unsafe { should_bypass_foreground(&settings, state.own_pid) } {
+            return Verdict::Pass;
         }
+        cs.caps_held = true;
+        cs.caps_used_as_hyper = false;
+        cs.hyper_down = false;
+        cs.caps_down_at = Some(Instant::now());
+        return Verdict::Swallow;
+    }
+    if is_caps {
+        if !cs.caps_held {
+            return Verdict::Pass;
+        }
+        cs.caps_held = false;
+        let used = std::mem::take(&mut cs.caps_used_as_hyper);
+        if std::mem::take(&mut cs.hyper_down) {
+            return Verdict::ReleaseAndSwallow(std::mem::take(&mut cs.active_hyper_vks));
+        }
+        let quick = cs
+            .caps_down_at
+            .is_some_and(|t| t.elapsed().as_millis() <= settings.tap_timeout_ms as u128);
+        return match !used && quick {
+            true => Verdict::Tap(settings.tap_action.clone()),
+            false => Verdict::Swallow,
+        };
+    }
+    if !cs.caps_held || !is_down {
+        return Verdict::Pass;
+    }
 
-        if should_bypass_foreground(&settings, state.own_pid) {
-            if cs.hyper_down && !cs.active_hyper_vks.is_empty() {
-                let vks = std::mem::take(&mut cs.active_hyper_vks);
-                cs.hyper_down = false;
-                send_modifiers_up(&vks);
-            }
-            cs.caps_held = false;
-            cs.caps_used_as_hyper = false;
-            cs.swallowed_keys.clear();
-            return CallNextHookEx(hook_id, n_code, w_param, l_param);
-        }
-
-        if is_modifier_vk(kb.vkCode) {
-            return CallNextHookEx(hook_id, n_code, w_param, l_param);
-        }
-
-        let mods = settings.modifier_flags();
-        if mods != 0 {
-            let handled = state
-                .direct_cb
-                .read()
-                .ok()
-                .and_then(|g| g.clone())
-                .map(|cb| cb(mods, kb.vkCode))
-                .unwrap_or(false);
-            if handled {
-                cs.caps_used_as_hyper = true;
-                cs.swallowed_keys.insert(kb.vkCode);
-                return 1;
-            }
-        }
-
-        if !cs.hyper_down {
-            let vks = build_hyper_vks(&settings);
-            cs.active_hyper_vks = vks.clone();
+    // Recover if held for >10s with no chord (e.g., missed key-up across UAC)
+    let stale = |t: Instant| t.elapsed().as_secs() > 10;
+    if !cs.hyper_down && cs.caps_down_at.is_some_and(stale) {
+        cs.caps_held = false;
+        cs.caps_used_as_hyper = false;
+        cs.caps_down_at = None;
+        return Verdict::Pass;
+    }
+    if unsafe { should_bypass_foreground(&settings, state.own_pid) } {
+        cs.caps_held = false;
+        cs.caps_used_as_hyper = false;
+        cs.swallowed_keys.clear();
+        return match std::mem::take(&mut cs.hyper_down) {
+            true => Verdict::ReleaseAndPass(std::mem::take(&mut cs.active_hyper_vks)),
+            false => Verdict::Pass,
+        };
+    }
+    if is_modifier_vk(vk) {
+        return Verdict::Pass;
+    }
+    let mods = settings.modifier_flags();
+    if mods != 0 {
+        let direct = state.direct_cb.read().ok().and_then(|g| g.clone());
+        if direct.is_some_and(|cb| cb(mods, vk)) {
             cs.caps_used_as_hyper = true;
-            cs.hyper_down = true;
-            let key_ext = (kb.flags & LLKHF_EXTENDED) != 0;
-            let vk = kb.vkCode as u16;
-            let scan = kb.scanCode as u16;
-            drop(cs);
-            send_hyper_down_with_key(&vks, vk, scan, key_ext);
-            return 1;
+            cs.swallowed_keys.insert(vk);
+            return Verdict::Swallow;
         }
     }
-
-    CallNextHookEx(hook_id, n_code, w_param, l_param)
+    if cs.hyper_down {
+        return Verdict::Pass;
+    }
+    let vks = build_hyper_vks(&settings);
+    cs.active_hyper_vks = vks.clone();
+    cs.caps_used_as_hyper = true;
+    cs.hyper_down = true;
+    Verdict::Hyper(vks)
 }
 
 fn is_modifier_vk(vk: u32) -> bool {
@@ -636,5 +652,93 @@ fn send_tap_action(action: &str) {
             inputs.as_ptr(),
             std::mem::size_of::<INPUT>() as i32,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F24};
+
+    fn press(vk: u16, up: bool) {
+        let mut input = make_key_input(vk, 0, up, false);
+        // Like a real key, so the hook doesn't take it for its own.
+        input.Anonymous.ki.dwExtraInfo = 0;
+        unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) };
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    /// Whether Caps Lock and a key together arrive with the modifiers.
+    fn hyper_works() -> bool {
+        press(VK_CAPITAL, false);
+        press(VK_F24, false);
+        let down = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) } < 0;
+        let all = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN].map(down);
+        press(VK_F24, true);
+        press(VK_CAPITAL, true);
+        all == [true; 4]
+    }
+
+    /// Presses real keys. Keystone must not be running.
+    #[test]
+    #[ignore]
+    fn zz_a_dropped_hook_comes_back() {
+        let mut engine = HyperKeyEngine::new(&AppConfig::default());
+        engine.start();
+        assert!(hyper_works());
+        // As Windows does it: the hook is gone, and nobody was told.
+        let hook = engine.state.caps_held.lock().unwrap().hook_id;
+        unsafe { UnhookWindowsHookEx(hook as HHOOK) };
+        assert!(!hyper_works());
+        thread::sleep(Duration::from_millis(REFRESH_MS as u64 + 1000));
+        assert!(hyper_works());
+        engine.stop();
+        assert!(!hyper_works());
+    }
+
+    unsafe extern "system" fn slow_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+        thread::sleep(Duration::from_millis(15));
+        CallNextHookEx(std::ptr::null_mut(), code, w, l)
+    }
+
+    /// Presses real keys. While another program's hook is slow with one key, the next key
+    /// already comes in, on the same thread. That must not lock it up.
+    #[test]
+    #[ignore]
+    fn zz_a_key_during_a_key_does_not_freeze() {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || unsafe {
+            // Set first, so it comes after ours.
+            SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                Some(slow_hook),
+                GetModuleHandleW(std::ptr::null()),
+                0,
+            );
+            tx.send(()).unwrap();
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+        });
+        rx.recv().unwrap();
+        let mut engine = HyperKeyEngine::new(&AppConfig::default());
+        engine.start();
+        let typists: Vec<_> = (0..3)
+            .map(|i| {
+                thread::spawn(move || {
+                    for _ in 0..10 {
+                        press(VK_F24 - i, false);
+                        press(VK_F24 - i, true);
+                    }
+                })
+            })
+            .collect();
+        typists.into_iter().for_each(|t| t.join().unwrap());
+        assert!(
+            engine.state.caps_held.try_lock().is_ok(),
+            "the keyboard thread is stuck"
+        );
+        assert!(hyper_works());
+        engine.stop();
     }
 }
