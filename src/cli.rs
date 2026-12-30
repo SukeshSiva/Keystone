@@ -43,6 +43,10 @@ pub struct CliArgs {
     pub help: bool,
     pub preset: Option<String>,
     pub launch: Option<String>,
+    /// One change that needs admin rights, from the Startup page.
+    pub startup_change: Option<String>,
+    /// Turns off what is set to "Always off" again. Started by a scheduled task.
+    pub startup_check: bool,
 }
 
 impl CliArgs {
@@ -74,6 +78,8 @@ impl CliArgs {
                 "--help" | "-h" | "/?" => out.help = true,
                 "--preset" => out.preset = it.next(),
                 "--launch" => out.launch = it.next(),
+                "--startup-check" => out.startup_check = true,
+                "--startup-change" => out.startup_change = it.next(),
                 _ if raw.to_lowercase().starts_with("--preset=") => {
                     out.preset = Some(raw["--preset=".len()..].to_string());
                 }

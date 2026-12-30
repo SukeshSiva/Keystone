@@ -24,6 +24,13 @@ fn main() {
     }
 
     let args = CliArgs::parse();
+    // With admin rights, so it does this and nothing else.
+    if let Some(change) = &args.startup_change {
+        std::process::exit(core::startup::run_change(change));
+    }
+    if args.startup_check {
+        std::process::exit(core::keep_off::run_check());
+    }
     let (mut cfg, _is_first_run) = AppConfig::load();
     let msgs = Messages::register();
 

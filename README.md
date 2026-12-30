@@ -95,7 +95,7 @@ Hold Caps Lock for shortcuts that no other app uses. A quick tap can still be Ca
 <td width="33%"><img src="docs/controls.png" alt="Quick controls panel"></td>
 <td valign="top">
 <h3>Sticky notes</h3>
-<b>Left-click</b> the tray icon. Search, color, archive and undo. Put notes on the desktop, keep them on top, and make task lists with Ctrl + L. Edits made to the <code>.md</code> files elsewhere are picked up.
+<b>Left-click</b> the tray icon. Search, color, archive and undo. Put notes on the desktop, keep them on top, and make task lists with Ctrl + L. Edits made to the <code>.md</code> files elsewhere are picked up. The brightness of your monitors is at the bottom, together or one by one. Keystone only talks to a monitor when you move its slider.
 <h3>Quick controls</h3>
 <b>Right-click</b> the tray icon for the Hyper Key, Keep Awake, your presets and your apps.
 </td>

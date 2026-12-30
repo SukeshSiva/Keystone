@@ -1,6 +1,6 @@
 [package]
 name = "keystone-rs"
-version = "3.4.0"
+version = "3.9.2"
 edition = "2021"
 build = "build.rs"
 description = "Windows 11 tray app that matches monitor colors, with display presets, a Hyper Key, app shortcuts, sticky notes and keep-awake"
@@ -12,16 +12,26 @@ serde_json = "1"
 quick-xml = "0.37"
 rfd = "0.15"
 windows-sys = { version = "0.59", features = [
+    "Wdk_System_SystemInformation",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_GdiPlus",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_Environment",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
     "Win32_System_Threading",
     "Win32_System_SystemInformation",
     "Win32_UI_ColorSystem",

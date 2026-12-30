@@ -180,6 +180,9 @@ pub struct AppConfig {
     pub note_hotkey_vk: u32,
     pub notes_toggle_hotkey_modifiers: u32,
     pub notes_toggle_hotkey_vk: u32,
+
+    /// Where the Startup page gets its list from. Empty for Keystone's own.
+    pub startup_list_address: String,
 }
 
 impl Default for AppConfig {
@@ -214,6 +217,7 @@ impl Default for AppConfig {
             note_hotkey_vk: 0,
             notes_toggle_hotkey_modifiers: 0,
             notes_toggle_hotkey_vk: 0,
+            startup_list_address: String::new(),
         }
     }
 }

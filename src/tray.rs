@@ -466,6 +466,9 @@ unsafe extern "system" fn daemon_wnd_proc(
             update_timer(st);
             return true;
         }
+        if msg == st.msgs.quit {
+            crate::ui::close_windows();
+        }
         if msg == st.msgs.quit || msg == WM_CLOSE || msg == WM_DESTROY {
             PostQuitMessage(0);
             return true;
