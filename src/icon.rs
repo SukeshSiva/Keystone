@@ -86,7 +86,9 @@ pub fn render(size: u32, style: Style) -> Vec<u8> {
 /// The mark, smaller, with a glow around it that is split between one to three colors.
 #[allow(dead_code)]
 pub fn render_glow(size: u32, light: bool, paused: bool, colors: &[[u8; 3]]) -> Vec<u8> {
-    const SCALE: f32 = 0.56;
+    const SCALE: f32 = 0.50;
+    /// The part at the edge of the icon where the glow fades out.
+    const FADE: f32 = 0.15;
     let s = size as f32;
     let part = |dx: f32, dy: f32| {
         let turn = std::f32::consts::TAU;
@@ -113,12 +115,11 @@ pub fn render_glow(size: u32, light: bool, paused: bool, colors: &[[u8; 3]]) -> 
             };
             let (c, a) = match mark {
                 true => ([if light { 255 } else { 28 }; 3], 1.0),
-                // Full at the mark, and gone right at the edge of the icon, which is as
-                // large as Windows lets it be.
+                // Full color almost to the edge of the icon, which is as large as Windows
+                // lets it be, so that it can be seen from far away.
                 false => {
-                    let far = (x.abs().powi(3) + y.abs().powi(3)).cbrt();
-                    let (d, left) = (d.max(0.0), (0.5 - far).max(0.0));
-                    let near = (1.25 * left / (d + left + 0.001)).min(1.0);
+                    let far = (x.powi(4) + y.powi(4)).powf(0.25);
+                    let near = ((0.5 - far) / FADE).clamp(0.0, 1.0);
                     (part(x, y), near * near * (3.0 - 2.0 * near))
                 }
             };
@@ -191,6 +192,8 @@ mod tests {
             let (least, most) = (each.iter().min().unwrap(), each.iter().max().unwrap());
             assert!(*least > 300 && most - least < most / 3, "{each:?}");
             assert_eq!(image[3], 0, "the corner is clear");
+            let strong = image.chunks(4).filter(|p| p[3] > 200).count();
+            assert!(strong > 64 * 64 / 2, "only {strong} can be seen from afar");
         }
         // The microphone is on the left, and the screen on the right.
         let two = render_glow(64, true, false, &[COLORS[0], COLORS[2]]);
