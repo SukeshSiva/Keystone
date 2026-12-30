@@ -194,7 +194,12 @@ impl KeystoneUi {
             return Some(format!("Already used for {}. Try another.", b.label));
         }
         // The Hyper Key works even where another app has the same keys.
-        let hyper = self.cfg.hyper_key_enabled && mods == self.cfg.hyper_modifier_flags();
+        let hyper = self.cfg.hyper_key_enabled
+            && [
+                self.cfg.hyper_modifier_flags(),
+                self.cfg.hyper_shift_flags(),
+            ]
+            .contains(&mods);
         if !hyper && !hotkeys::is_free(mods, vk) {
             return Some("Windows or another app already uses that. Try another.".into());
         }
@@ -766,7 +771,10 @@ impl KeystoneUi {
         theme::card_frame().show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
             let mut changed = false;
-            let chord = format!("Sends {}", self.cfg.format_hyper_chord());
+            let mut chord = format!("Sends {}", self.cfg.format_hyper_chord());
+            if self.cfg.hyper_shift_flags() != self.cfg.hyper_modifier_flags() {
+                chord += ". Hold Shift too for other shortcuts.";
+            }
             theme::setting_row(ui, "While held", &chord, |ui| {
                 // Laid out from the right.
                 for (on, label) in [

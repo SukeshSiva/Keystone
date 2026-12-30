@@ -1,4 +1,4 @@
-use crate::config::{normalize_exe_name, AppConfig};
+use crate::config::{normalize_exe_name, with_shift, AppConfig};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -17,9 +17,10 @@ use windows_sys::Win32::System::Threading::{
     SetThreadPriority, PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU,
-    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_CAPITAL, VK_CONTROL, VK_ESCAPE,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetMessageW,
@@ -104,6 +105,8 @@ struct CapsState {
     caps_used_as_hyper: bool,
     caps_down_at: Option<Instant>,
     active_hyper_vks: Vec<u16>,
+    /// The Shift keys held with Caps Lock. Apps don't see them until it is let go.
+    shifts: HashSet<u32>,
     swallowed_keys: HashSet<u32>,
 }
 
@@ -319,6 +322,7 @@ fn reset_key_state(state: &HookState) {
         cs.caps_held = false;
         cs.caps_used_as_hyper = false;
         cs.caps_down_at = None;
+        cs.shifts.clear();
         cs.swallowed_keys.clear();
     }
     send_modifiers_up(&held);
@@ -332,8 +336,8 @@ enum Verdict {
     /// Let go of these modifiers, and pass the key on.
     ReleaseAndPass(Vec<u16>),
     ReleaseAndSwallow(Vec<u16>),
-    /// Hold these modifiers and press the key in its place.
-    Hyper(Vec<u16>),
+    /// Let go of the first modifiers, hold the others, and press the key in its place.
+    Hyper(Vec<u16>, Vec<u16>),
     Tap(String),
 }
 
@@ -362,9 +366,10 @@ unsafe extern "system" fn hook_callback(n_code: i32, w_param: WPARAM, l_param: L
             return pass();
         }
         Verdict::ReleaseAndSwallow(vks) => send_modifiers_up(&vks),
-        Verdict::Hyper(vks) => {
+        Verdict::Hyper(up, down) => {
             let extended = (kb.flags & LLKHF_EXTENDED) != 0;
-            send_hyper_down_with_key(&vks, kb.vkCode as u16, kb.scanCode as u16, extended);
+            send_modifiers_up(&up);
+            send_hyper_down_with_key(&down, kb.vkCode as u16, kb.scanCode as u16, extended);
         }
         Verdict::Tap(action) => send_tap_action(&action),
     }
@@ -404,13 +409,23 @@ fn decide(state: &HookState, vk: u32, is_down: bool) -> Verdict {
         cs.caps_used_as_hyper = false;
         cs.hyper_down = false;
         cs.caps_down_at = Some(Instant::now());
-        return Verdict::Swallow;
+        // A Shift that came first is already down for the apps.
+        let held = [VK_LSHIFT, VK_RSHIFT]
+            .into_iter()
+            .filter(|vk| unsafe { GetAsyncKeyState(*vk as i32) } < 0);
+        let held: Vec<u16> = held.collect();
+        cs.shifts = held.iter().map(|vk| *vk as u32).collect();
+        return match held.is_empty() {
+            true => Verdict::Swallow,
+            false => Verdict::ReleaseAndSwallow(held),
+        };
     }
     if is_caps {
         if !cs.caps_held {
             return Verdict::Pass;
         }
         cs.caps_held = false;
+        cs.shifts.clear();
         let used = std::mem::take(&mut cs.caps_used_as_hyper);
         if std::mem::take(&mut cs.hyper_down) {
             return Verdict::ReleaseAndSwallow(std::mem::take(&mut cs.active_hyper_vks));
@@ -423,8 +438,15 @@ fn decide(state: &HookState, vk: u32, is_down: bool) -> Verdict {
             false => Verdict::Swallow,
         };
     }
-    if !cs.caps_held || !is_down {
+    if !cs.caps_held {
         return Verdict::Pass;
+    }
+    let is_shift = matches!(vk as u16, VK_SHIFT | VK_LSHIFT | VK_RSHIFT);
+    if !is_down {
+        return match is_shift && cs.shifts.remove(&vk) {
+            true => Verdict::Swallow,
+            false => Verdict::Pass,
+        };
     }
 
     // Recover if held for >10s with no chord (e.g., missed key-up across UAC)
@@ -433,21 +455,31 @@ fn decide(state: &HookState, vk: u32, is_down: bool) -> Verdict {
         cs.caps_held = false;
         cs.caps_used_as_hyper = false;
         cs.caps_down_at = None;
+        cs.shifts.clear();
         return Verdict::Pass;
     }
     if unsafe { should_bypass_foreground(&settings, state.own_pid) } {
         cs.caps_held = false;
         cs.caps_used_as_hyper = false;
+        cs.shifts.clear();
         cs.swallowed_keys.clear();
         return match std::mem::take(&mut cs.hyper_down) {
             true => Verdict::ReleaseAndPass(std::mem::take(&mut cs.active_hyper_vks)),
             false => Verdict::Pass,
         };
     }
+    if is_shift {
+        cs.shifts.insert(vk);
+        cs.caps_used_as_hyper = true;
+        return Verdict::Swallow;
+    }
     if is_modifier_vk(vk) {
         return Verdict::Pass;
     }
-    let mods = settings.modifier_flags();
+    let mut mods = settings.modifier_flags();
+    if !cs.shifts.is_empty() {
+        mods = with_shift(mods);
+    }
     if mods != 0 {
         let direct = state.direct_cb.read().ok().and_then(|g| g.clone());
         if direct.is_some_and(|cb| cb(mods, vk)) {
@@ -456,14 +488,16 @@ fn decide(state: &HookState, vk: u32, is_down: bool) -> Verdict {
             return Verdict::Swallow;
         }
     }
-    if cs.hyper_down {
+    let vks = build_hyper_vks(mods);
+    if cs.hyper_down && cs.active_hyper_vks == vks {
         return Verdict::Pass;
     }
-    let vks = build_hyper_vks(&settings);
-    cs.active_hyper_vks = vks.clone();
+    // Shift can come and go while Caps Lock stays down.
+    let old = std::mem::replace(&mut cs.active_hyper_vks, vks.clone());
     cs.caps_used_as_hyper = true;
     cs.hyper_down = true;
-    Verdict::Hyper(vks)
+    let only = |a: &[u16], b: &[u16]| a.iter().copied().filter(|v| !b.contains(v)).collect();
+    Verdict::Hyper(only(&old, &vks), only(&vks, &old))
 }
 
 fn is_modifier_vk(vk: u32) -> bool {
@@ -483,18 +517,18 @@ fn is_modifier_vk(vk: u32) -> bool {
     )
 }
 
-fn build_hyper_vks(s: &HyperSettings) -> Vec<u16> {
+fn build_hyper_vks(mods: u32) -> Vec<u16> {
     let mut v = Vec::with_capacity(4);
-    if s.mod_ctrl {
+    if mods & 0x0002 != 0 {
         v.push(VK_LCONTROL);
     }
-    if s.mod_alt {
+    if mods & 0x0001 != 0 {
         v.push(VK_LMENU);
     }
-    if s.mod_shift {
+    if mods & 0x0004 != 0 {
         v.push(VK_LSHIFT);
     }
-    if s.mod_win {
+    if mods & 0x0008 != 0 {
         v.push(VK_LWIN);
     }
     v
@@ -659,7 +693,7 @@ fn send_tap_action(action: &str) {
 mod tests {
     use super::*;
     use std::time::Duration;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F24};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F24;
 
     fn press(vk: u16, up: bool) {
         let mut input = make_key_input(vk, 0, up, false);
@@ -678,6 +712,92 @@ mod tests {
         press(VK_F24, true);
         press(VK_CAPITAL, true);
         all == [true; 4]
+    }
+
+    fn state_with(cfg: AppConfig) -> HookState {
+        let mut settings = HyperSettings::from_config(&cfg);
+        settings.pause_in_fullscreen = false;
+        settings.excluded_apps.clear();
+        HookState {
+            settings: RwLock::new(Arc::new(settings)),
+            direct_cb: RwLock::new(None),
+            own_pid: 0,
+            caps_held: Mutex::new(CapsState::default()),
+        }
+    }
+
+    #[test]
+    fn shift_makes_another_shortcut() {
+        let state = state_with(AppConfig::default());
+        let (caps, shift, k) = (VK_CAPITAL as u32, VK_LSHIFT as u32, 0x4B);
+        decide(&state, caps, true);
+        let all = vec![VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN];
+        assert_eq!(decide(&state, k, true), Verdict::Hyper(vec![], all));
+        decide(&state, k, false);
+        // Shift joins, and leaves again, while Caps Lock stays down.
+        assert_eq!(decide(&state, shift, true), Verdict::Swallow);
+        let gone = Verdict::Hyper(vec![VK_LSHIFT], vec![]);
+        assert_eq!(decide(&state, k, true), gone);
+        assert_eq!(decide(&state, k, true), Verdict::Pass);
+        assert_eq!(decide(&state, shift, false), Verdict::Swallow);
+        let back = Verdict::Hyper(vec![], vec![VK_LSHIFT]);
+        assert_eq!(decide(&state, k, true), back);
+        let up = decide(&state, caps, false);
+        assert!(matches!(up, Verdict::ReleaseAndSwallow(v) if v.len() == 4));
+        assert_eq!(decide(&state, shift, true), Verdict::Pass);
+    }
+
+    #[test]
+    fn keystone_shortcuts_tell_them_apart() {
+        let state = state_with(AppConfig::default());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        *state.direct_cb.write().unwrap() = Some(Arc::new(move |mods, _| {
+            log.lock().unwrap().push(mods);
+            true
+        }));
+        decide(&state, VK_CAPITAL as u32, true);
+        for shifted in [false, true] {
+            if shifted {
+                decide(&state, VK_RSHIFT as u32, true);
+            }
+            assert_eq!(decide(&state, 0x4B, true), Verdict::Swallow);
+            assert_eq!(decide(&state, 0x4B, false), Verdict::Swallow);
+        }
+        assert_eq!(*seen.lock().unwrap(), [0b1111, 0b1011]);
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.format_hotkey(0b1111, 0x4B), "Hyper + K");
+        assert_eq!(cfg.format_hotkey(0b1011, 0x4B), "Hyper + Shift + K");
+        assert_eq!(with_shift(0b0011), 0b0111);
+        assert_eq!(with_shift(0b0100), 0b0100);
+    }
+
+    /// Presses real keys, in every order.
+    #[test]
+    #[ignore]
+    fn zz_shift_with_real_keys() {
+        let mut engine = HyperKeyEngine::new(&AppConfig::default());
+        engine.start();
+        let held = || {
+            [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN]
+                .map(|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0)
+        };
+        let mut seen = Vec::new();
+        for order in [[VK_CAPITAL, VK_LSHIFT], [VK_LSHIFT, VK_CAPITAL]] {
+            for up in [order, [order[1], order[0]]] {
+                order.iter().for_each(|vk| press(*vk, false));
+                press(VK_F24, false);
+                seen.push(held());
+                press(VK_F24, true);
+                up.iter().for_each(|vk| press(*vk, true));
+                seen.push(held());
+            }
+        }
+        let plain = hyper_works();
+        engine.stop();
+        assert_eq!(seen, [[true, true, false, true], [false; 4]].repeat(4));
+        assert!(plain, "Hyper without Shift");
+        assert_eq!(held(), [false; 4]);
     }
 
     /// Presses real keys. Keystone must not be running.

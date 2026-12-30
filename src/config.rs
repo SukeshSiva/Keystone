@@ -409,6 +409,11 @@ impl AppConfig {
         m
     }
 
+    /// What the Hyper Key sends while Shift is held too. See `with_shift`.
+    pub fn hyper_shift_flags(&self) -> u32 {
+        with_shift(self.hyper_modifier_flags())
+    }
+
     pub fn format_hyper_chord(&self) -> String {
         let mut parts = Vec::new();
         if self.hyper_key_mod_ctrl {
@@ -432,9 +437,11 @@ impl AppConfig {
 
     /// A shortcut for display, shortened to "Hyper" where Caps Lock can send it.
     pub fn format_hotkey(&self, mods: u32, vk: u32) -> String {
-        let hyper = self.hyper_modifier_flags();
-        if vk != 0 && self.hyper_key_enabled && mods == hyper && hyper.count_ones() > 1 {
+        let hyper = vk != 0 && self.hyper_key_enabled && mods.count_ones() > 1;
+        if hyper && mods == self.hyper_modifier_flags() {
             format!("Hyper + {}", format_vk(vk))
+        } else if hyper && mods == self.hyper_shift_flags() {
+            format!("Hyper + Shift + {}", format_vk(vk))
         } else {
             format_hotkey(mods, vk)
         }
@@ -610,6 +617,15 @@ pub fn normalize_exe_name(raw: &str) -> String {
         name.push_str(".exe");
     }
     name.to_lowercase()
+}
+
+/// Shift can't be added to a Hyper Key that already has it, so it is left out instead.
+/// Either way it makes another shortcut.
+pub fn with_shift(hyper: u32) -> u32 {
+    match hyper ^ 0x0004 {
+        0 => hyper,
+        other => other,
+    }
 }
 
 pub fn format_hotkey(modifiers: u32, vk: u32) -> String {

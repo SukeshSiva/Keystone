@@ -30,7 +30,7 @@
 |---|---|
 | 🎨 **Color matching** | Make different monitors look alike with your own eyes. No measuring device needed. |
 | 🖥️ **Display presets** | Save layouts such as Work, Gaming or Movie night, and switch with a click or a shortcut. |
-| ⌨️ **Hyper Key** | Hold Caps Lock for Ctrl + Alt + Shift + Win, or any mix of them. |
+| ⌨️ **Hyper Key** | Hold Caps Lock for Ctrl + Alt + Shift + Win, or any mix of them. Holding Shift too gives a second set of shortcuts. |
 | 🚀 **App shortcuts** | Open or switch to any program, folder or link, for example with Hyper + N. |
 | 📝 **Sticky notes** | Frosted-glass notes in six colors that save as you type. |
 | 🟢 **Privacy lights** | Orbs show when an app uses your microphone, camera or screen, and which one. |
