@@ -217,6 +217,24 @@ pub unsafe fn wheel(edit: HWND, turned: i32) {
     SendMessageW(edit, EM_SETSCROLLPOS, 0, &at as *const _ as LPARAM);
 }
 
+/// The gap between two characters that is nearest to this point.
+pub unsafe fn nearest(edit: HWND, x: i32, y: i32) -> usize {
+    let point = POINT { x, y };
+    SendMessageW(edit, EM_CHARFROMPOS, 0, &point as *const _ as LPARAM).max(0) as usize
+}
+
+/// Just below the caret.
+pub unsafe fn caret_point(edit: HWND) -> POINT {
+    let mut caret = [0i32; 2];
+    SendMessageW(edit, EM_EXGETSEL, 0, caret.as_mut_ptr() as LPARAM);
+    let mut at = POINT { x: 0, y: 0 };
+    let to = &mut at as *mut _ as usize;
+    SendMessageW(edit, EM_POSFROMCHAR, to, caret[1] as isize);
+    let size = EDITS.with(|e| e.borrow().get(&(edit as usize)).map_or(0, |e| e.look.size));
+    at.y += size * 3 / 2;
+    at
+}
+
 /// The character under this point of the box, if there is one.
 pub unsafe fn unit_at(edit: HWND, x: i32, y: i32) -> Option<usize> {
     let point = POINT { x, y };

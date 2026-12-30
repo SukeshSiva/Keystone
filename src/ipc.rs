@@ -1,5 +1,9 @@
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_MOUSE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -136,4 +140,43 @@ pub fn send_note_text(id: u32, text: &str) -> bool {
         lpData: text.as_ptr() as *mut _,
     };
     ask_daemon(WM_COPYDATA, 0, &data as *const _ as isize) == Some(1)
+}
+
+const UNICODE_TEXT: u32 = 13;
+
+/// Whether there is text to paste.
+pub fn has_text() -> bool {
+    unsafe { IsClipboardFormatAvailable(UNICODE_TEXT) != 0 }
+}
+
+/// Puts text on the clipboard. Returns whether that worked.
+pub fn copy_text(owner: HWND, text: &str) -> bool {
+    let text = wide(text);
+    unsafe {
+        // Another program may be using it right now.
+        let open = (0..5).any(|i| {
+            if i > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            OpenClipboard(owner) != 0
+        });
+        if !open {
+            return false;
+        }
+        EmptyClipboard();
+        let memory = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2);
+        let to = GlobalLock(memory) as *mut u16;
+        let mut done = false;
+        if !to.is_null() {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), to, text.len());
+            GlobalUnlock(memory);
+            // From then on it belongs to Windows.
+            done = !SetClipboardData(UNICODE_TEXT, memory as _).is_null();
+        }
+        if !done && !memory.is_null() {
+            windows_sys::Win32::Foundation::GlobalFree(memory);
+        }
+        CloseClipboard();
+        done
+    }
 }

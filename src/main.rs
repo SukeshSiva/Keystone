@@ -11,6 +11,8 @@ mod lights;
 mod markdown;
 mod note_edit;
 mod note_files;
+mod note_format;
+mod note_menu;
 mod notes;
 mod tray;
 mod ui;

@@ -70,7 +70,7 @@ pub fn semibold() -> FontFamily {
     FontFamily::Name("semibold".into())
 }
 
-fn icons() -> FontFamily {
+pub fn icons() -> FontFamily {
     FontFamily::Name("icons".into())
 }
 

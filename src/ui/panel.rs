@@ -9,6 +9,7 @@ use crate::core::{display, launcher};
 use crate::glass;
 use crate::ipc::{self, Messages};
 use crate::note_files;
+use crate::note_format::{self, Choice};
 use crate::notes::{self, Note};
 use crate::ui::brightness::Brightness;
 use crate::ui::theme::{self, glyph};
@@ -53,6 +54,8 @@ pub struct Panel {
     reading: Option<u32>,
     draft: String,
     unsaved: Option<Instant>,
+    /// The selection that was right-clicked, in characters. The click itself would clear it.
+    clicked: Option<(usize, usize)>,
     show_archive: bool,
     search: String,
     undo: Option<Undo>,
@@ -100,6 +103,7 @@ impl Panel {
             reading: None,
             draft: String::new(),
             unsaved: None,
+            clicked: None,
             show_archive: false,
             search: String::new(),
             undo: None,
@@ -388,6 +392,65 @@ fn color_row(ui: &mut egui::Ui, note: &Note) -> Option<usize> {
         }
     });
     picked
+}
+
+fn select(state: &mut egui::text_edit::TextEditState, (from, to): (usize, usize)) {
+    use egui::text::{CCursor, CCursorRange};
+    let range = CCursorRange::two(CCursor::new(from), CCursor::new(to));
+    state.cursor.set_char_range(Some(range));
+}
+
+/// The right-click menu of the text, like the one of the notes on the desktop.
+fn format_menu(ui: &mut egui::Ui, can_copy: bool) -> Option<Choice> {
+    const ROW: Vec2 = Vec2::new(204.0, 27.0);
+    let mut chosen = None;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for (i, group) in note_format::MENU.iter().enumerate() {
+        if i > 0 {
+            ui.add_space(3.0);
+            ui.separator();
+            ui.add_space(3.0);
+        }
+        for item in group.iter() {
+            let can = match item.choice {
+                Choice::Cut | Choice::Copy => can_copy,
+                Choice::Paste => ipc::has_text(),
+                Choice::Format(_) => true,
+            };
+            let sense = if can { Sense::click() } else { Sense::hover() };
+            let (rect, resp) = ui.allocate_exact_size(ROW, sense);
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, can, item.label)
+            });
+            if can && (resp.hovered() || resp.has_focus()) {
+                let round = CornerRadius::same(6);
+                ui.painter().rect_filled(rect, round, theme::CARD_HOVER);
+            }
+            let fade = |c: Color32| if can { c } else { c.gamma_multiply(0.4) };
+            let is_icon = item.icon.chars().all(|c| c > '\u{E000}');
+            let icon = match is_icon {
+                true => FontId::new(14.0, theme::icons()),
+                false => FontId::proportional(12.0),
+            };
+            let middle = rect.left_center();
+            let text = |x: f32, align, text: &str, font, color| {
+                let at = middle + Vec2::new(x, 0.0);
+                ui.painter().text(at, align, text, font, fade(color));
+            };
+            use egui::Align2;
+            let (strong, weak) = (theme::TEXT_PRIMARY, theme::TEXT_MUTED);
+            let small = FontId::proportional(11.5);
+            text(18.0, Align2::CENTER_CENTER, item.icon, icon, weak);
+            let label = FontId::proportional(13.5);
+            text(38.0, Align2::LEFT_CENTER, item.label, label, strong);
+            text(ROW.x - 8.0, Align2::RIGHT_CENTER, item.keys, small, weak);
+            if resp.clicked() {
+                chosen = Some(item.choice);
+                ui.close_menu();
+            }
+        }
+    }
+    chosen
 }
 
 /// The right-click menu of a note.
@@ -912,6 +975,43 @@ impl Panel {
     }
 
     /// The whole note, to read or edit inside the panel.
+    /// Does what was chosen in the right-click menu of the text. Returns what to select.
+    fn choose(
+        &mut self,
+        ctx: &egui::Context,
+        (from, to): (usize, usize),
+        choice: Choice,
+    ) -> Option<(usize, usize)> {
+        let byte = |text: &str, c: usize| {
+            let found = text.char_indices().nth(c);
+            found.map_or(text.len(), |i| i.0)
+        };
+        let range = byte(&self.draft, from)..byte(&self.draft, to);
+        let change = match choice {
+            Choice::Paste => {
+                // Arrives in the next frame, as if Ctrl+V was pressed.
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                return None;
+            }
+            Choice::Copy | Choice::Cut => {
+                ctx.copy_text(self.draft[range.clone()].to_owned());
+                if choice == Choice::Copy {
+                    return None;
+                }
+                note_format::Edit {
+                    select: range.start..range.start,
+                    range,
+                    text: String::new(),
+                }
+            }
+            Choice::Format(f) => note_format::apply(&self.draft, range, f),
+        };
+        self.draft.replace_range(change.range, &change.text);
+        self.unsaved.get_or_insert_with(Instant::now);
+        let count = |to: usize| self.draft[..to].chars().count();
+        Some((count(change.select.start), count(change.select.end)))
+    }
+
     fn read_note(&mut self, ui: &mut egui::Ui, note: &Note) {
         let mut action = None;
         ui.horizontal(|ui| {
@@ -981,13 +1081,152 @@ impl Panel {
                         .text_color(fg)
                         .desired_width(f32::INFINITY)
                         .min_size(ui.available_size());
-                    if ui.add(edit).changed() {
+                    let out = edit.show(ui);
+                    let mut state = out.state;
+                    let resp = out.response;
+                    if resp.changed() {
                         self.unsaved.get_or_insert_with(Instant::now);
+                    }
+                    let (pressed, held, at) = ui.input(|i| {
+                        let p = &i.pointer;
+                        let held = p.secondary_down() || p.secondary_released();
+                        (p.secondary_pressed(), held, p.interact_pos())
+                    });
+                    if let Some(at) = at.filter(|_| pressed && resp.hovered()) {
+                        let at = out.galley.cursor_from_pos(at - out.galley_pos);
+                        let on_it = |&(from, to): &(usize, usize)| {
+                            from < to && (from..=to).contains(&at.ccursor.index)
+                        };
+                        self.clicked = caret.filter(on_it);
+                    }
+                    if !held {
+                        self.clicked = None;
+                    } else if let Some(range) = self.clicked {
+                        select(&mut state, range);
+                        state.clone().store(ui.ctx(), id);
+                    }
+                    let mut choice = None;
+                    let selected = state.cursor.char_range().map_or((0, 0), |r| {
+                        let (a, b) = (r.primary.index, r.secondary.index);
+                        (a.min(b), a.max(b))
+                    });
+                    resp.context_menu(|ui| {
+                        choice = format_menu(ui, selected.0 < selected.1);
+                    });
+                    if let Some(choice) = choice {
+                        if let Some(range) = self.choose(ui.ctx(), selected, choice) {
+                            select(&mut state, range);
+                            state.store(ui.ctx(), id);
+                        }
+                        ui.memory_mut(|m| m.request_focus(id));
                     }
                 });
         });
         if let Some(a) = action {
             self.act(ui.ctx(), note.id, a);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, Event, PointerButton, Pos2};
+
+    struct Screen {
+        ctx: egui::Context,
+        panel: Panel,
+        time: f64,
+    }
+
+    impl Screen {
+        /// Runs one frame, and tells where each text was drawn.
+        fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
+            self.time += 0.02;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, SIZE.into())),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let note = Note {
+                id: 1,
+                text: self.panel.draft.clone(),
+                ..Default::default()
+            };
+            let out = self.ctx.clone().run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| self.panel.read_note(ui, &note));
+            });
+            let texts = out.shapes.into_iter().filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.visual_bounding_rect().center(),
+                )),
+                _ => None,
+            });
+            texts.collect()
+        }
+
+        fn button(&mut self, at: Pos2, button: PointerButton) {
+            self.frame(vec![Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                self.frame(vec![Event::PointerButton {
+                    pos: at,
+                    button,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+                self.frame(vec![]);
+            }
+        }
+
+        fn choose(&mut self, at: Pos2, label: &str) {
+            self.button(at, PointerButton::Secondary);
+            let texts = self.frame(vec![]);
+            let place = texts.iter().find(|t| t.0 == label);
+            let place = place.unwrap_or_else(|| panic!("no {label} in {texts:?}")).1;
+            self.button(place, PointerButton::Primary);
+            // A second click soon after would be a double click.
+            self.time += 1.0;
+        }
+    }
+
+    #[test]
+    fn the_right_click_menu_formats_the_text() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let mut panel = Panel::new(&ctx, Messages::register(), true);
+        panel.draft = "one two\nthree".into();
+        let mut screen = Screen {
+            ctx,
+            panel,
+            time: 0.0,
+        };
+        screen.frame(vec![]);
+        let texts = screen.frame(vec![]);
+        let middle = texts.iter().find(|t| t.0 == "one two\nthree").unwrap().1;
+        // In the first line, near its start.
+        let at = pos2(middle.x - 15.0, middle.y - 9.0);
+        screen.button(at, PointerButton::Primary);
+        screen.time += 1.0;
+        let id = egui::Id::new(("note text", 1u32));
+        let mut state = egui::TextEdit::load_state(&screen.ctx, id).unwrap();
+        select(&mut state, (0, 7));
+        state.store(&screen.ctx, id);
+
+        // The click on the selection keeps it.
+        screen.choose(at, "Bold");
+        assert_eq!(screen.panel.draft, "**one two**\nthree");
+        screen.choose(at, "Bold");
+        assert_eq!(screen.panel.draft, "one two\nthree");
+        screen.choose(at, "Bullet list");
+        assert_eq!(screen.panel.draft, "- one two\nthree");
+        // Elsewhere it is for the line that was clicked.
+        screen.choose(at + Vec2::new(0.0, 18.0), "Subheading");
+        assert_eq!(screen.panel.draft, "- one two\n## three");
+        // Nothing is selected now, so there is nothing to cut.
+        screen.choose(at + Vec2::new(0.0, 18.0), "Cut");
+        assert_eq!(screen.panel.draft, "- one two\n## three");
+        assert!(screen.panel.unsaved.is_some());
     }
 }

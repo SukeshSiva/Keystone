@@ -11,6 +11,8 @@ use crate::ipc::{force_foreground, wide};
 use crate::markdown;
 use crate::note_edit;
 use crate::note_files;
+use crate::note_format::{self, Choice, Format};
+use crate::note_menu;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -18,10 +20,10 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW,
-    GetStockObject, InvalidateRect, MonitorFromPoint, MonitorFromRect, ScreenToClient,
-    SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BLACK_BRUSH, DT_CENTER,
-    DT_SINGLELINE, DT_VCENTER, HBRUSH, HFONT, MONITORINFO, MONITOR_DEFAULTTONULL,
+    BeginPaint, ClientToScreen, CreateFontW, DeleteObject, DrawTextW, EndPaint, FillRect,
+    GetMonitorInfoW, GetStockObject, InvalidateRect, MonitorFromPoint, MonitorFromRect,
+    ScreenToClient, SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BLACK_BRUSH,
+    DT_CENTER, DT_SINGLELINE, DT_VCENTER, HBRUSH, HFONT, MONITORINFO, MONITOR_DEFAULTTONULL,
     MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -148,7 +150,7 @@ fn now() -> u64 {
         .as_secs()
 }
 
-fn rgb(c: [u8; 3]) -> u32 {
+pub fn rgb(c: [u8; 3]) -> u32 {
     c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16
 }
 
@@ -543,7 +545,7 @@ fn palette(color: usize) -> ([u8; 3], [u8; 3], [u8; 3]) {
     PALETTE[color % PALETTE.len()]
 }
 
-unsafe fn make_font(face: &str, px: i32) -> HFONT {
+pub unsafe fn make_font(face: &str, px: i32) -> HFONT {
     CreateFontW(
         -px,
         0,
@@ -969,8 +971,10 @@ unsafe extern "system" fn edit_proc(
                 edit_lines(hwnd, toggle_task);
                 return 0;
             }
-            0x42 => return surround(hwnd, "**"),
-            0x49 => return surround(hwnd, "*"),
+            0x42 => return format(hwnd, Format::Bold),
+            0x49 => return format(hwnd, Format::Italic),
+            0x43 | 0x2D => return copy(hwnd, false),
+            0x58 => return copy(hwnd, true),
             0x56 => return note_edit::paste(hwnd),
             // Ctrl+Backspace
             0x08 => {
@@ -981,9 +985,9 @@ unsafe extern "system" fn edit_proc(
             0xBB | 0x6B => return zoom(parent, Some(1)),
             0xBD | 0x6D => return zoom(parent, Some(-1)),
             0x30 | 0x60 => return zoom(parent, None),
-            // Copy, cut, undo, redo, and moving the caret. The others would format the
+            // Undo, redo, and moving the caret. The others would format the
             // text in ways that a Markdown file can't keep.
-            0x43 | 0x58 | 0x59 | 0x5A | 0x10..=0x12 | 0x21..=0x28 | 0x2D | 0x2E => {}
+            0x59 | 0x5A | 0x10..=0x12 | 0x21..=0x28 | 0x2E => {}
             _ => return 0,
         }
     }
@@ -1001,6 +1005,41 @@ unsafe extern "system" fn edit_proc(
     // The text box takes Enter when the key goes down, not as a character.
     if msg == WM_KEYDOWN && wp == 13 && continue_list(hwnd) {
         return 0;
+    }
+    if msg == WM_COPY || msg == WM_CUT {
+        return copy(hwnd, msg == WM_CUT);
+    }
+    // Shift+Delete
+    if msg == WM_KEYDOWN && wp == 0x2E && GetKeyState(0x10) < 0 && !ctrl {
+        return copy(hwnd, true);
+    }
+    match msg {
+        WM_RBUTTONDOWN => {
+            SetFocus(hwnd);
+            let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
+            // A click on the selection is for the selection.
+            let (from, to) = selection(hwnd);
+            let at = note_edit::nearest(hwnd, x, y);
+            if !(from..=to).contains(&at) || from == to {
+                SendMessageW(hwnd, EM_SETSEL, at, at as isize);
+            }
+            return 0;
+        }
+        WM_RBUTTONUP => {
+            let mut at = POINT {
+                x: lp as i16 as i32,
+                y: (lp >> 16) as i16 as i32,
+            };
+            ClientToScreen(hwnd, &mut at);
+            return menu(hwnd, at);
+        }
+        // From the menu key or Shift+F10.
+        WM_CONTEXTMENU => {
+            let mut at = note_edit::caret_point(hwnd);
+            ClientToScreen(hwnd, &mut at);
+            return menu(hwnd, at);
+        }
+        _ => {}
     }
     if msg == WM_LBUTTONDOWN && click_text(hwnd, lp, ctrl) {
         return 0;
@@ -1058,37 +1097,55 @@ unsafe fn edit_lines(edit: HWND, change: impl Fn(&str) -> String) {
     replace(edit, start, end, &new.join("\r"));
 }
 
-/// Puts marks around the selection, or takes them away. Without a selection the caret
-/// goes between them.
-unsafe fn surround(edit: HWND, mark: &str) -> LRESULT {
-    let text = note_edit::units(edit);
+/// Formats what is selected, or the line or word with the caret.
+unsafe fn format(edit: HWND, format: Format) -> LRESULT {
+    let units = note_edit::units(edit);
     let (from, to) = selection(edit);
-    let (start, end, new, caret) = surrounded(&text, from, to, mark);
-    note_edit::replace(edit, start, end, &new);
-    SendMessageW(edit, EM_SETSEL, caret.0, caret.1 as isize);
+    // A line break is one character in both, so only the way to count differs.
+    let text = String::from_utf16_lossy(&units).replace(['\r', '\u{b}'], "\n");
+    let bytes = |unit: usize| String::from_utf16_lossy(&units[..unit]).len();
+    let change = note_format::apply(&text, bytes(from)..bytes(to), format);
+    let count = |s: &str| s.encode_utf16().count();
+    let start = count(&text[..change.range.start]);
+    let end = start + count(&text[change.range.clone()]);
+    let mut new = text.clone();
+    new.replace_range(change.range, &change.text);
+    note_edit::replace(edit, start, end, &change.text);
+    let select = (
+        count(&new[..change.select.start]),
+        count(&new[..change.select.end]),
+    );
+    SendMessageW(edit, EM_SETSEL, select.0, select.1 as isize);
+    SendMessageW(edit, EM_SCROLLCARET, 0, 0);
     0
 }
 
-/// What to replace, with what, and the selection after it.
-fn surrounded(
-    text: &[u16],
-    from: usize,
-    to: usize,
-    mark: &str,
-) -> (usize, usize, String, (usize, usize)) {
-    let len = mark.len();
-    let star = mark.as_bytes()[0] as u16;
-    let stars = |side: &mut dyn Iterator<Item = &u16>| side.take_while(|c| **c == star).count();
-    let around = stars(&mut text[..from].iter().rev()).min(stars(&mut text[to..].iter()));
-    // Three are bold and italic, so either can go.
-    let marked = around == len || around >= 3;
-    let inside = String::from_utf16_lossy(&text[from..to]);
-    if marked {
-        let caret = (from - len, to - len);
-        (from - len, to + len, inside, caret)
-    } else {
-        let caret = (from + len, to + len);
-        (from, to, format!("{mark}{inside}{mark}"), caret)
+/// Copies or cuts the selection as plain text. The text box itself would add its colors,
+/// and white text can't be read elsewhere.
+unsafe fn copy(edit: HWND, cut: bool) -> LRESULT {
+    let (from, to) = selection(edit);
+    let units = note_edit::units(edit);
+    let text = String::from_utf16_lossy(&units[from..to]).replace(['\r', '\u{b}'], "\r\n");
+    if from < to && crate::ipc::copy_text(edit, &text) && cut {
+        replace(edit, from, to, "");
+    }
+    0
+}
+
+unsafe fn menu(edit: HWND, at: POINT) -> LRESULT {
+    let (from, to) = selection(edit);
+    let can = note_menu::Can {
+        copy: from < to,
+        paste: crate::ipc::has_text(),
+    };
+    match note_menu::ask(GetParent(edit), at, can) {
+        // The note may be gone by now.
+        Some(_) if IsWindow(edit) == 0 => 0,
+        Some(Choice::Cut) => copy(edit, true),
+        Some(Choice::Copy) => copy(edit, false),
+        Some(Choice::Paste) => note_edit::paste(edit),
+        Some(Choice::Format(f)) => format(edit, f),
+        None => 0,
     }
 }
 
@@ -1361,17 +1418,106 @@ mod tests {
     }
 
     #[test]
-    fn marks_go_around_and_away() {
-        let run = |text: &str, from, to, mark| {
-            let units: Vec<u16> = text.encode_utf16().collect();
-            let (start, end, new, caret) = surrounded(&units, from, to, mark);
-            (format!("{}{new}{}", &text[..start], &text[end..]), caret)
-        };
-        assert_eq!(run("a b c", 2, 3, "**"), ("a **b** c".into(), (4, 5)));
-        assert_eq!(run("a **b** c", 4, 5, "**"), ("a b c".into(), (2, 3)));
-        assert_eq!(run("**b**", 2, 3, "*"), ("***b***".into(), (3, 4)));
-        assert_eq!(run("***b***", 3, 4, "**"), ("*b*".into(), (1, 2)));
-        assert_eq!(run("", 0, 0, "*"), ("**".into(), (1, 1)));
+    fn a_right_click_formats_the_selection() {
+        const LAST: &[(u32, usize, i32, i32)] = &[(WM_KEYDOWN, 0x26, 0, 0), (WM_KEYDOWN, 13, 0, 0)];
+        unsafe {
+            let _one = note_edit::tests::ONE_AT_A_TIME.lock();
+            let (parent, edit) = note_edit::tests::window(false);
+            SetWindowSubclass(edit, Some(edit_proc), 1, 0);
+            note_edit::set_text(edit, "one two\nthree");
+            SendMessageW(edit, EM_SETSEL, 0, 7);
+            let click = |x: i32, y: i32| {
+                let sender = note_menu::tests::send(LAST);
+                let at = (y << 16 | x) as LPARAM;
+                SendMessageW(edit, WM_RBUTTONDOWN, 0, at);
+                SendMessageW(edit, WM_RBUTTONUP, 0, at);
+                sender.join().unwrap();
+            };
+            click(8, 8);
+            assert_eq!(note_edit::text(edit), "==one two==\nthree");
+            // A click elsewhere means the word that is there.
+            click(12, 32);
+            assert_eq!(note_edit::text(edit), "==one two==\n==three==");
+            DestroyWindow(parent);
+        }
+    }
+
+    /// Runs alone, on a clipboard of its own, so the real one stays as it is.
+    #[test]
+    #[ignore]
+    fn zz_copies_plain_text() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateWindowStationW(n: *const u16, f: u32, a: u32, s: *const u8) -> isize;
+            fn SetProcessWindowStation(s: isize) -> i32;
+            fn CreateDesktopW(
+                n: *const u16,
+                d: *const u16,
+                m: *const u8,
+                f: u32,
+                a: u32,
+                s: *const u8,
+            ) -> isize;
+            fn SetThreadDesktop(d: isize) -> i32;
+            fn CountClipboardFormats() -> i32;
+        }
+        unsafe {
+            let no = std::ptr::null();
+            let station = CreateWindowStationW(no, 0, 0x37F, std::ptr::null());
+            assert!(station != 0 && SetProcessWindowStation(station) != 0);
+            let name = wide("KeystoneTest");
+            let desk = CreateDesktopW(
+                name.as_ptr(),
+                no,
+                std::ptr::null(),
+                0,
+                0x1FF,
+                std::ptr::null(),
+            );
+            assert!(desk != 0 && SetThreadDesktop(desk) != 0);
+            assert!(!crate::ipc::has_text(), "a clipboard of its own is empty");
+
+            let (parent, edit) = note_edit::tests::window(false);
+            SetWindowSubclass(edit, Some(edit_proc), 1, 0);
+            note_edit::set_text(edit, "# A 😀\n**b**\nend");
+            SendMessageW(edit, EM_SETSEL, 0, 12);
+            SendMessageW(edit, WM_CUT, 0, 0);
+            assert_eq!(note_edit::text(edit), "\nend");
+            assert!(crate::ipc::has_text());
+            // Text only, with the kinds of it that Windows adds by itself.
+            assert!(CountClipboardFormats() <= 4);
+            SendMessageW(edit, EM_SETSEL, 4, 4);
+            SendMessageW(edit, WM_PASTE, 0, 0);
+            assert_eq!(note_edit::text(edit), "\nend# A 😀\n**b**");
+            DestroyWindow(parent);
+        }
+    }
+
+    #[test]
+    fn the_menu_formats_the_note() {
+        unsafe {
+            let _one = note_edit::tests::ONE_AT_A_TIME.lock();
+            let (parent, edit) = note_edit::tests::window(false);
+            note_edit::set_text(edit, "😀 one two\nthree\nfour");
+            let select = |from: usize, to: isize| SendMessageW(edit, EM_SETSEL, from, to);
+            select(3, 6);
+            format(edit, Format::Bold);
+            assert_eq!(note_edit::text(edit), "😀 **one** two\nthree\nfour");
+            assert_eq!(selection(edit), (5, 8));
+            format(edit, Format::Bold);
+            select(12, 20);
+            format(edit, Format::Tasks);
+            let text = "😀 one two\n- [ ] three\n- [ ] four";
+            assert_eq!(note_edit::text(edit), text);
+            select(0, 0);
+            format(edit, Format::Heading);
+            assert!(note_edit::text(edit).starts_with("# 😀 one"));
+            // One step back for each of them.
+            SendMessageW(edit, windows_sys::Win32::UI::Controls::EM_UNDO, 0, 0);
+            assert_eq!(note_edit::text(edit), text);
+            note_edit::forget(edit);
+            DestroyWindow(parent);
+        }
     }
 
     #[test]
