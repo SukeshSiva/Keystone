@@ -31,6 +31,9 @@ fn main() {
     if args.startup_check {
         std::process::exit(core::keep_off::run_check());
     }
+    if args.screens_off {
+        std::process::exit(core::screens_off::run());
+    }
     let (mut cfg, _is_first_run) = AppConfig::load();
     let msgs = Messages::register();
 

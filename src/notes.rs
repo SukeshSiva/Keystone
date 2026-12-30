@@ -727,14 +727,18 @@ unsafe fn paint(id: u32, hwnd: HWND) {
                 Button::Close => ("\u{E711}", dim),
             };
             SetTextColor(dc, rgb(c));
-            let g = wide(glyph);
-            DrawTextW(
-                dc,
-                g.as_ptr(),
-                -1,
-                &mut r,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
+            // The filled pin comes without its needle, which the outline has.
+            let needle = (button == Button::Pin && pinned).then_some("\u{E718}");
+            for glyph in needle.into_iter().chain([glyph]) {
+                let g = wide(glyph);
+                DrawTextW(
+                    dc,
+                    g.as_ptr(),
+                    -1,
+                    &mut r,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
         }
         SelectObject(dc, old);
     }

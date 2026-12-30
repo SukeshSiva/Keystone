@@ -193,9 +193,23 @@ impl Brightness {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    /// Returns whether the screens are to be turned off.
+    pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
         self.listen();
-        ui.label(theme::bold("Brightness", 13.5));
+        let screens_off = ui.horizontal(|ui| {
+            ui.label(theme::bold("Brightness", 13.5));
+            let right = egui::Layout::right_to_left(egui::Align::Center);
+            ui.with_layout(right, |ui| {
+                let tip = "Turn off the screens until you move the mouse or press a key. The PC keeps running.";
+                theme::sized_icon_button(ui, glyph::MOON, tip, UNFOLD).clicked()
+            })
+            .inner
+        });
+        self.sliders(ui);
+        screens_off.inner
+    }
+
+    fn sliders(&mut self, ui: &mut egui::Ui) {
         let known = self.levels().len();
         let unasked = |r: &Row| r.shared.lock().answer == Answer::Unasked;
         if known == 0 && self.rows.iter().any(unasked) {
@@ -411,7 +425,13 @@ mod tests {
     }
 
     /// Runs a frame per step: where the pointer is, and whether its button is down.
-    fn drive(ctx: &egui::Context, b: &mut Brightness, steps: &[(egui::Pos2, Option<bool>)]) {
+    /// Returns whether the screens were to be turned off.
+    fn drive(
+        ctx: &egui::Context,
+        b: &mut Brightness,
+        steps: &[(egui::Pos2, Option<bool>)],
+    ) -> bool {
+        let mut off = false;
         for (at, button) in steps {
             let mut events = vec![egui::Event::PointerMoved(*at)];
             events.extend(button.map(|pressed| egui::Event::PointerButton {
@@ -429,9 +449,10 @@ mod tests {
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| b.show(ui));
+                    .show(ctx, |ui| off |= b.show(ui));
             });
         }
+        off
     }
 
     /// Drags a slider by its id, and returns what each monitor was told.
@@ -489,8 +510,14 @@ mod tests {
             (at, Some(false)),
             (away, None),
         ];
-        drive(&ctx, &mut b, &click);
+        assert!(!drive(&ctx, &mut b, &click));
         assert!(b.unfolded);
+
+        let at = egui::pos2(right, UNFOLD / 2.0);
+        let click = [(at, None), (at, Some(true)), (at, Some(false))];
+        assert!(drive(&ctx, &mut b, &click), "the moon was clicked");
+        assert!(!drive(&ctx, &mut b, &[(away, None)]), "once");
+        assert!(b.unfolded && b.rows.iter().all(|r| wish(r).is_none()));
 
         let before = b.rows[1].level;
         let told = drag(&ctx, &mut b, 0, 20.0);

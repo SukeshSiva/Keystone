@@ -95,7 +95,7 @@ Hold Caps Lock for shortcuts that no other app uses. A quick tap can still be Ca
 <td width="33%"><img src="docs/controls.png" alt="Quick controls panel"></td>
 <td valign="top">
 <h3>Sticky notes</h3>
-<b>Left-click</b> the tray icon. Search, color, archive and undo. Put notes on the desktop, keep them on top, and make task lists with Ctrl + L. Edits made to the <code>.md</code> files elsewhere are picked up. The brightness of your monitors is at the bottom, together or one by one. Keystone only talks to a monitor when you move its slider.
+<b>Left-click</b> the tray icon. Search, color, archive and undo. Put notes on the desktop, keep them on top, and make task lists with Ctrl + L. Edits made to the <code>.md</code> files elsewhere are picked up. The brightness of your monitors is at the bottom, together or one by one. Keystone only talks to a monitor when you move its slider. The moon above it turns off the screens until you move the mouse or press a key, while the PC keeps running. They wake up dim, and turn off again if it was only a bump.
 <h3>Quick controls</h3>
 <b>Right-click</b> the tray icon for the Hyper Key, Keep Awake, your presets and your apps.
 </td>
@@ -125,6 +125,7 @@ Everything can be scripted, for example from a Stream Deck or Task Scheduler.
 | `--list`, `--list-presets` | Lists monitors or presets |
 | `--launch "App"` | Opens an app from your list |
 | `--new-note` | Adds a sticky note |
+| `--screens-off` | Turns off the screens until you move the mouse or press a key. The PC keeps running |
 | `--awake-for MINUTES` | Stays awake for a while |
 | `--awake-on`, `--awake-off`, `--awake-toggle` | Controls Keep Awake |
 | `--hyper-on`, `--hyper-off`, `--hyper-toggle` | Controls the Hyper Key |

@@ -5,6 +5,7 @@ pub mod hyperkey;
 pub mod keep_awake;
 pub mod keep_off;
 pub mod launcher;
+pub mod screens_off;
 pub mod signature;
 pub mod startup;
 pub mod startup_list;

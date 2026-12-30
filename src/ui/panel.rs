@@ -755,13 +755,27 @@ impl Panel {
         let Some(b) = self.brightness.as_mut().filter(|_| self.reading.is_none()) else {
             return;
         };
-        egui::TopBottomPanel::bottom("brightness")
+        let screens_off = egui::TopBottomPanel::bottom("brightness")
             .frame(egui::Frame::new().inner_margin(Margin {
                 top: 8,
                 ..Margin::ZERO
             }))
             .show_separator_line(false)
-            .show_inside(ui, |ui| b.show(ui));
+            .show_inside(ui, |ui| b.show(ui))
+            .inner;
+        if screens_off {
+            self.screens_off(ui.ctx());
+        }
+    }
+
+    /// Leaves it to a process that stays until the screens are on again.
+    fn screens_off(&mut self, ctx: &egui::Context) {
+        let started = std::env::current_exe()
+            .and_then(|exe| std::process::Command::new(exe).arg("--screens-off").spawn());
+        match started {
+            Ok(_) => self.close(ctx),
+            Err(e) => self.error = Some(format!("Couldn't turn off the screens: {e}")),
+        }
     }
 
     fn sticky_notes(&mut self, ui: &mut egui::Ui) {
