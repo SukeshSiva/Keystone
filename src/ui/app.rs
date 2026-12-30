@@ -1131,7 +1131,7 @@ impl KeystoneUi {
             if theme::toggle_row(
                 ui,
                 "Privacy lights",
-                "Green for the microphone, orange for the camera, blue for the screen",
+                "The tray icon glows green for the microphone, orange for the camera, blue for the screen",
                 &mut self.cfg.privacy_lights,
             ) {
                 self.save_and_reload("Saved");

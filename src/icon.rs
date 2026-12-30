@@ -83,6 +83,48 @@ pub fn render(size: u32, style: Style) -> Vec<u8> {
     out
 }
 
+/// The mark, smaller and dark, on a glow that is split between one to three colors.
+#[allow(dead_code)]
+pub fn render_glow(size: u32, paused: bool, colors: &[[u8; 3]]) -> Vec<u8> {
+    const SCALE: f32 = 0.56;
+    let s = size as f32;
+    let part = |dx: f32, dy: f32| {
+        let turn = std::f32::consts::TAU;
+        // From the bottom middle, clockwise. With three, the last is at the bottom.
+        let from = if colors.len() == 3 { turn / 6.0 } else { 0.0 };
+        let angle = ((-dx).atan2(dy) - from).rem_euclid(turn);
+        let at = angle / turn * colors.len() as f32;
+        colors[(at as usize).min(colors.len() - 1)]
+    };
+    let mut out = Vec::with_capacity((size * size * 4) as usize);
+    for i in 0..size * size {
+        let (mut color, mut alpha) = ([0.0; 3], 0.0);
+        // Sixteen points in each pixel keep the lines between the colors smooth.
+        for n in 0..16 {
+            let x = ((i % size) as f32 + (n % 4) as f32 / 4.0 + 0.125) / s - 0.5;
+            let y = ((i / size) as f32 + (n / 4) as f32 / 4.0 + 0.125) / s - 0.5;
+            // Full up to here, and then fading out.
+            let glow = ((0.51 - x.hypot(y)) / 0.09).clamp(0.0, 1.0);
+            let d = mark_distance(x / SCALE + 0.5, y / SCALE + 0.5) * SCALE;
+            let mark = match paused {
+                true => {
+                    let half = 0.55 / s;
+                    (d + half).abs() <= half
+                }
+                false => d <= 0.0,
+            };
+            let c = if mark { [16, 16, 18] } else { part(x, y) };
+            for (sum, c) in color.iter_mut().zip(c) {
+                *sum += c as f32 * glow;
+            }
+            alpha += glow;
+        }
+        out.extend(color.map(|c| (c / f32::max(alpha, 0.001)).round() as u8));
+        out.push((alpha / 16.0 * 255.0).round() as u8);
+    }
+    out
+}
+
 /// Encodes the app icon as a multi-size .ico file.
 #[allow(dead_code)]
 pub fn app_ico() -> Vec<u8> {
@@ -124,4 +166,93 @@ pub fn app_ico() -> Vec<u8> {
         ico.extend_from_slice(&img);
     }
     ico
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const COLORS: [[u8; 3]; 3] = [[48, 209, 88], [255, 149, 0], [50, 155, 255]];
+
+    #[test]
+    fn the_glow_is_split_evenly() {
+        for count in 1..=3 {
+            let image = render_glow(64, false, &COLORS[..count]);
+            let of = |c: [u8; 3]| image.chunks(4).filter(|p| p[..3] == c && p[3] > 0).count();
+            let each: Vec<_> = COLORS[..count].iter().map(|c| of(*c)).collect();
+            let (least, most) = (each.iter().min().unwrap(), each.iter().max().unwrap());
+            assert!(*least > 300 && most - least < most / 3, "{each:?}");
+            assert_eq!(image[3], 0, "the corner is clear");
+        }
+        // The microphone is on the left, and the screen on the right.
+        let two = render_glow(64, false, &[COLORS[0], COLORS[2]]);
+        let at = |x: usize| &two[(32 * 64 + x) * 4..][..3];
+        assert_eq!((at(6), at(57)), (&COLORS[0][..], &COLORS[2][..]));
+    }
+
+    /// Writes all looks to a picture: `KEYSTONE_LOOK=file.bmp cargo test zz_looks -- --ignored`
+    #[test]
+    #[ignore]
+    fn zz_looks() {
+        const ZOOM: usize = 6;
+        let (w, h) = (7 * 40 * ZOOM, 4 * 40 * ZOOM);
+        let mut out = vec![0u8; w * h * 4];
+        let sets = [
+            vec![],
+            vec![0],
+            vec![1],
+            vec![2],
+            vec![0, 1],
+            vec![0, 2],
+            vec![0, 1, 2],
+        ];
+        for (row, (size, light, paused)) in [
+            (20, true, false),
+            (20, false, false),
+            (20, true, true),
+            (32, true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (column, set) in sets.iter().enumerate() {
+                let colors: Vec<_> = set.iter().map(|i| COLORS[*i]).collect();
+                let image = match colors.is_empty() {
+                    true => render(size, Style::Tray { light, paused }),
+                    false => render_glow(size, paused, &colors),
+                };
+                let size = size as usize;
+                let back = if light { 32.0 } else { 238.0 };
+                for y in 0..40 * ZOOM {
+                    for x in 0..40 * ZOOM {
+                        let (px, py) = ((x / ZOOM).wrapping_sub(4), (y / ZOOM).wrapping_sub(4));
+                        let p = match px < size && py < size {
+                            true => &image[(py * size + px) * 4..][..4],
+                            false => &[0; 4],
+                        };
+                        let a = p[3] as f32 / 255.0;
+                        let to = ((row * 40 * ZOOM + y) * w + column * 40 * ZOOM + x) * 4;
+                        for c in 0..3 {
+                            out[to + 2 - c] = (p[c] as f32 * a + back * (1.0 - a)) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        let mut file = b"BM".to_vec();
+        for n in [
+            54 + out.len() as i32,
+            0,
+            54,
+            40,
+            w as i32,
+            -(h as i32),
+            1 | 32 << 16,
+        ] {
+            file.extend(n.to_le_bytes());
+        }
+        file.extend([0; 24]);
+        file.extend(out);
+        std::fs::write(std::env::var("KEYSTONE_LOOK").unwrap(), file).unwrap();
+    }
 }

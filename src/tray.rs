@@ -2,6 +2,7 @@ use crate::config::AppConfig;
 use crate::core::display;
 use crate::core::hotkeys::{self, HotkeyAction, HotkeyManager};
 use crate::core::hyperkey::HyperKeyEngine;
+use crate::core::in_use::InUse;
 use crate::core::keep_awake::{KeepAwakeEngine, KeepAwakeMode};
 use crate::core::launcher;
 use crate::icon;
@@ -44,6 +45,8 @@ const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
 const WTS_SESSION_UNLOCK: usize = 8;
 
 const WM_DIRECT_CHORD: u32 = WM_APP + 43;
+/// What uses the microphone, the camera or the screen changed.
+const WM_LIGHTS: u32 = WM_APP + 44;
 
 struct DaemonState {
     hwnd: HWND,
@@ -55,6 +58,7 @@ struct DaemonState {
     icon_active: HICON,
     icon_paused: HICON,
     light_mark: bool,
+    in_use: Vec<InUse>,
     icon_added: bool,
     /// The panel opened last, and whether it is the one with the controls.
     panel: Option<(std::process::Child, bool)>,
@@ -99,7 +103,7 @@ pub fn run_daemon(cfg: AppConfig, msgs: Messages, open_ui_on_start: bool) {
         }
 
         let light_mark = !taskbar_is_light();
-        let (icon_active, icon_paused) = create_icons(light_mark);
+        let (icon_active, icon_paused) = create_icons(light_mark, &[]);
         // Explorer broadcasts this when it (re)starts, which drops all tray icons.
         let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
 
@@ -120,6 +124,7 @@ pub fn run_daemon(cfg: AppConfig, msgs: Messages, open_ui_on_start: bool) {
                 icon_active,
                 icon_paused,
                 light_mark,
+                in_use: Vec::new(),
                 icon_added: false,
                 panel: None,
                 panel_closed_at: None,
@@ -136,7 +141,7 @@ pub fn run_daemon(cfg: AppConfig, msgs: Messages, open_ui_on_start: bool) {
             }
         });
         notes::init();
-        with_state(|st| lights::set_on(st.cfg.privacy_lights));
+        with_state(|st| lights::set_on(st.cfg.privacy_lights, st.hwnd, WM_LIGHTS));
 
         AppConfig::log("Keystone daemon started (headless tray mode)");
         if open_ui_on_start {
@@ -386,6 +391,14 @@ unsafe extern "system" fn daemon_wnd_proc(
             ensure_tray_icon(st);
             return true;
         }
+        if msg == WM_LIGHTS {
+            let before = std::mem::replace(&mut st.in_use, lights::found());
+            if lights::colors(&before) != lights::colors(&st.in_use) {
+                redraw_icon(st);
+            }
+            update_tray_icon(st);
+            return true;
+        }
         if msg == WM_SETTINGCHANGE {
             refresh_icon_theme(st);
             return false;
@@ -492,7 +505,7 @@ fn reload_daemon_config(st: &mut DaemonState) {
     st.awake.sync(&st.cfg);
     set_shortcuts(st, true);
     st.hyper.sync_config(&st.cfg);
-    lights::set_on(st.cfg.privacy_lights);
+    lights::set_on(st.cfg.privacy_lights, st.hwnd, WM_LIGHTS);
     unsafe { update_tray_icon(st) };
     update_timer(st);
 }
@@ -530,14 +543,22 @@ fn execute_action(st: &mut DaemonState, act: HotkeyAction) {
     }
 }
 
-fn tip_text(cfg: &AppConfig, awake: &KeepAwakeEngine) -> String {
-    let hyper = if cfg.hyper_key_enabled { "on" } else { "off" };
-    let mut tip = format!("Keystone\nHyper Key: {hyper}");
-    if awake.mode() != KeepAwakeMode::Off {
-        tip += &format!(
-            "\nKeep Awake: {}",
-            awake.mode().status_text().to_lowercase()
-        );
+fn tip_text(st: &DaemonState) -> String {
+    let hyper = match st.cfg.hyper_key_enabled {
+        true => "on",
+        false => "off",
+    };
+    let mut more = vec![format!("\nHyper Key: {hyper}")];
+    if st.awake.mode() != KeepAwakeMode::Off {
+        let left = st.awake.mode().status_text().to_lowercase();
+        more.push(format!("\nKeep Awake: {left}"));
+    }
+    let mut tip = format!("Keystone{}", lights::lines(&st.in_use));
+    for line in more {
+        // Windows shows no more than this.
+        if (tip.clone() + &line).encode_utf16().count() <= 127 {
+            tip += &line;
+        }
     }
     tip
 }
@@ -563,12 +584,12 @@ unsafe fn icon_data(st: &DaemonState) -> NOTIFYICONDATAW {
     } else {
         st.icon_paused
     };
-    copy_text(&mut nid.szTip, &tip_text(&st.cfg, &st.awake));
+    copy_text(&mut nid.szTip, &tip_text(st));
     nid
 }
 
 unsafe fn update_tray_icon(st: &mut DaemonState) {
-    let tip = tip_text(&st.cfg, &st.awake);
+    let tip = tip_text(st);
     if tip != st.tip {
         st.tip = tip;
         Shell_NotifyIconW(NIM_MODIFY, &icon_data(st));
@@ -581,9 +602,14 @@ unsafe fn refresh_icon_theme(st: &mut DaemonState) {
     if light_mark == st.light_mark {
         return;
     }
-    let old = (st.icon_active, st.icon_paused);
     st.light_mark = light_mark;
-    (st.icon_active, st.icon_paused) = create_icons(light_mark);
+    redraw_icon(st);
+}
+
+unsafe fn redraw_icon(st: &mut DaemonState) {
+    let old = (st.icon_active, st.icon_paused);
+    let colors = lights::colors(&st.in_use);
+    (st.icon_active, st.icon_paused) = create_icons(st.light_mark, &colors);
     Shell_NotifyIconW(NIM_MODIFY, &icon_data(st));
     DestroyIcon(old.0);
     DestroyIcon(old.1);
@@ -615,13 +641,15 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
-unsafe fn create_icons(light: bool) -> (HICON, HICON) {
+/// The icon while the Hyper Key is on, and while it is off.
+unsafe fn create_icons(light: bool, glow: &[[u8; 3]]) -> (HICON, HICON) {
     let size = GetSystemMetrics(SM_CXSMICON).max(16) as u32;
     let make = |paused| {
-        to_hicon(
-            &icon::render(size, icon::Style::Tray { light, paused }),
-            size,
-        )
+        let image = match glow.is_empty() {
+            true => icon::render(size, icon::Style::Tray { light, paused }),
+            false => icon::render_glow(size, paused, glow),
+        };
+        to_hicon(&image, size)
     };
     (make(false), make(true))
 }
