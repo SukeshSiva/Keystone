@@ -33,6 +33,7 @@
 | ⌨️ **Hyper Key** | Hold Caps Lock for Ctrl + Alt + Shift + Win, or any mix of them. |
 | 🚀 **App shortcuts** | Open or switch to any program, folder or link, for example with Hyper + N. |
 | 📝 **Sticky notes** | Frosted-glass notes in six colors that save as you type. |
+| 🟢 **Privacy lights** | Orbs show when an app uses your microphone, camera or screen, and which one. |
 | ☕ **Keep Awake** | Always, or for 30 minutes to 4 hours, with or without the screen. |
 
 ## Make your monitors match
@@ -98,6 +99,8 @@ Hold Caps Lock for shortcuts that no other app uses. A quick tap can still be Ca
 <b>Left-click</b> the tray icon. Search, color, archive and undo. Put notes on the desktop, keep them on top, and make task lists with Ctrl + L. Edits made to the <code>.md</code> files elsewhere are picked up. The brightness of your monitors is at the bottom, together or one by one. Keystone only talks to a monitor when you move its slider. The moon above it turns off the screens until you move the mouse or press a key, while the PC keeps running. They wake up dim, and turn off again if it was only a bump.
 <h3>Quick controls</h3>
 <b>Right-click</b> the tray icon for the Hyper Key, Keep Awake, your presets and your apps.
+<h3>Privacy lights</h3>
+A small orb sits at the top middle of the main screen while an app uses the microphone (green), the camera (orange) or the screen (blue). Point at it to see which app it is. The orbs make room for each other, let clicks through, and stay away while a full-screen app is in front. You can turn them off under Settings.
 </td>
 </tr>
 </table>
@@ -159,6 +162,7 @@ Colors are previewed live with the graphics card's color curves, and saved as an
 |---|---|
 | `src/tray.rs` | Tray icon, messages, shortcuts |
 | `src/notes.rs`, `src/note_files.rs` | Sticky notes and their `.md` files |
+| `src/lights.rs`, `src/core/in_use.rs` | Privacy lights, and finding out who uses the microphone, camera and screen |
 | `src/core/` | Hyper Key, displays, launcher, keep-awake, autostart |
 | `src/color/` | Color math, profiles, test screens and the guided match |
 | `src/ui/` | Panels, main window and theme |

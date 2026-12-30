@@ -7,6 +7,7 @@ mod core;
 mod glass;
 mod icon;
 mod ipc;
+mod lights;
 mod note_files;
 mod notes;
 mod tray;

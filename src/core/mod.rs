@@ -2,6 +2,7 @@ pub mod autostart;
 pub mod display;
 pub mod hotkeys;
 pub mod hyperkey;
+pub mod in_use;
 pub mod keep_awake;
 pub mod keep_off;
 pub mod launcher;

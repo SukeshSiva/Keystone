@@ -6,6 +6,7 @@ use crate::core::keep_awake::{KeepAwakeEngine, KeepAwakeMode};
 use crate::core::launcher;
 use crate::icon;
 use crate::ipc::{wide, Messages, DAEMON_WINDOW_CLASS};
+use crate::lights;
 use crate::notes;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -135,6 +136,7 @@ pub fn run_daemon(cfg: AppConfig, msgs: Messages, open_ui_on_start: bool) {
             }
         });
         notes::init();
+        with_state(|st| lights::set_on(st.cfg.privacy_lights));
 
         AppConfig::log("Keystone daemon started (headless tray mode)");
         if open_ui_on_start {
@@ -490,6 +492,7 @@ fn reload_daemon_config(st: &mut DaemonState) {
     st.awake.sync(&st.cfg);
     set_shortcuts(st, true);
     st.hyper.sync_config(&st.cfg);
+    lights::set_on(st.cfg.privacy_lights);
     unsafe { update_tray_icon(st) };
     update_timer(st);
 }

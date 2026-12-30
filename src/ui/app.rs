@@ -1122,6 +1122,14 @@ impl KeystoneUi {
             ) {
                 self.save_and_reload("Saved");
             }
+            if theme::toggle_row(
+                ui,
+                "Privacy lights",
+                "Green for the microphone, orange for the camera, blue for the screen",
+                &mut self.cfg.privacy_lights,
+            ) {
+                self.save_and_reload("Saved");
+            }
             let dir = AppConfig::config_dir();
             theme::setting_row(ui, "Settings folder", &dir.display().to_string(), |ui| {
                 if ui.button("Open").clicked() {

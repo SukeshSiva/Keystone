@@ -546,7 +546,7 @@ unsafe fn get_process_exe_name(pid: u32) -> Option<String> {
         .map(|n| n.to_string_lossy().to_string())
 }
 
-unsafe fn is_window_fullscreen(hwnd: HWND) -> bool {
+pub unsafe fn is_window_fullscreen(hwnd: HWND) -> bool {
     let mut cls = [0u16; 64];
     let len = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
     if len > 0 {

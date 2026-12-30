@@ -150,6 +150,8 @@ pub struct AppConfig {
     pub startup_preset_id: String,
     pub last_applied_preset_id: String,
     pub show_notifications: bool,
+    /// Orbs on the screen while the microphone, the camera or the screen is in use.
+    pub privacy_lights: bool,
 
     // Hyper Key (CapsLock dual-role engine)
     pub hyper_key_enabled: bool,
@@ -198,6 +200,7 @@ impl Default for AppConfig {
             startup_preset_id: String::new(),
             last_applied_preset_id: String::new(),
             show_notifications: true,
+            privacy_lights: true,
             hyper_key_enabled: true,
             hyper_key_tap_timeout_ms: 200,
             hyper_key_pause_in_fullscreen: true,

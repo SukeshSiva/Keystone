@@ -1255,7 +1255,7 @@ dependencies = [
 
 [[package]]
 name = "keystone-rs"
-version = "3.10.0"
+version = "3.11.0"
 dependencies = [
  "eframe",
  "quick-xml 0.37.5",

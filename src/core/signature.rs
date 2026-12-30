@@ -210,8 +210,13 @@ unsafe fn listed(path: &[u16], file: HANDLE, algorithm: &str) -> Option<String> 
     name
 }
 
-/// The company in the file's details. Anyone can write anything there.
+/// The company in the file's details.
 fn company(path: &Path) -> Option<String> {
+    detail(path, "CompanyName")
+}
+
+/// One of the file's details. Anyone can write anything there.
+pub fn detail(path: &Path, name: &str) -> Option<String> {
     let path = wide(&path.to_string_lossy());
     unsafe {
         let size = GetFileVersionInfoSizeW(path.as_ptr(), std::ptr::null_mut());
@@ -232,7 +237,7 @@ fn company(path: &Path) -> Option<String> {
             return None;
         }
         let (a, b) = (language.read_unaligned(), language.add(1).read_unaligned());
-        let (text, len) = query(&format!("\\StringFileInfo\\{a:04x}{b:04x}\\CompanyName"))?;
+        let (text, len) = query(&format!("\\StringFileInfo\\{a:04x}{b:04x}\\{name}"))?;
         let text = std::slice::from_raw_parts(text, len as usize);
         let text = String::from_utf16_lossy(text);
         let text = text.trim_end_matches('\0').trim();
