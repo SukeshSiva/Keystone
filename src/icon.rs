@@ -89,6 +89,8 @@ pub fn render_glow(size: u32, light: bool, paused: bool, colors: &[[u8; 3]]) -> 
     const SCALE: f32 = 0.48;
     /// The part at the edge of the icon where the glow fades out.
     const FADE: f32 = 0.33;
+    /// Where it ends. A bit outside of the icon, or its last pixels would be too faint to see.
+    const END: f32 = 0.54;
     let s = size as f32;
     let part = |dx: f32, dy: f32| {
         let turn = std::f32::consts::TAU;
@@ -115,11 +117,11 @@ pub fn render_glow(size: u32, light: bool, paused: bool, colors: &[[u8; 3]]) -> 
             };
             let (c, a) = match mark {
                 true => ([if light { 255 } else { 28 }; 3], 1.0),
-                // Fades out to the edge of the icon, which is as large as Windows lets it
-                // be. Most of the fading is far out, so that it can be seen from far away.
+                // Reaches all sides of the icon, which is as large as Windows lets it be.
+                // Most of the fading is far out, so that it can be seen from far away.
                 false => {
                     let far = (x.abs().powf(2.4) + y.abs().powf(2.4)).powf(1.0 / 2.4);
-                    let near = ((0.5 - far) / FADE).clamp(0.0, 1.0);
+                    let near = ((END - far) / FADE).clamp(0.0, 1.0);
                     // Light is brighter close to where it comes from.
                     let hot = 0.4 * (1.0 - d / 0.09).clamp(0.0, 1.0);
                     let c = part(x, y).map(|c| (c as f32 + (255.0 - c as f32) * hot) as u8);
@@ -195,6 +197,10 @@ mod tests {
             let (least, most) = (each.iter().min().unwrap(), each.iter().max().unwrap());
             assert!(*least > 300 && most - least < most / 3, "{each:?}");
             assert_eq!(image[3], 0, "the corner is clear");
+            // It can be seen up to the last pixel on every side.
+            for (x, y) in [(32, 0), (32, 63), (0, 32), (63, 32)] {
+                assert!(image[(y * 64 + x) * 4 + 3] > 50, "nothing at {x}, {y}");
+            }
             let strong = image.chunks(4).filter(|p| p[3] > 128).count();
             assert!(
                 strong > 64 * 64 * 2 / 5,
