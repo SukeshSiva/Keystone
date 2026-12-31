@@ -1,11 +1,8 @@
-//! Turns off the screens until the mouse or a key wakes them, while the PC keeps running.
-//! It has a process of its own, because Windows would put an idle PC to sleep: that is
-//! held off for as long as the screens are off, and no longer.
-//!
-//! They wake up dim. A bump of the desk isn't someone who is back, so without more than
-//! that they turn off again, like a phone. The user turns the brightness up again.
+//! Puts the monitors to sleep, like Windows does by itself: any key or move of the mouse wakes
+//! them, as bright as they were. The PC keeps running meanwhile. This has a process of its
+//! own, because Windows would put an idle PC to sleep: that is held off for as long as the
+//! screens are off, and no longer.
 
-use crate::color::{levels, monitors};
 use crate::config::AppConfig;
 use std::ffi::c_void;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -29,16 +26,9 @@ const STILL_WITHIN: Duration = Duration::from_secs(30);
 /// How long the screens get to turn off.
 const OFF_WITHIN: Duration = Duration::from_secs(15);
 
-/// In percent.
-const DIM: u32 = 10;
-const TICK: Duration = Duration::from_millis(100);
-/// Someone is back once the mouse or keyboard was used in this many ticks.
-const REAL_USE: u32 = 10;
-const NOBODY_AFTER: Duration = Duration::from_secs(30);
-
 const OFF: u32 = 0;
 
-/// Returns once someone is back.
+/// Returns once the screens are on again.
 pub fn run() -> i32 {
     unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
     let done = off_and_wait();
@@ -80,54 +70,13 @@ fn off_and_wait() -> Result<(), &'static str> {
 }
 
 fn stay_off(states: &Receiver<u32>) -> Result<(), &'static str> {
-    dim();
-    loop {
-        if !power_off() {
-            return Err("no window to ask from");
-        }
-        wait_until_back(states, OFF_WITHIN)?;
-        if someone_is_back(last_input, NOBODY_AFTER) {
-            return Ok(());
-        }
+    AppConfig::log("Turning off the screens");
+    if !power_off() {
+        return Err("no window to ask from");
     }
-}
-
-/// Uses the remembered levels, and only asks a monitor that has none.
-fn dim() {
-    let known = levels::load();
-    let known = &known;
-    let new = std::thread::scope(|s| {
-        let set = |m: monitors::Monitor| {
-            let was = known.get(&m.id).copied();
-            let was = was.or_else(|| monitors::read_backlight(&m))?;
-            let low = levels::dimmed(was, DIM);
-            monitors::write_backlight(&m, low.now).then_some((m.id, low))
-        };
-        let list = monitors::connected(|_, own| own.to_owned());
-        let threads: Vec<_> = list.into_iter().map(|m| s.spawn(move || set(m))).collect();
-        let done = threads.into_iter().filter_map(|t| t.join().ok().flatten());
-        done.collect::<levels::Levels>()
-    });
-    if !new.is_empty() {
-        levels::remember(new);
-    }
-}
-
-/// Watches until it was more than a bump, or until nothing happened for `nobody_after`.
-fn someone_is_back(input: impl Fn() -> u32, nobody_after: Duration) -> bool {
-    let (mut last, mut since, mut used) = (input(), Instant::now(), 0);
-    while since.elapsed() < nobody_after {
-        std::thread::sleep(TICK);
-        let now = input();
-        if now != last {
-            (last, since) = (now, Instant::now());
-            used += 1;
-            if used >= REAL_USE {
-                return true;
-            }
-        }
-    }
-    false
+    wait_until_on(states, OFF_WITHIN)?;
+    AppConfig::log("The screens are on again");
+    Ok(())
 }
 
 unsafe extern "system" fn display_state(
@@ -145,7 +94,7 @@ unsafe extern "system" fn display_state(
 
 /// Off first, then anything else. The state from before is told as well, so "on" alone
 /// means nothing.
-fn wait_until_back(states: &Receiver<u32>, off_within: Duration) -> Result<(), &'static str> {
+fn wait_until_on(states: &Receiver<u32>, off_within: Duration) -> Result<(), &'static str> {
     let until = Instant::now() + off_within;
     loop {
         let left = until.saturating_duration_since(Instant::now());
@@ -229,22 +178,12 @@ mod tests {
     #[test]
     fn waits_for_off_and_then_on() {
         let rx = told(&[1, 2, 0, 0, 1, 0]);
-        assert_eq!(wait_until_back(&rx, SOON), Ok(()));
+        assert_eq!(wait_until_on(&rx, SOON), Ok(()));
         assert_eq!(rx.try_recv(), Ok(0), "stopped at the first on after off");
     }
 
     #[test]
-    fn a_bump_is_nobody_but_moving_on_is_someone() {
-        let start = Instant::now();
-        let quiet = Duration::from_millis(400);
-        // The time of the last input, when it goes on for this long.
-        let used_for = |ms: u64| move || start.elapsed().as_millis().min(ms as u128) as u32;
-        assert!(!someone_is_back(used_for(300), quiet));
-        assert!(someone_is_back(used_for(60_000), quiet));
-    }
-
-    #[test]
     fn gives_up_when_the_screens_stay_on() {
-        assert!(wait_until_back(&told(&[1]), SOON).is_err());
+        assert!(wait_until_on(&told(&[1]), SOON).is_err());
     }
 }
