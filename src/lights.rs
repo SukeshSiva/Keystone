@@ -1,7 +1,8 @@
-//! Privacy lights: the tray icon glows while an app uses the microphone, the camera or the
-//! screen, in a color for each. Its tooltip tells which app it is.
+//! Privacy lights: a dot under the tray icon while an app uses the microphone, the camera or
+//! the screen, with a place and a color for each. Its tooltip tells which app it is.
 
 use crate::core::in_use::{InUse, Kind, Watcher, PAUSE};
+use crate::icon::Lights;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::Thread;
@@ -55,29 +56,31 @@ fn watch(window: usize, message: u32) {
     }
 }
 
-/// One color for each kind that is in use, always in the same order.
-pub fn colors(found: &[InUse]) -> Vec<[u8; 3]> {
-    [
-        (Kind::Microphone, [48, 209, 88]),
-        (Kind::Camera, [255, 149, 0]),
-        (Kind::Screen, [50, 155, 255]),
-    ]
-    .into_iter()
-    .filter(|(kind, _)| found.iter().any(|f| f.kind == *kind))
-    .map(|(_, color)| color)
-    .collect()
+/// The color of each kind that is in use, in its place.
+pub fn colors(found: &[InUse]) -> Lights {
+    [Kind::Microphone, Kind::Camera, Kind::Screen]
+        .map(|kind| found.iter().any(|f| f.kind == kind).then(|| color(kind)))
+}
+
+pub fn color(kind: Kind) -> [u8; 3] {
+    match kind {
+        Kind::Microphone => [48, 209, 88],
+        Kind::Camera => [255, 149, 0],
+        Kind::Screen => [50, 155, 255],
+    }
+}
+
+pub fn label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Microphone => "Microphone",
+        Kind::Camera => "Camera",
+        Kind::Screen => "Screen",
+    }
 }
 
 /// A line for each kind, short enough that all three fit in a tooltip.
 pub fn lines(found: &[InUse]) -> String {
-    let line = |f: &InUse| {
-        let label = match f.kind {
-            Kind::Microphone => "Microphone",
-            Kind::Camera => "Camera",
-            Kind::Screen => "Screen",
-        };
-        format!("\n{label}: {}", short(&f.apps.join(", ")))
-    };
+    let line = |f: &InUse| format!("\n{}: {}", label(f.kind), short(&f.apps.join(", ")));
     found.iter().map(line).collect()
 }
 
@@ -109,9 +112,12 @@ mod tests {
 
     #[test]
     fn each_kind_has_its_color() {
-        assert!(colors(&[]).is_empty());
+        assert_eq!(colors(&[]), [None; 3]);
         let two = [using(Kind::Screen, "a"), using(Kind::Microphone, "b")];
-        assert_eq!(colors(&two), [[48, 209, 88], [50, 155, 255]]);
+        assert_eq!(
+            colors(&two),
+            [Some([48, 209, 88]), None, Some([50, 155, 255])]
+        );
     }
 
     #[test]

@@ -83,58 +83,46 @@ pub fn render(size: u32, style: Style) -> Vec<u8> {
     out
 }
 
-/// The mark, smaller, with a glow around it that is split between one to three colors.
+/// What is lit under the mark: the microphone, the camera and the screen.
 #[allow(dead_code)]
-pub fn render_glow(size: u32, light: bool, paused: bool, colors: &[[u8; 3]]) -> Vec<u8> {
-    const SCALE: f32 = 0.48;
-    /// The part at the edge of the icon where the glow fades out.
-    const FADE: f32 = 0.33;
-    /// Where it ends. A bit outside of the icon, or its last pixels would be too faint to see.
-    const END: f32 = 0.54;
+pub type Lights = [Option<[u8; 3]>; 3];
+
+/// The mark with three places under it, always in the same order. One that is in use is a
+/// large dot in its color, and the others are small and faint, so that the place alone tells
+/// which one it is.
+#[allow(dead_code)]
+pub fn render_lights(size: u32, light: bool, paused: bool, lights: &Lights) -> Vec<u8> {
+    const SCALE: f32 = 0.80;
+    const MIDDLE: f32 = 0.30;
+    const DOTS: [f32; 3] = [0.16, 0.5, 0.84];
+    const DOTS_Y: f32 = 0.835;
     let s = size as f32;
-    let part = |dx: f32, dy: f32| {
-        let turn = std::f32::consts::TAU;
-        // From the bottom middle, clockwise. With three, the last is at the bottom.
-        let from = if colors.len() == 3 { turn / 6.0 } else { 0.0 };
-        let angle = ((-dx).atan2(dy) - from).rem_euclid(turn);
-        let at = angle / turn * colors.len() as f32;
-        colors[(at as usize).min(colors.len() - 1)]
-    };
+    let base = if light { 255 } else { 28 };
     let mut out = Vec::with_capacity((size * size * 4) as usize);
     for i in 0..size * size {
-        let (mut color, mut alpha) = ([0.0; 3], 0.0);
-        // Sixteen points in each pixel keep the lines between the colors smooth.
-        for n in 0..16 {
-            let x = ((i % size) as f32 + (n % 4) as f32 / 4.0 + 0.125) / s - 0.5;
-            let y = ((i / size) as f32 + (n / 4) as f32 / 4.0 + 0.125) / s - 0.5;
-            let d = mark_distance(x / SCALE + 0.5, y / SCALE + 0.5) * SCALE;
-            let mark = match paused {
-                true => {
-                    let half = (0.045f32).max(0.7 / s) * 0.8;
-                    (d + half).abs() <= half
-                }
-                false => d <= 0.0,
+        let x = ((i % size) as f32 + 0.5) / s;
+        let y = ((i / size) as f32 + 0.5) / s;
+        let d = mark_distance((x - 0.5) / SCALE + 0.5, (y - MIDDLE) / SCALE + 0.5) * SCALE;
+        let mark = if paused {
+            let half = (0.045f32).max(0.7 / s) * 0.9;
+            coverage((d + half).abs() - half, s)
+        } else {
+            coverage(d, s)
+        };
+        let (mut color, mut alpha) = ([base; 3], mark);
+        for (at, lit) in DOTS.into_iter().zip(lights) {
+            let far = ((x - at).powi(2) + (y - DOTS_Y).powi(2)).sqrt();
+            let (radius, c, strength) = match lit {
+                Some(c) => (0.155, *c, 1.0),
+                None => (0.075, [base; 3], 0.4),
             };
-            let (c, a) = match mark {
-                true => ([if light { 255 } else { 28 }; 3], 1.0),
-                // Reaches all sides of the icon, which is as large as Windows lets it be.
-                // Most of the fading is far out, so that it can be seen from far away.
-                false => {
-                    let far = (x.abs().powf(2.4) + y.abs().powf(2.4)).powf(1.0 / 2.4);
-                    let near = ((END - far) / FADE).clamp(0.0, 1.0);
-                    // Light is brighter close to where it comes from.
-                    let hot = 0.4 * (1.0 - d / 0.09).clamp(0.0, 1.0);
-                    let c = part(x, y).map(|c| (c as f32 + (255.0 - c as f32) * hot) as u8);
-                    (c, 1.0 - (1.0 - near).powi(2))
-                }
-            };
-            for (sum, c) in color.iter_mut().zip(c) {
-                *sum += c as f32 * a;
+            let a = coverage(far - radius, s) * strength;
+            if a > alpha {
+                (color, alpha) = (c, a);
             }
-            alpha += a;
         }
-        out.extend(color.map(|c| (c / f32::max(alpha, 0.001)).round() as u8));
-        out.push((alpha / 16.0 * 255.0).round() as u8);
+        out.extend(color);
+        out.push((alpha * 255.0).round() as u8);
     }
     out
 }
@@ -188,29 +176,29 @@ mod tests {
 
     const COLORS: [[u8; 3]; 3] = [[48, 209, 88], [255, 149, 0], [50, 155, 255]];
 
+    fn lit(which: &[usize]) -> Lights {
+        [0, 1, 2].map(|i| which.contains(&i).then_some(COLORS[i]))
+    }
+
     #[test]
-    fn the_glow_is_split_evenly() {
-        for count in 1..=3 {
-            let image = render_glow(64, true, false, &COLORS[..count]);
-            let of = |c: [u8; 3]| image.chunks(4).filter(|p| p[..3] == c && p[3] > 0).count();
-            let each: Vec<_> = COLORS[..count].iter().map(|c| of(*c)).collect();
-            let (least, most) = (each.iter().min().unwrap(), each.iter().max().unwrap());
-            assert!(*least > 300 && most - least < most / 3, "{each:?}");
-            assert_eq!(image[3], 0, "the corner is clear");
-            // It can be seen up to the last pixel on every side.
-            for (x, y) in [(32, 0), (32, 63), (0, 32), (63, 32)] {
-                assert!(image[(y * 64 + x) * 4 + 3] > 50, "nothing at {x}, {y}");
+    fn each_light_has_its_own_place() {
+        for size in [16, 20, 24, 32] {
+            for which in [&[0][..], &[1], &[2], &[0, 2], &[0, 1, 2]] {
+                let image = render_lights(size, true, false, &lit(which));
+                for (i, color) in COLORS.iter().enumerate() {
+                    let of = image.chunks(4).enumerate();
+                    let of = of.filter(|(_, p)| p[..3] == *color && p[3] > 128);
+                    let places: Vec<_> = of.map(|(n, _)| n as u32 % size * 3 / size).collect();
+                    assert_eq!(places.is_empty(), !which.contains(&i), "{size} {which:?}");
+                    assert!(places.iter().all(|p| *p == i as u32), "{size} {which:?}");
+                    let least = (size * size) as usize / 20;
+                    assert!(
+                        places.is_empty() || places.len() >= least,
+                        "{size}: too small"
+                    );
+                }
             }
-            let strong = image.chunks(4).filter(|p| p[3] > 128).count();
-            assert!(
-                strong > 64 * 64 * 2 / 5,
-                "only {strong} can be seen from afar"
-            );
         }
-        // The microphone is on the left, and the screen on the right.
-        let two = render_glow(64, true, false, &[COLORS[0], COLORS[2]]);
-        let at = |x: usize| &two[(32 * 64 + x) * 4..][..3];
-        assert_eq!((at(6), at(57)), (&COLORS[0][..], &COLORS[2][..]));
     }
 
     /// Writes all looks to a picture: `KEYSTONE_LOOK=file.bmp cargo test zz_looks -- --ignored`
@@ -230,7 +218,7 @@ mod tests {
             vec![0, 1, 2],
         ];
         for (row, (size, light, paused)) in [
-            (20, true, false),
+            (16, true, false),
             (20, false, false),
             (20, true, true),
             (32, true, false),
@@ -239,10 +227,9 @@ mod tests {
         .enumerate()
         {
             for (column, set) in sets.iter().enumerate() {
-                let colors: Vec<_> = set.iter().map(|i| COLORS[*i]).collect();
-                let image = match colors.is_empty() {
+                let image = match set.is_empty() {
                     true => render(size, Style::Tray { light, paused }),
-                    false => render_glow(size, light, paused, &colors),
+                    false => render_lights(size, light, paused, &lit(set)),
                 };
                 let size = size as usize;
                 let back = if light { 32.0 } else { 238.0 };

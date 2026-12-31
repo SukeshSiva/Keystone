@@ -9,12 +9,14 @@ Keystone
   --ui                   Open the full app
   --color                Open the color calibration
   --new-note             Add a sticky note
+  --video [LINK]         Open the video downloads
   --launch NAME          Open one of your apps
   --list                 List monitors
   --list-presets         List display presets
   --preset NAME          Apply a display preset
   --cycle                Apply the next preset
   --toggle, --on, --off  Switch the selected monitors
+  --clean-keyboard [SEC] Turn the keyboard off for a while, to clean it
   --screens-off          Turn off the screens until the mouse or a key wakes them
   --awake-on, --awake-off, --awake-toggle
   --awake-for MINUTES    Stay awake for a while
@@ -49,12 +51,19 @@ pub struct CliArgs {
     pub startup_change: Option<String>,
     /// Turns off what is set to "Always off" again. Started by a scheduled task.
     pub startup_check: bool,
+    /// The video downloads, with a link to look at or an empty text.
+    pub video: Option<String>,
+    /// One video download, and getting the tools for them. Started by the controls.
+    pub video_job: Option<String>,
+    pub video_setup: bool,
+    /// Turns the keyboard off for this many seconds.
+    pub clean_keyboard: Option<u32>,
 }
 
 impl CliArgs {
     pub fn parse() -> Self {
         let mut out = Self::default();
-        let mut it = std::env::args().skip(1);
+        let mut it = std::env::args().skip(1).peekable();
         while let Some(raw) = it.next() {
             let a = raw.to_lowercase();
             match a.as_str() {
@@ -81,6 +90,19 @@ impl CliArgs {
                 "--help" | "-h" | "/?" => out.help = true,
                 "--preset" => out.preset = it.next(),
                 "--launch" => out.launch = it.next(),
+                "--video-job" => out.video_job = it.next(),
+                "--video" => {
+                    let link = it.next_if(|a| !a.starts_with("--"));
+                    out.video = Some(link.unwrap_or_default());
+                }
+                "--video-setup" => out.video_setup = true,
+                "--clean-keyboard" => {
+                    let time = it.next_if(|a| !a.starts_with("--"));
+                    out.clean_keyboard = Some(clean_time(time.as_deref()));
+                }
+                _ if a.starts_with("--clean-keyboard=") => {
+                    out.clean_keyboard = Some(clean_time(a.split('=').nth(1)));
+                }
                 "--startup-check" => out.startup_check = true,
                 "--startup-change" => out.startup_change = it.next(),
                 _ if raw.to_lowercase().starts_with("--preset=") => {
@@ -114,6 +136,12 @@ impl CliArgs {
             || self.preset.is_some()
             || self.launch.is_some()
     }
+}
+
+/// Always a time that ends soon enough, whatever was typed.
+fn clean_time(typed: Option<&str>) -> u32 {
+    let seconds = typed.and_then(|t| t.trim().parse().ok());
+    seconds.unwrap_or(30).clamp(5, crate::core::key_block::MOST)
 }
 
 pub fn run_cli(args: &CliArgs, cfg: &mut AppConfig, msgs: &Messages) -> i32 {

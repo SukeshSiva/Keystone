@@ -4,15 +4,20 @@
 use super::note_text;
 use crate::color::{levels, monitors};
 use crate::config::{unix_now, AppConfig};
+use crate::core::in_use::InUse;
 use crate::core::keep_awake::KeepAwakeMode;
-use crate::core::{display, launcher};
+use crate::core::{display, launcher, screen_timer};
 use crate::glass;
 use crate::ipc::{self, Messages};
+use crate::lights;
 use crate::note_files;
 use crate::note_format::{self, Choice};
 use crate::notes::{self, Note};
+use crate::ui::awake_monitors;
 use crate::ui::brightness::Brightness;
+use crate::ui::clean;
 use crate::ui::theme::{self, glyph};
+use crate::ui::video::Videos;
 use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, RichText, Sense, Vec2};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -25,7 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetWindowPos, SWP_NOSIZE, SWP_NOZORDER,
 };
 
-pub const SIZE: [f32; 2] = [360.0, 540.0];
+pub const SIZE: [f32; 2] = [360.0, 600.0];
 
 pub fn title(controls: bool) -> &'static str {
     if controls {
@@ -61,6 +66,10 @@ pub struct Panel {
     undo: Option<Undo>,
     /// Only next to the notes, so that the controls leave the monitors alone.
     brightness: Option<Brightness>,
+    /// The times to clean the keyboard are shown.
+    cleaning: bool,
+    /// The video downloads, while they fill the controls.
+    videos: Option<Videos>,
 }
 
 struct Undo {
@@ -108,9 +117,16 @@ impl Panel {
             search: String::new(),
             undo: None,
             brightness,
+            cleaning: false,
+            videos: None,
         };
         panel.refresh_notes();
         panel
+    }
+
+    pub fn open_videos(&mut self, link: &str) {
+        self.error = None;
+        self.videos = Some(Videos::open(link));
     }
 
     fn refresh_notes(&mut self) {
@@ -290,6 +306,31 @@ fn place_window(title: &str) {
     }
 }
 
+/// Which apps use the microphone, the camera or the screen, in the colors of the tray icon.
+pub(super) fn in_use(ui: &mut egui::Ui, found: &[InUse]) {
+    let small = |text: &str, color| RichText::new(text).size(12.0).color(color);
+    if found.is_empty() {
+        let text = "No app is using your mic, camera or screen";
+        ui.label(small(text, theme::TEXT_MUTED));
+    }
+    let row = Vec2::new(ui.available_width(), 18.0);
+    for f in found {
+        let left = egui::Layout::left_to_right(egui::Align::Center);
+        ui.allocate_ui_with_layout(row, left, |ui| {
+            let (dot, _) = ui.allocate_exact_size(Vec2::new(10.0, 18.0), Sense::hover());
+            let [r, g, b] = lights::color(f.kind);
+            let color = Color32::from_rgb(r, g, b);
+            ui.painter().circle_filled(dot.center(), 4.0, color);
+            ui.label(small(lights::label(f.kind), theme::TEXT_SECONDARY));
+            let apps = f.apps.join(", ");
+            let name = theme::bold(&apps, 12.5);
+            ui.add(egui::Label::new(name).truncate())
+                .on_hover_text(apps);
+        });
+    }
+    ui.add_space(2.0);
+}
+
 fn tile(ui: &mut egui::Ui, width: f32, g: &str, title: &str, detail: &str, on: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 78.0), Sense::click());
     let (bg, fg, sub) = if on {
@@ -334,6 +375,25 @@ fn tile(ui: &mut egui::Ui, width: f32, g: &str, title: &str, detail: &str, on: b
     text(61.0, detail, FontId::proportional(12.0), sub);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, title));
     resp.clicked()
+}
+
+/// A smaller tile for something that is done once, with its icon next to its name.
+fn tool(ui: &mut egui::Ui, width: f32, g: &str, title: &str, open: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 42.0), Sense::click());
+    let bg = match open || resp.hovered() || resp.has_focus() {
+        true => theme::CARD_HOVER,
+        false => theme::CARD_BG,
+    };
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, CornerRadius::same(10), bg);
+    let at = |x: f32| egui::pos2(rect.left() + x, rect.center().y);
+    let left = egui::Align2::LEFT_CENTER;
+    let icon = FontId::new(15.0, theme::icons());
+    p.text(at(12.0), left, g, icon, theme::TEXT_SECONDARY);
+    let font = FontId::new(13.0, theme::semibold());
+    p.text(at(36.0), left, title, font, theme::TEXT_PRIMARY);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+    resp
 }
 
 /// Like `note_colors`, for formatted text.
@@ -602,7 +662,11 @@ impl eframe::App for Panel {
             .data_mut(|d| d.remove_temp::<bool>(menu_shown()))
             .is_some();
         if !menu && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.reading.is_some() {
+            if let Some(v) = &mut self.videos {
+                if !v.back() {
+                    self.videos = None;
+                }
+            } else if self.reading.is_some() {
                 self.stop_reading();
             } else if !self.search.is_empty() {
                 self.search.clear();
@@ -626,6 +690,9 @@ impl eframe::App for Panel {
             self.save_draft();
         }
         if self.controls {
+            // Looks while this window is open. There is no window to tell: it draws anyway.
+            // So it also works for those who don't want the lights in the tray all the time.
+            lights::set_on(true, std::ptr::null_mut(), 0);
             self.refresh_config();
         } else {
             self.refresh_notes();
@@ -660,6 +727,12 @@ impl eframe::App for Panel {
 
 impl Panel {
     fn draw_controls(&mut self, ui: &mut egui::Ui) {
+        if let Some(v) = &mut self.videos {
+            if v.show(ui) {
+                self.videos = None;
+            }
+            return;
+        }
         ui.horizontal(|ui| {
             ui.image((self.logo.id(), Vec2::splat(24.0)));
             ui.label(theme::bold("Keystone", 15.0));
@@ -681,31 +754,101 @@ impl Panel {
     }
 
     fn quick_controls(&mut self, ui: &mut egui::Ui) {
+        in_use(ui, &lights::found());
         self.tiles(ui);
-
-        ui.add_space(8.0);
-        ui.label(theme::bold("Stay awake for", 13.5));
-        ui.horizontal(|ui| {
-            for (mins, label) in [
-                (30u64, "30 min"),
-                (60, "1 hour"),
-                (120, "2 hours"),
-                (240, "4 hours"),
-            ] {
-                if ui.button(label).clicked()
-                    && self.change_config(|c| {
-                        c.keep_awake_always_on = false;
-                        c.keep_awake_until = unix_now() + mins * 60;
-                    })
-                {
-                    ipc::notify_daemon(self.msgs.awake_toggle, 0, 0);
-                }
-            }
-        });
+        self.awake_card(ui);
+        self.tools(ui);
         self.shortcuts(ui);
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).size(12.0).color(theme::RED));
         }
+    }
+
+    /// All there is to Keep Awake: for how long, and what the monitors do meanwhile.
+    fn awake_card(&mut self, ui: &mut egui::Ui) {
+        let on = KeepAwakeMode::from_config(&self.cfg) != KeepAwakeMode::Off;
+        let stay_on = self.cfg.keep_awake_keep_screen_on;
+        let (mut minutes, mut change) = (None, None);
+        let card = theme::card_frame().inner_margin(Margin::symmetric(12, 10));
+        card.show(ui, |ui| {
+            ui.label(theme::bold("Stay awake for", 13.0));
+            let times = [
+                (30, "30 min"),
+                (60, "1 hour"),
+                (120, "2 hours"),
+                (240, "4 hours"),
+            ];
+            minutes = theme::equal_buttons(ui, &times);
+            // Only counts while Keep Awake is on, so it is gray without it.
+            let rows = ui.add_enabled_ui(on, |ui| {
+                change = awake_monitors::rows(ui, stay_on, screen_timer::get());
+            });
+            if !on {
+                let tip = "Turn on Keep Awake to choose what the monitors do meanwhile.";
+                rows.response.on_hover_text(tip).on_disabled_hover_text(tip);
+            }
+        });
+        if let Some(m) = minutes {
+            let until = |c: &mut AppConfig| {
+                c.keep_awake_always_on = false;
+                c.keep_awake_until = unix_now() + m * 60;
+            };
+            if self.change_config(until) {
+                ipc::notify_daemon(self.msgs.awake_toggle, 0, 0);
+            }
+        }
+        let Some(change) = change else { return };
+        if !change.set_timer() {
+            self.error = Some("Windows didn't take the new time.".into());
+        } else if self.change_config(|c| change.apply(c)) {
+            ipc::notify_daemon(self.msgs.awake_toggle, 0, 0);
+        }
+    }
+
+    /// Each runs only from the click until it is done.
+    fn tools(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.label(theme::bold("Tools", 13.5));
+        let width = (ui.available_width() - 8.0) / 2.0;
+        ui.horizontal(|ui| {
+            if tool(ui, width, glyph::DOWNLOAD, "Download video", false)
+                .on_hover_text("Instagram, YouTube, Facebook and more")
+                .clicked()
+            {
+                self.open_videos("");
+            }
+            if tool(ui, width, glyph::CLEAN, "Clean keyboard", self.cleaning)
+                .on_hover_text("Turns the keyboard off for a while, so you can wipe it")
+                .clicked()
+            {
+                self.cleaning = !self.cleaning;
+            }
+        });
+        if self.cleaning {
+            if let Some(seconds) = clean::choices(ui) {
+                match super::clean_keyboard(seconds) {
+                    Ok(()) => self.close(ui.ctx()),
+                    Err(e) => self.error = Some(format!("Couldn't start: {e}")),
+                }
+            }
+        }
+        ui.horizontal(|ui| {
+            if tool(ui, width, glyph::MOON, "Screens off", false)
+                .on_hover_text("Until you move the mouse or press a key. The PC keeps running")
+                .clicked()
+            {
+                self.screens_off(ui.ctx());
+            }
+            if tool(ui, width, glyph::COLOR, "Match colors", false)
+                .on_hover_text("Makes your monitors look alike")
+                .clicked()
+            {
+                match super::open_window("--color") {
+                    Ok(()) => self.close(ui.ctx()),
+                    Err(e) => self.error = Some(format!("Couldn't open it: {e}")),
+                }
+            }
+        });
     }
 
     fn open_app(&mut self, ctx: &egui::Context) {
@@ -1192,6 +1335,46 @@ mod tests {
     }
 
     #[test]
+    fn the_apps_in_use_are_named_with_their_color() {
+        use crate::core::in_use::Kind;
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let using = |kind, app: &str| InUse {
+            kind,
+            apps: vec![app.into(), "Zoom".into()],
+        };
+        let shown = |found: &[InUse]| {
+            let out = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| in_use(ui, found));
+            });
+            let (mut texts, mut dots) = (Vec::new(), Vec::new());
+            for s in out.shapes {
+                match s.shape {
+                    egui::Shape::Text(t) => texts.push(t.galley.text().to_owned()),
+                    egui::Shape::Circle(c) => dots.push(c.fill),
+                    _ => {}
+                }
+            }
+            (texts, dots)
+        };
+        let (texts, dots) = shown(&[
+            using(Kind::Microphone, "Discord"),
+            using(Kind::Screen, "OBS"),
+        ]);
+        assert_eq!(
+            texts,
+            ["Microphone", "Discord, Zoom", "Screen", "OBS, Zoom"]
+        );
+        let colors = [
+            Color32::from_rgb(48, 209, 88),
+            Color32::from_rgb(50, 155, 255),
+        ];
+        assert_eq!(dots, colors);
+        let (texts, dots) = shown(&[]);
+        assert!(texts.len() == 1 && dots.is_empty());
+    }
+
+    #[test]
     fn the_right_click_menu_formats_the_text() {
         let ctx = egui::Context::default();
         theme::apply_theme(&ctx);
@@ -1228,5 +1411,122 @@ mod tests {
         screen.choose(at + Vec2::new(0.0, 18.0), "Cut");
         assert_eq!(screen.panel.draft, "- one two\n## three");
         assert!(screen.panel.unsaved.is_some());
+    }
+
+    #[test]
+    fn everything_in_the_controls_has_its_place() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let mut panel = Panel::new(&ctx, Messages::register(), true);
+        panel.cfg.keep_awake_always_on = true;
+        panel.cfg.keep_awake_keep_screen_on = false;
+        panel.cleaning = true;
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, SIZE.into())),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                let frame = egui::Frame::new().inner_margin(Margin::same(16));
+                let all = egui::CentralPanel::default().frame(frame);
+                all.show(ctx, |ui| panel.quick_controls(ui));
+            });
+            let shapes = out.shapes.into_iter();
+            texts = shapes
+                .filter_map(|s| match s.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+        }
+        // From top to bottom, and nothing next to the window.
+        let mut last = 0.0;
+        for label in [
+            "Keep Awake",
+            "Stay awake for",
+            "4 hours",
+            "Monitors",
+            "Sleep after",
+            "Tools",
+            "Clean keyboard",
+            "5 min",
+            "Match colors",
+        ] {
+            let place = texts.iter().find(|t| t.0 == label);
+            let rect = place.unwrap_or_else(|| panic!("no {label} in {texts:?}")).1;
+            assert!(rect.top() > last, "{label} is too high up");
+            assert!(
+                rect.left() >= 16.0 && rect.right() <= 344.0,
+                "{label}: {rect}"
+            );
+            last = rect.top();
+        }
+    }
+
+    /// Saves settings and changes the screen timer of Windows for a moment, so give it an
+    /// APPDATA of its own.
+    #[test]
+    #[ignore]
+    fn zz_the_monitors_choice_is_saved() {
+        let before = screen_timer::get().unwrap();
+        let start = |c: &mut AppConfig| {
+            c.keep_awake_always_on = true;
+            c.keep_awake_keep_screen_on = true;
+        };
+        AppConfig::update(start).unwrap();
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        theme::compact(&ctx);
+        let mut panel = Panel::new(&ctx, Messages::register(), true);
+        let mut time = 0.0;
+        let mut frame = |events: Vec<Event>| {
+            time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, SIZE.into())),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| panel.quick_controls(ui));
+            });
+            let texts = out.shapes.into_iter().filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.visual_bounding_rect().center(),
+                )),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>()
+        };
+        let mut click = |label: &str| {
+            (0..8).for_each(|_| drop(frame(vec![])));
+            let texts = frame(vec![]);
+            let place = texts.iter().find(|t| t.0 == label);
+            let pos = place.unwrap_or_else(|| panic!("no {label} in {texts:?}")).1;
+            frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+            }
+            let saved = AppConfig::load().0.keep_awake_keep_screen_on;
+            (saved, screen_timer::get().unwrap())
+        };
+        let slept = click("Sleep");
+        click(&screen_timer::label(before));
+        let new = if before == 15 { 30 } else { 15 };
+        let picked = click(&screen_timer::label(new));
+        assert!(screen_timer::set(before));
+        let stayed = click("Stay on");
+        assert_eq!(slept, (false, before));
+        assert_eq!(picked, (false, new));
+        assert_eq!(stayed, (true, before));
     }
 }

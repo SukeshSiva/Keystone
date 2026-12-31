@@ -1,4 +1,5 @@
 use crate::config::{normalize_exe_name, with_held, AppConfig};
+use crate::ipc::wide;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -23,7 +24,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetMessageW,
+    CallNextHookEx, DispatchMessageW, FindWindowW, GetClassNameW, GetForegroundWindow, GetMessageW,
     GetWindowRect, GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW, SetTimer,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
     LLKHF_EXTENDED, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
@@ -284,6 +285,11 @@ unsafe fn set_hook() -> HHOOK {
 /// The new hook comes before the old one goes, and what is held stays held, so this can
 /// happen in the middle of a shortcut.
 unsafe fn refresh_hook(state: &HookState) {
+    // The hook set last goes first, and while the keyboard is cleaned that has to be the other.
+    let cleaning = wide(super::key_block::TITLE);
+    if !FindWindowW(std::ptr::null(), cleaning.as_ptr()).is_null() {
+        return;
+    }
     let new = set_hook();
     if !new.is_null() {
         swap_hook(state, new as usize);

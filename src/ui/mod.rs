@@ -1,6 +1,8 @@
 pub mod app;
 pub mod app_icon;
+mod awake_monitors;
 pub mod brightness;
+mod clean;
 pub mod color;
 pub mod color_card;
 mod note_text;
@@ -8,9 +10,10 @@ pub mod panel;
 pub mod slider;
 pub mod startup;
 pub mod theme;
+mod video;
 
 use crate::config::AppConfig;
-use crate::core::launcher;
+use crate::core::{key_block, launcher};
 use crate::glass;
 use crate::icon;
 use crate::ipc::{self, wide, Messages};
@@ -21,9 +24,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    PostMessageW, SetForegroundWindow, ShowWindow, ShowWindowAsync, SW_RESTORE, SW_SHOWMINNOACTIVE,
-    WM_CLOSE,
+    AllowSetForegroundWindow, EnumWindows, FindWindowW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, ShowWindowAsync,
+    SW_RESTORE, SW_SHOWMINNOACTIVE, WM_CLOSE,
 };
 
 const UI_TITLE: &str = "Keystone";
@@ -97,6 +100,7 @@ pub fn close_windows() {
             COLOR_TITLE,
             panel::title(true),
             panel::title(false),
+            key_block::TITLE,
         ];
         if titles.contains(&title.as_str()) {
             let mut id = 0;
@@ -120,7 +124,14 @@ pub fn close_windows() {
 /// Starts Keystone once more for one of its other windows.
 fn open_window(arg: &str) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
-    std::process::Command::new(exe).arg(arg).spawn().map(|_| ())
+    let child = std::process::Command::new(exe).arg(arg).spawn()?;
+    unsafe { AllowSetForegroundWindow(child.id()) };
+    Ok(())
+}
+
+/// Turns the keyboard off for a while, to clean it.
+fn clean_keyboard(seconds: u32) -> std::io::Result<()> {
+    open_window(&format!("--clean-keyboard={seconds}"))
 }
 
 fn window_icon() -> egui::IconData {
@@ -192,7 +203,36 @@ pub fn run_color(cfg: AppConfig) -> eframe::Result<()> {
     )
 }
 
-pub fn run_panel(msgs: Messages, controls: bool) -> eframe::Result<()> {
+/// Counts down while the keyboard is off. Nothing of it is left when the window closes.
+pub fn run_clean(seconds: u32) -> eframe::Result<()> {
+    let Some(_mutex) = single_instance("Local\\KeystoneRs_Clean_SingleInstance_v1") else {
+        bring_back(key_block::TITLE);
+        return Ok(());
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(key_block::TITLE)
+            .with_icon(window_icon())
+            .with_transparent(true)
+            .with_inner_size(clean::SIZE)
+            .with_resizable(false)
+            .with_decorations(false)
+            .with_always_on_top(),
+        centered: true,
+        ..Default::default()
+    };
+    eframe::run_native(
+        key_block::TITLE,
+        options,
+        Box::new(move |cc| {
+            theme::apply_theme(&cc.egui_ctx);
+            Ok(Box::new(clean::CleanWindow::new(seconds)))
+        }),
+    )
+}
+
+/// With the video downloads open if there is a link for them, which can be empty.
+pub fn run_panel(msgs: Messages, controls: bool, video: Option<String>) -> eframe::Result<()> {
     let Some(_mutex) = single_instance(if controls {
         "Local\\KeystoneRs_Controls_SingleInstance_v1"
     } else {
@@ -218,7 +258,11 @@ pub fn run_panel(msgs: Messages, controls: bool) -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             theme::apply_theme(&cc.egui_ctx);
-            Ok(Box::new(panel::Panel::new(&cc.egui_ctx, msgs, controls)))
+            let mut panel = panel::Panel::new(&cc.egui_ctx, msgs, controls);
+            if let Some(link) = video {
+                panel.open_videos(&link);
+            }
+            Ok(Box::new(panel))
         }),
     )
 }

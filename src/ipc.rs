@@ -1,9 +1,12 @@
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows_sys::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_MOUSE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -147,6 +150,27 @@ const UNICODE_TEXT: u32 = 13;
 /// Whether there is text to paste.
 pub fn has_text() -> bool {
     unsafe { IsClipboardFormatAvailable(UNICODE_TEXT) != 0 }
+}
+
+/// The text on the clipboard, if it isn't longer than a page or so.
+pub fn read_text() -> Option<String> {
+    unsafe {
+        if !has_text() || OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let memory = GetClipboardData(UNICODE_TEXT);
+        let from = GlobalLock(memory) as *const u16;
+        let mut text = None;
+        if !from.is_null() {
+            let most = (GlobalSize(memory) / 2).min(4000);
+            let all = std::slice::from_raw_parts(from, most);
+            let end = all.iter().position(|&c| c == 0);
+            text = end.map(|n| String::from_utf16_lossy(&all[..n]));
+            GlobalUnlock(memory);
+        }
+        CloseClipboard();
+        text
+    }
 }
 
 /// Puts text on the clipboard. Returns whether that worked.

@@ -1,3 +1,4 @@
+use crate::color::{levels, monitors};
 use crate::config::{
     format_vk, normalize_exe_name, unix_now, AppConfig, AppShortcut, DisplayPreset,
 };
@@ -6,11 +7,16 @@ use crate::core::display::{self, MonitorInfo};
 use crate::core::hotkeys::{self, HotkeyAction};
 use crate::core::keep_awake::KeepAwakeMode;
 use crate::core::launcher::{self, RunningProcess};
+use crate::core::screen_timer;
 use crate::ipc::{self, Messages};
+use crate::lights;
 use crate::note_files;
+use crate::ui::awake_monitors;
+use crate::ui::brightness::Brightness;
 use crate::ui::color_card::ColorCard;
 use crate::ui::startup::StartupPage;
 use crate::ui::theme::{self, glyph};
+use crate::ui::video::Videos;
 use eframe::egui::{self, Margin, RichText, Vec2};
 use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LWIN, VK_RWIN};
@@ -21,6 +27,8 @@ enum Tab {
     HyperKey,
     Apps,
     Notes,
+    Videos,
+    Tools,
     Startup,
     Settings,
 }
@@ -51,6 +59,9 @@ pub struct KeystoneUi {
     autostart_on: bool,
     color: ColorCard,
     startup: StartupPage,
+    /// From the first look at the monitors on. It leaves them alone until a slider moves.
+    brightness: Option<Brightness>,
+    videos: Option<Videos>,
 
     // Modals
     show_proc_picker: bool,
@@ -95,6 +106,8 @@ impl KeystoneUi {
             autostart_on,
             color: ColorCard::default(),
             startup: StartupPage::default(),
+            brightness: None,
+            videos: None,
             show_proc_picker: false,
             pick_target: false,
             renaming: None,
@@ -137,6 +150,7 @@ impl KeystoneUi {
     }
 
     fn refresh_monitors(&mut self) {
+        self.keep_brightness();
         self.monitors = display::get_monitors(&mut self.cfg, true);
         self.status = format!("Detected {} display(s)", self.monitors.len());
     }
@@ -393,6 +407,8 @@ impl eframe::App for KeystoneUi {
                     (Tab::HyperKey, glyph::KEYBOARD, "Hyper Key"),
                     (Tab::Apps, glyph::APPS, "App shortcuts"),
                     (Tab::Notes, glyph::NOTE, "Sticky notes"),
+                    (Tab::Videos, glyph::DOWNLOAD, "Videos"),
+                    (Tab::Tools, glyph::TOOLS, "Tools"),
                     (Tab::Startup, glyph::POWER, "Startup"),
                     (Tab::Settings, glyph::SETTINGS, "Settings"),
                 ] {
@@ -400,6 +416,11 @@ impl eframe::App for KeystoneUi {
                         if tab == Tab::Startup && self.tab != tab {
                             self.startup.refresh();
                         }
+                        if tab == Tab::Videos && self.tab != tab {
+                            self.videos = Some(Videos::open(""));
+                        }
+                        // Only looks while that page is shown.
+                        lights::set_on(tab == Tab::Tools, std::ptr::null_mut(), 0);
                         self.tab = tab;
                         self.status.clear();
                         self.undo = None;
@@ -432,6 +453,13 @@ impl eframe::App for KeystoneUi {
                     }),
             )
             .show(ctx, |ui| {
+                // Its lists scroll by themselves.
+                if let (Tab::Videos, Some(v)) = (self.tab, &mut self.videos) {
+                    let room = ui.available_size();
+                    let size = Vec2::new((room.x - 12.0).min(860.0), room.y);
+                    ui.allocate_ui(size, |ui| v.page(ui));
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -448,6 +476,8 @@ impl eframe::App for KeystoneUi {
                             Tab::HyperKey => self.draw_hyper_tab(ui),
                             Tab::Apps => self.draw_apps_tab(ui),
                             Tab::Notes => self.draw_notes_tab(ui),
+                            Tab::Videos => {}
+                            Tab::Tools => self.draw_tools_tab(ui),
                             Tab::Startup => {
                                 let address = &self.cfg.startup_list_address;
                                 if let Some(m) = self.startup.draw(ui, address) {
@@ -477,6 +507,7 @@ impl eframe::App for KeystoneUi {
             ipc::notify_daemon(self.msgs.recording, 0, 0);
         }
         self.color.finish();
+        self.keep_brightness();
         self.startup.finish();
         let (w, h) = (self.cfg.window_width, self.cfg.window_height);
         let _ = AppConfig::update(|c| (c.window_width, c.window_height) = (w, h));
@@ -693,6 +724,9 @@ impl KeystoneUi {
                 self.monitors = display::get_monitors(&mut self.cfg, false);
             }
         });
+
+        ui.add_space(12.0);
+        self.brightness_card(ui);
 
         ui.add_space(12.0);
         if let Some(m) = self.color.draw(ui, &self.cfg, &self.monitors) {
@@ -1056,10 +1090,72 @@ impl KeystoneUi {
         });
     }
 
-    fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
-        theme::page_title(ui, "Settings", "Keep Awake, startup and notifications.");
-        ui.add_space(12.0);
+    /// Remembers the levels, and forgets the monitors.
+    fn keep_brightness(&mut self) {
+        if let Some(mut b) = self.brightness.take() {
+            let news = b.finish();
+            if !news.is_empty() {
+                levels::remember(news);
+            }
+        }
+    }
 
+    fn brightness_card(&mut self, ui: &mut egui::Ui) {
+        let (cfg, ctx) = (&self.cfg, ui.ctx().clone());
+        let b = self.brightness.get_or_insert_with(|| {
+            let list = monitors::connected(|id, own| cfg.get_display_label(id, own));
+            Brightness::new(&ctx, list, &levels::load())
+        });
+        if theme::card_frame().show(ui, |ui| b.show(ui)).inner {
+            self.start_window("--screens-off");
+        }
+    }
+
+    fn start_window(&mut self, arg: &str) {
+        if let Err(e) = super::open_window(arg) {
+            self.status = format!("Couldn't start: {e}");
+        }
+    }
+
+    fn draw_tools_tab(&mut self, ui: &mut egui::Ui) {
+        theme::page_title(
+            ui,
+            "Tools",
+            "Keep the PC awake, clean the keyboard, turn off the screens and see what uses your mic.",
+        );
+        ui.add_space(12.0);
+        self.awake_card(ui);
+        ui.add_space(12.0);
+        theme::card_frame().show(ui, |ui| {
+            theme::section(ui, "Clean the keyboard");
+            let text =
+                "Turns the keyboard off for a while, so you can wipe it. The mouse still works.";
+            ui.label(RichText::new(text).size(12.0).color(theme::TEXT_MUTED));
+            if let Some(seconds) = super::clean::choices(ui) {
+                if let Err(e) = super::clean_keyboard(seconds) {
+                    self.status = format!("Couldn't start: {e}");
+                }
+            }
+        });
+        ui.add_space(12.0);
+        theme::card_frame().show(ui, |ui| {
+            let detail = "Until you move the mouse or press a key. The PC keeps running";
+            theme::setting_row(ui, "Turn off the screens", detail, |ui| {
+                if ui.button("Turn off").clicked() {
+                    self.start_window("--screens-off");
+                }
+            });
+        });
+        ui.add_space(12.0);
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::section(ui, "In use right now");
+            super::panel::in_use(ui, &lights::found());
+        });
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
+
+    fn awake_card(&mut self, ui: &mut egui::Ui) {
         theme::card_frame().show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
             let mode = KeepAwakeMode::from_config(&self.cfg);
@@ -1096,17 +1192,31 @@ impl KeystoneUi {
                     changed = true;
                 }
             });
-            changed |= theme::toggle_row(
-                ui,
-                "Keep the screen on too",
-                "While Keep Awake is on",
-                &mut self.cfg.keep_awake_keep_screen_on,
-            );
+            let stay_on = self.cfg.keep_awake_keep_screen_on;
+            let detail = match stay_on {
+                true => "Stay on while Keep Awake is on",
+                false => "Sleep while the PC stays awake",
+            };
+            let mut change = None;
+            theme::setting_row(ui, "Monitors", detail, |ui| {
+                change = awake_monitors::show(ui, stay_on, screen_timer::get());
+            });
+            let timer_set = change.is_none_or(|c| c.set_timer());
+            if let Some(c) = change.filter(|_| timer_set) {
+                c.apply(&mut self.cfg);
+                changed = true;
+            }
             if changed {
                 self.save_and_reload("Saved");
             }
+            if !timer_set {
+                self.status = "Windows didn't take the new time".to_string();
+            }
         });
+    }
 
+    fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
+        theme::page_title(ui, "Settings", "Startup, notifications and privacy.");
         ui.add_space(12.0);
 
         theme::card_frame().show(ui, |ui| {
@@ -1131,7 +1241,7 @@ impl KeystoneUi {
             if theme::toggle_row(
                 ui,
                 "Privacy lights",
-                "The tray icon glows green for the microphone, orange for the camera, blue for the screen",
+                "Dots under the tray icon: green for the microphone, orange for the camera, blue for the screen. Looks once a second in the background. A right-click on the icon also tells without this",
                 &mut self.cfg.privacy_lights,
             ) {
                 self.save_and_reload("Saved");

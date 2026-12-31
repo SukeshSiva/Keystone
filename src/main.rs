@@ -36,8 +36,20 @@ fn main() {
     if args.startup_check {
         std::process::exit(core::keep_off::run_check());
     }
+    if let Some(id) = &args.video_job {
+        std::process::exit(core::video::run_job(id));
+    }
+    if args.video_setup {
+        std::process::exit(core::video_tools::run_setup());
+    }
     if args.screens_off {
         std::process::exit(core::screens_off::run());
+    }
+    if let Some(seconds) = args.clean_keyboard {
+        if let Err(e) = ui::run_clean(seconds) {
+            AppConfig::log(&format!("Keyboard cleaning error: {e}"));
+        }
+        return;
     }
     let (mut cfg, _is_first_run) = AppConfig::load();
     let msgs = Messages::register();
@@ -62,8 +74,9 @@ fn main() {
         return;
     }
 
-    if args.panel || args.controls {
-        if let Err(e) = ui::run_panel(msgs, args.controls) {
+    if args.panel || args.controls || args.video.is_some() {
+        let controls = !args.panel;
+        if let Err(e) = ui::run_panel(msgs, controls, args.video) {
             AppConfig::log(&format!("Panel error: {e}"));
         }
         return;

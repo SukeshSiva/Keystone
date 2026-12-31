@@ -103,7 +103,7 @@ pub fn run_daemon(cfg: AppConfig, msgs: Messages, open_ui_on_start: bool) {
         }
 
         let light_mark = !taskbar_is_light();
-        let (icon_active, icon_paused) = create_icons(light_mark, &[]);
+        let (icon_active, icon_paused) = create_icons(light_mark, &[None; 3]);
         // Explorer broadcasts this when it (re)starts, which drops all tray icons.
         let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
 
@@ -642,12 +642,12 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
 }
 
 /// The icon while the Hyper Key is on, and while it is off.
-unsafe fn create_icons(light: bool, glow: &[[u8; 3]]) -> (HICON, HICON) {
+unsafe fn create_icons(light: bool, lights: &icon::Lights) -> (HICON, HICON) {
     let size = GetSystemMetrics(SM_CXSMICON).max(16) as u32;
     let make = |paused| {
-        let image = match glow.is_empty() {
+        let image = match lights.iter().all(Option::is_none) {
             true => icon::render(size, icon::Style::Tray { light, paused }),
-            false => icon::render_glow(size, light, paused, glow),
+            false => icon::render_lights(size, light, paused, lights),
         };
         to_hicon(&image, size)
     };

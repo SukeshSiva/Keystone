@@ -64,6 +64,12 @@ pub mod glyph {
     pub const UP: &str = "\u{E70E}";
     pub const STAR: &str = "\u{E734}";
     pub const STARRED: &str = "\u{E735}";
+    pub const DOWNLOAD: &str = "\u{E896}";
+    pub const FOLDER: &str = "\u{E8B7}";
+    pub const DELETE: &str = "\u{E74D}";
+    pub const CLEAN: &str = "\u{EA99}";
+    pub const TOOLS: &str = "\u{E90F}";
+    pub const COLOR: &str = "\u{E790}";
 }
 
 pub fn semibold() -> FontFamily {
@@ -349,6 +355,24 @@ pub fn segmented<'a>(
                 }
             });
         });
+    picked
+}
+
+/// Buttons that share the whole width evenly. Returns the value of the one that was clicked.
+pub fn equal_buttons<T: Copy>(ui: &mut egui::Ui, options: &[(T, &str)]) -> Option<T> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        let gap = 6.0;
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.spacing_mut().button_padding.x = 2.0;
+        let n = options.len() as f32;
+        let size = Vec2::new((ui.available_width() - gap * (n - 1.0)) / n, 30.0);
+        for (value, label) in options {
+            if ui.add_sized(size, egui::Button::new(*label)).clicked() {
+                picked = Some(*value);
+            }
+        }
+    });
     picked
 }
 

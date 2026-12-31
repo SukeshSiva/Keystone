@@ -9,7 +9,7 @@
 [![Latest release](https://img.shields.io/github/v/release/SukeshSiva/Keystone?label=release&color=4c6ef5)](https://github.com/SukeshSiva/Keystone/releases/latest)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078d4)
 ![Written in Rust](https://img.shields.io/badge/written%20in-Rust-b7410e)
-![One file under 4 MB](https://img.shields.io/badge/one%20file-under%204%20MB-2f9e44)
+![One file under 5 MB](https://img.shields.io/badge/one%20file-under%205%20MB-2f9e44)
 
 [**Download**](https://github.com/SukeshSiva/Keystone/releases/latest) · [Features](#features) · [Color matching](#make-your-monitors-match) · [Command line](#command-line) · [Build it](#build-it-yourself)
 
@@ -21,7 +21,7 @@
 
 - **One app instead of five.** Color matching, display presets, a Hyper Key, sticky notes and keep-awake share one tray icon.
 - **Barely there.** The tray app uses about 2.5 MB of private memory. The windows only run while they are open.
-- **Yours.** No account, no ads, and it never goes online by itself. Notes are plain `.md` files in a folder you choose.
+- **Yours.** No account, no ads, and it only goes online for what you ask it to, like a video. Notes are plain `.md` files in a folder you choose.
 - **Nothing to install.** It is a single `.exe`.
 
 ## Features
@@ -33,8 +33,10 @@
 | ⌨️ **Hyper Key** | Hold Caps Lock for Ctrl + Alt + Shift + Win, or any mix of them. Holding Shift, Ctrl, Alt or Win too gives another set of shortcuts each. |
 | 🚀 **App shortcuts** | Open or switch to any program, folder or link, for example with Hyper + N. |
 | 📝 **Sticky notes** | Frosted-glass notes in six colors that save as you type. |
-| 🟢 **Privacy lights** | The tray icon glows when an app uses your microphone, camera or screen. Hover to see which one. |
-| ☕ **Keep Awake** | Always, or for 30 minutes to 4 hours, with or without the screen. |
+| 🟢 **Privacy lights** | A dot under the tray icon lights up when an app uses your microphone, camera or screen. Hover or right-click to see which one. |
+| 🎬 **Video downloads** | Paste a link from Instagram, YouTube, Facebook and many more, pick a video or audio format, and find it again in the history. |
+| 🧽 **Keyboard cleaning** | Turns every key off for 30 seconds to 5 minutes, with a countdown, so you can wipe the keyboard. |
+| ☕ **Keep Awake** | Always, or for 30 minutes to 4 hours, and you choose whether the monitors stay on or sleep, and after how long. |
 
 ## Make your monitors match
 
@@ -96,11 +98,15 @@ Hold Caps Lock for shortcuts that no other app uses. A quick tap can still be Ca
 <td width="33%"><img src="docs/controls.png" alt="Quick controls panel"></td>
 <td valign="top">
 <h3>Sticky notes</h3>
-<b>Left-click</b> the tray icon. Search, color, archive and undo. Put notes on the desktop, keep them on top, and make task lists with Ctrl + L. Markdown is shown as you type, like in Obsidian: headings, bold, italic, highlights, lists, tasks, quotes, code, links and tags. The marks hide until the caret is in their line. Right-click the text to cut, copy, paste, or make headings, lists, checklists and more. Ctrl + B and Ctrl + I work too, a click ticks a task, and Ctrl + click opens a web link. Edits made to the <code>.md</code> files elsewhere are picked up. The brightness of your monitors is at the bottom, together or one by one. Keystone only talks to a monitor when you move its slider. The moon above it turns off the screens until you move the mouse or press a key, while the PC keeps running. They wake up dim, and turn off again if it was only a bump.
+<b>Left-click</b> the tray icon. Search, color, archive and undo. Put notes on the desktop, keep them on top, and make task lists with Ctrl + L. Markdown is shown as you type, like in Obsidian: headings, bold, italic, highlights, lists, tasks, quotes, code, links and tags. The marks hide until the caret is in their line. Right-click the text to cut, copy, paste, or make headings, lists, checklists and more. Ctrl + B and Ctrl + I work too, a click ticks a task, and Ctrl + click opens a web link. Edits made to the <code>.md</code> files elsewhere are picked up. The brightness of your monitors is at the bottom, together or one by one. Keystone only talks to a monitor when you move its slider. The moon above it turns off the screens until you move the mouse or press a key, while the PC keeps running.
 <h3>Quick controls</h3>
-<b>Right-click</b> the tray icon for the Hyper Key, Keep Awake, your presets and your apps.
+<b>Right-click</b> the tray icon to see which apps use your microphone, camera or screen, and for the Hyper Key, Keep Awake, the tools, your presets and your apps.
+<h3>Video downloads</h3>
+Under <b>Videos</b> in the main window, or <b>Download video</b> in the quick controls. The first time, one click gets the two free tools it needs, <a href="https://github.com/yt-dlp/yt-dlp">yt-dlp</a> and <a href="https://ffmpeg.org">ffmpeg</a> (about 230 MB to download, 370 MB on disk). Keystone checks for a newer yt-dlp once a day, but only when you open the downloads. A link you copied is filled in already. Downloads go on when you close the window, and nothing keeps running after them. Only download what you are allowed to.
+<h3>Tools</h3>
+Keep Awake, keyboard cleaning, turning off the screens and what is in use right now are together under <b>Tools</b> in the main window. The brightness of your monitors is under <b>Monitors</b>. Ctrl + Alt + Del and the power keys can't be blocked while you clean, and the keys come back by themselves when the time is up.
 <h3>Privacy lights</h3>
-The tray icon glows while an app uses the microphone (green), the camera (orange) or the screen (blue), and splits its colors when it is more than one. Point at it to see which app it is. You can turn this off under Settings.
+Dots under the tray icon light up while an app uses the microphone (left, green), the camera (middle, orange) or the screen (right, blue). Point at it, or right-click it, to see which app it is. You can turn this off under Settings.
 </td>
 </tr>
 </table>
@@ -128,6 +134,8 @@ Everything can be scripted, for example from a Stream Deck or Task Scheduler.
 | `--list`, `--list-presets` | Lists monitors or presets |
 | `--launch "App"` | Opens an app from your list |
 | `--new-note` | Adds a sticky note |
+| `--video [LINK]` | Opens the video downloads |
+| `--clean-keyboard [SECONDS]` | Turns the keyboard off so you can wipe it, for 30 seconds or your own time |
 | `--screens-off` | Turns off the screens until you move the mouse or press a key. The PC keeps running |
 | `--awake-for MINUTES` | Stays awake for a while |
 | `--awake-on`, `--awake-off`, `--awake-toggle` | Controls Keep Awake |
