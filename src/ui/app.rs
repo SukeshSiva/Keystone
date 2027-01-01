@@ -452,6 +452,7 @@ impl eframe::App for KeystoneUi {
                         }
                         // Only looks while that page is shown.
                         lights::set_on(tab == Tab::Tools, std::ptr::null_mut(), 0);
+                        self.speakers.leave();
                         self.tab = tab;
                         self.status.clear();
                         self.undo = None;

@@ -4,7 +4,7 @@ use super::slider::{self, Slider};
 use super::theme;
 use crate::config::AppConfig;
 use crate::core::features::Feature;
-use crate::core::speakers::{self, Output, LEAST_SHARE, MOST_DELAY, MOST_SHARE};
+use crate::core::speakers::{self, Output, Ticks, LEAST_SHARE, MOST_DELAY, MOST_SHARE};
 use eframe::egui::{self, Color32, RichText, Vec2};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,17 @@ pub struct Speakers {
     looked: Option<Instant>,
     /// A slider moved, and is saved once it is let go.
     moved: bool,
+    /// While the delay is being matched by ear.
+    ticks: Option<Ticks>,
+    error: Option<String>,
+}
+
+/// What was done with an output.
+#[derive(Default)]
+struct Done {
+    save: bool,
+    moved: bool,
+    main: bool,
 }
 
 impl Speakers {
@@ -74,18 +85,33 @@ impl Speakers {
                 },
                 &mut cfg.speakers_together,
             );
-            ui.label(RichText::new("Play together").color(theme::TEXT_SECONDARY));
+            self.test_row(ui, cfg);
+            let testing = self.ticks.is_some();
+            let mut main = None;
             for o in &self.all {
                 theme::item_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let (clicked, moved) = output(ui, cfg, &self.all, o);
-                    save |= clicked;
-                    self.moved |= moved;
+                    let done = output(ui, cfg, &self.all, o, testing);
+                    save |= done.save;
+                    self.moved |= done.moved;
+                    if done.main {
+                        main = Some(o.id.clone());
+                    }
                 });
             }
-            let hint = "Headphones and speakers show up here once they are connected. If you hear \
-                        an echo, move the delay until it is gone. If that makes it worse, or \
-                        with Bluetooth, make the slowest one the output in Windows.";
+            if let Some(id) = main {
+                let done = speakers::make_main(&id);
+                self.error = done.err().map(|e| format!("Couldn't change it: {e}"));
+                self.looked = None;
+                // The tray follows at once.
+                save = true;
+            }
+            if let Some(e) = &self.error {
+                ui.label(RichText::new(e).size(12.0).color(theme::RED));
+            }
+            let hint = "Headphones and speakers show up here once they are connected. The main \
+                        one can't be delayed, so if another is still late at 0 ms, use that \
+                        one as main. With Bluetooth, that is usually the headphones.";
             ui.label(RichText::new(hint).size(12.0).color(theme::TEXT_MUTED));
         });
         if self.moved && !ui.input(|i| i.pointer.any_down()) {
@@ -96,16 +122,58 @@ impl Speakers {
     }
 }
 
-/// One output. Returns whether it was switched, and whether a slider moved.
-fn output(ui: &mut egui::Ui, cfg: &mut AppConfig, all: &[Output], o: &Output) -> (bool, bool) {
+impl Speakers {
+    /// Ticks to match the delay by. They only make sense while the outputs are combined.
+    fn test_row(&mut self, ui: &mut egui::Ui, cfg: &AppConfig) {
+        let ready = cfg.speakers_together && speakers::group(cfg, &self.all).is_some();
+        if !ready {
+            self.ticks = None;
+        }
+        let detail = match (&self.ticks, ready) {
+            (Some(_), _) => "Move the delay until two ticks become one",
+            (None, true) => "Plays ticks, to match the delay by ear",
+            (None, false) => "Turn on Combine sound and tick two outputs first",
+        };
+        theme::setting_row(ui, "Test the delay", detail, |ui| {
+            ui.add_enabled_ui(ready, |ui| {
+                if self.ticks.is_some() {
+                    if theme::primary_button(ui, "Stop").clicked() {
+                        self.ticks = None;
+                    }
+                } else if ui.button("Play ticks").clicked() {
+                    self.ticks = Some(Ticks::start());
+                }
+            });
+        });
+        match &self.ticks {
+            Some(t) if t.keep() => ui.ctx().request_repaint_after(Duration::from_secs(1)),
+            // The window was minimized for a while.
+            _ => self.ticks = None,
+        }
+    }
+
+    /// For when the page is left.
+    pub fn leave(&mut self) {
+        self.ticks = None;
+    }
+}
+
+/// One output, with its settings if it plays along.
+fn output(
+    ui: &mut egui::Ui,
+    cfg: &mut AppConfig,
+    all: &[Output],
+    o: &Output,
+    testing: bool,
+) -> Done {
     let set = cfg.speaker(o);
     let mut on = set.on;
     let detail = match (o.main, on) {
-        (true, true) => "Chosen in Windows. The others follow its volume",
-        (true, false) => "Chosen in Windows. Tick it, or the others stay quiet",
+        (true, true) => "Windows plays here. The others follow its volume",
+        (true, false) => "Windows plays here. Tick it, or the others stay quiet",
         _ => "",
     };
-    let mut clicked = false;
+    let (mut clicked, mut main) = (false, false);
     ui.horizontal(|ui| {
         clicked = theme::checkbox(ui, &mut on).changed();
         ui.vertical(|ui| {
@@ -119,7 +187,20 @@ fn output(ui: &mut egui::Ui, cfg: &mut AppConfig, all: &[Output], o: &Output) ->
                 ui.label(RichText::new(detail).size(12.0).color(theme::TEXT_MUTED));
             }
         });
+        let right = egui::Layout::right_to_left(egui::Align::Center);
+        ui.with_layout(right, |ui| match o.main {
+            true => theme::pill(ui, "Main", theme::GREEN, theme::GREEN_SOFT),
+            false => {
+                let tip = "Makes it the sound output in Windows";
+                main = ui.button("Use as main").on_hover_text(tip).clicked();
+            }
+        });
     });
+    let mut done = Done {
+        save: clicked,
+        moved: false,
+        main,
+    };
     if clicked {
         let new = !cfg.speakers.iter().any(|s| s.name == o.name);
         cfg.change_speaker(o, |s| {
@@ -131,20 +212,33 @@ fn output(ui: &mut egui::Ui, cfg: &mut AppConfig, all: &[Output], o: &Output) ->
         });
     }
     if !on || o.main {
-        return (clicked, false);
+        return done;
     }
     let mut volume = set.volume as f64;
     let mut delay = set.delay_ms as f64;
     let volumes = (LEAST_SHARE as f64, MOST_SHARE as f64, 100.0);
     let mut moved = row(ui, o, "Volume %", &mut volume, volumes);
     moved |= row(ui, o, "Delay ms", &mut delay, (0.0, MOST_DELAY as f64, 0.0));
+    if testing {
+        let steps = [
+            (-5.0, "-5 ms"),
+            (-1.0, "-1 ms"),
+            (1.0, "+1 ms"),
+            (5.0, "+5 ms"),
+        ];
+        if let Some(by) = theme::equal_buttons(ui, &steps) {
+            delay = (delay + by).clamp(0.0, MOST_DELAY as f64);
+            moved = true;
+        }
+    }
     if moved {
         cfg.change_speaker(o, |s| {
             s.volume = volume.round() as u32;
             s.delay_ms = delay.round() as u32;
         });
     }
-    (clicked, moved)
+    done.moved = moved;
+    done
 }
 
 fn row(
@@ -213,7 +307,7 @@ mod tests {
             all: vec![output("MSI MP275", true), output("BenQ EW270Q", false)],
             // Never looks at the real ones.
             looked: Some(Instant::now() + Duration::from_secs(600)),
-            moved: false,
+            ..Speakers::default()
         };
         let mut cfg = AppConfig::default();
         assert_eq!(s.status(&cfg), "Off");
@@ -276,5 +370,25 @@ mod tests {
             last = rect.top();
         }
         assert!(texts.iter().all(|t| t.1.right() <= 560.0), "{texts:?}");
+
+        // While it ticks, the delay can be changed in small steps.
+        assert!(!texts.iter().any(|t| t.0 == "+5 ms"));
+        s.ticks = Some(Ticks::silent());
+        for (button, delay) in [("+5 ms", 5), ("+1 ms", 6), ("-5 ms", 1), ("-5 ms", 0)] {
+            frame(&mut s, &mut cfg, vec![]);
+            let (_, texts) = frame(&mut s, &mut cfg, vec![]);
+            assert!(texts.iter().all(|t| t.1.right() <= 560.0), "{texts:?}");
+            let at = texts.iter().find(|t| t.0 == button).unwrap().1.center();
+            let mut saved = false;
+            for event in click(at) {
+                saved |= frame(&mut s, &mut cfg, vec![event]).0;
+            }
+            assert!(saved);
+            assert_eq!(cfg.speaker(&s.all[1]).delay_ms, delay);
+        }
+        // Switched off, there is nothing to compare.
+        cfg.speakers_together = false;
+        frame(&mut s, &mut cfg, vec![]);
+        assert!(s.ticks.is_none());
     }
 }

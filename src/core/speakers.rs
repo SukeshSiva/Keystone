@@ -26,6 +26,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const I_AUDIO_CLIENT: GUID = GUID::from_u128(0x1cb9ad4c_dbfa_4c32_b178_c2f568a703b2);
+const I_AUDIO_CLIENT_2: GUID = GUID::from_u128(0x726778cd_f60a_4eda_82de_e47610cd78aa);
 const I_RENDER_CLIENT: GUID = GUID::from_u128(0xf294acfc_3146_4483_a7bf_addca7c260e2);
 const I_CAPTURE_CLIENT: GUID = GUID::from_u128(0xc8adbd64_e71e_48a0_a4de_185c395cd317);
 const I_ENDPOINT_VOLUME: GUID = GUID::from_u128(0x5cdf2c82_841e_4546_9722_0cf74078229a);
@@ -94,6 +95,17 @@ pub fn outputs() -> Vec<Output> {
     std::thread::spawn(look).join().unwrap_or_default()
 }
 
+/// Makes this the output Windows plays to, as choosing it in the settings of Windows does.
+pub fn make_main(id: &str) -> Result<(), String> {
+    let id = id.to_owned();
+    let change = move || {
+        let _com = Apartment::enter();
+        Devices::open().ok_or("no list of outputs")?.make_main(&id)
+    };
+    let done = std::thread::spawn(change).join();
+    done.unwrap_or_else(|_| Err("it ended early".into()))
+}
+
 /// COM on this thread, for as long as it is kept.
 struct Apartment;
 
@@ -120,6 +132,11 @@ fn plain_name(name: &str) -> &str {
         _ => name,
     }
 }
+
+/// What an output can be chosen for.
+const CONSOLE: u32 = 0;
+const MULTIMEDIA: u32 = 1;
+const CALLS: u32 = 2;
 
 struct Devices(Com);
 
@@ -173,12 +190,42 @@ impl Devices {
     }
 
     fn main_id(&self) -> Option<String> {
+        self.chosen(MULTIMEDIA)
+    }
+
+    /// Windows has no documented way, so this is the one its own settings use.
+    fn make_main(&self, id: &str) -> Result<(), String> {
+        const POLICY: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+        const I_POLICY: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+        let (main, calls) = (self.main_id(), self.chosen(CALLS));
+        let wide_id = wide(id);
+        unsafe {
+            let none = std::ptr::null_mut();
+            let policy =
+                Com::from(|out| CoCreateInstance(&POLICY, none, CLSCTX_ALL, &I_POLICY, out))
+                    .ok_or("Windows doesn't allow it")?;
+            let set: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i32 =
+                policy.method(13);
+            for role in [CONSOLE, MULTIMEDIA, CALLS] {
+                // A headset that was chosen just for calls stays.
+                if role != CALLS || calls == main {
+                    check(set(policy.0, wide_id.as_ptr(), role), "choosing it")?;
+                }
+            }
+        }
+        match self.main_id().as_deref() == Some(id) {
+            true => Ok(()),
+            false => Err("Windows kept the old one".into()),
+        }
+    }
+
+    /// The output that is chosen for something.
+    fn chosen(&self, role: u32) -> Option<String> {
         const RENDER: u32 = 0;
-        const MULTIMEDIA: u32 = 1;
         unsafe {
             let get: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32 =
                 self.0.method(4);
-            device_id(&Com::from(|out| get(self.0 .0, RENDER, MULTIMEDIA, out))?)
+            device_id(&Com::from(|out| get(self.0 .0, RENDER, role, out))?)
         }
     }
 
@@ -520,7 +567,7 @@ const fn frames(ms: u32) -> i64 {
 }
 
 /// How much sound waits in an output: as little as works, and more if it ever ran out.
-const AHEAD: u32 = 18;
+const AHEAD: u32 = 12;
 const MOST_AHEAD: u32 = 45;
 /// Further off than this is put right at once, and less than this little by little.
 const JUMP: i64 = frames(30);
@@ -539,7 +586,13 @@ fn check(code: i32, what: &str) -> Result<(), String> {
 struct Stream(Com);
 
 impl Stream {
-    fn open(devices: &Devices, id: &str, flags: u32, buffer_ms: i64) -> Result<Self, String> {
+    fn open(
+        devices: &Devices,
+        id: &str,
+        flags: u32,
+        buffer_ms: i64,
+        direct: bool,
+    ) -> Result<Self, String> {
         #[repr(C, packed)]
         struct Format {
             tag: u16,
@@ -574,6 +627,9 @@ impl Stream {
         let client = devices
             .activate(id, &I_AUDIO_CLIENT)
             .ok_or("an output is gone")?;
+        if direct {
+            Self::without_effects(&client);
+        }
         unsafe {
             let init: Initialize = client.method(3);
             let code = init(
@@ -588,6 +644,32 @@ impl Stream {
             check(code, "opening an output")?;
         }
         Ok(Self(client))
+    }
+
+    /// The sound enhancements of Windows take about 45 ms, and what is copied has been through
+    /// them already. An output that can't leave them out still plays.
+    fn without_effects(client: &Com) {
+        #[repr(C)]
+        struct Properties {
+            size: u32,
+            offload: i32,
+            category: i32,
+            options: i32,
+        }
+        const RAW: i32 = 1;
+        let wanted = Properties {
+            size: std::mem::size_of::<Properties>() as u32,
+            offload: 0,
+            category: 0,
+            options: RAW,
+        };
+        unsafe {
+            if let Some(c) = client.query(&I_AUDIO_CLIENT_2) {
+                let set: unsafe extern "system" fn(*mut c_void, *const Properties) -> i32 =
+                    c.method(16);
+                set(c.0, &wanted);
+            }
+        }
     }
 
     fn service(&self, id: &GUID) -> Result<Com, String> {
@@ -614,60 +696,78 @@ impl Stream {
     }
 }
 
+/// Listens to what an output plays.
+struct Capture {
+    stream: Stream,
+    client: Com,
+}
+
+impl Capture {
+    fn open(devices: &Devices, id: &str, event: &Event) -> Result<Self, String> {
+        const LOOPBACK: u32 = 0x0002_0000;
+        const EVENTS: u32 = 0x0004_0000;
+        let stream = Stream::open(devices, id, LOOPBACK | EVENTS, 200, false)?;
+        let client = stream.service(&I_CAPTURE_CLIENT)?;
+        unsafe {
+            let set: unsafe extern "system" fn(*mut c_void, HANDLE) -> i32 = stream.0.method(13);
+            check(set(stream.0 .0, event.0), "listening")?;
+        }
+        Ok(Self { stream, client })
+    }
+
+    /// Takes the next piece, and tells when it was played, in units of 100 ns. `None` once
+    /// there is nothing more for now.
+    fn read(&self, sound: &mut Vec<Frame>) -> Result<Option<u64>, String> {
+        type Get = unsafe extern "system" fn(
+            *mut c_void,
+            *mut *const Frame,
+            *mut u32,
+            *mut u32,
+            *mut u64,
+            *mut u64,
+        ) -> i32;
+        const SILENT: u32 = 2;
+        sound.clear();
+        let c = &self.client;
+        unsafe {
+            let size: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 = c.method(5);
+            let get: Get = c.method(3);
+            let release: unsafe extern "system" fn(*mut c_void, u32) -> i32 = c.method(4);
+            let (mut data, mut n, mut flags, mut at) = (std::ptr::null(), 0u32, 0u32, 0u64);
+            check(size(c.0, &mut n), "the main output")?;
+            if n == 0 {
+                return Ok(None);
+            }
+            let none = std::ptr::null_mut();
+            let code = get(c.0, &mut data, &mut n, &mut flags, none, &mut at);
+            check(code, "reading")?;
+            if flags & SILENT != 0 || data.is_null() {
+                sound.resize(n as usize, [0.0; 2]);
+            } else {
+                sound.extend_from_slice(std::slice::from_raw_parts(data, n as usize));
+            }
+            check(release(c.0, n), "reading")?;
+            Ok(Some(at))
+        }
+    }
+}
+
 /// Copies what `from` plays until it is stopped or an output goes away.
 fn play(from: &str, to: &[(String, Arc<AtomicU32>)], shared: &Shared) -> Result<(), String> {
-    const LOOPBACK: u32 = 0x0002_0000;
-    const EVENTS: u32 = 0x0004_0000;
-    type Get = unsafe extern "system" fn(
-        *mut c_void,
-        *mut *const Frame,
-        *mut u32,
-        *mut u32,
-        *mut u64,
-        *mut u64,
-    ) -> i32;
-    const SILENT: u32 = 2;
-
     let devices = Devices::open().ok_or("no list of outputs")?;
     let mut targets = Vec::new();
     for (id, delay) in to {
-        targets.push(Target::open(&devices, id, delay.clone())?);
+        targets.push(Target::open(&devices, id, delay.clone(), true)?);
     }
-    let source = Stream::open(&devices, from, LOOPBACK | EVENTS, 200)?;
-    let capture = source.service(&I_CAPTURE_CLIENT)?;
-    unsafe {
-        let set: unsafe extern "system" fn(*mut c_void, HANDLE) -> i32 = source.0.method(13);
-        check(set(source.0 .0, shared.event.0), "listening")?;
-    }
+    let capture = Capture::open(&devices, from, &shared.event)?;
     let _first = Priority::raise();
-    source.start()?;
+    capture.stream.start()?;
 
     let mut heard: Option<Instant> = None;
     let mut sound: Vec<Frame> = Vec::new();
     while !shared.stop.load(Ordering::SeqCst) {
         unsafe { WaitForSingleObject(shared.event.0, 1000) };
-        loop {
-            sound.clear();
-            unsafe {
-                let size: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
-                    capture.method(5);
-                let get: Get = capture.method(3);
-                let release: unsafe extern "system" fn(*mut c_void, u32) -> i32 = capture.method(4);
-                let (mut data, mut n, mut flags) = (std::ptr::null(), 0u32, 0u32);
-                check(size(capture.0, &mut n), "the main output")?;
-                if n == 0 {
-                    break;
-                }
-                let none = std::ptr::null_mut();
-                let code = get(capture.0, &mut data, &mut n, &mut flags, none, none);
-                check(code, "reading")?;
-                if flags & SILENT != 0 || data.is_null() {
-                    sound.resize(n as usize, [0.0; 2]);
-                } else {
-                    sound.extend_from_slice(std::slice::from_raw_parts(data, n as usize));
-                }
-                check(release(capture.0, n), "reading")?;
-            }
+        while capture.read(&mut sound)?.is_some() {
             if sound.iter().flatten().any(|s| s.abs() > SILENCE) {
                 heard = Some(Instant::now());
             }
@@ -686,6 +786,102 @@ fn play(from: &str, to: &[(String, Arc<AtomicU32>)], shared: &Shared) -> Result<
         shared.playing.store(heard.is_some(), Ordering::Relaxed);
     }
     Ok(())
+}
+
+// ---- Ticks to match the delay by ----
+
+/// Plays ticks on the main output, which the others copy. Ends when it is dropped, or when
+/// nobody has called `keep` for a while, such as when the window is minimized.
+pub struct Ticks {
+    kept: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Ticks {
+    const EVERY: u32 = 800;
+    const WAIT: Duration = Duration::from_secs(4);
+
+    pub fn start() -> Self {
+        let kept = Arc::new(Mutex::new(Some(Instant::now())));
+        let k = kept.clone();
+        std::thread::spawn(move || {
+            let _com = Apartment::enter();
+            let alive = || {
+                let kept = k.lock().ok().and_then(|k| *k);
+                kept.is_some_and(|at| at.elapsed() < Self::WAIT)
+            };
+            while alive() {
+                if let Err(e) = Self::run(&alive) {
+                    AppConfig::log(&format!("Speaker test: {e}"));
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        });
+        Self { kept }
+    }
+
+    /// Returns whether it still ticks.
+    pub fn keep(&self) -> bool {
+        let Ok(mut k) = self.kept.lock() else {
+            return false;
+        };
+        let on = k.is_some_and(|at| at.elapsed() < Self::WAIT);
+        if on {
+            *k = Some(Instant::now());
+        }
+        on
+    }
+
+    #[cfg(test)]
+    pub fn silent() -> Self {
+        Self {
+            kept: Arc::new(Mutex::new(Some(Instant::now()))),
+        }
+    }
+
+    /// Until it is to end, or another output is the main one.
+    fn run(alive: &dyn Fn() -> bool) -> Result<(), String> {
+        let devices = Devices::open().ok_or("no list of outputs")?;
+        let id = devices.main_id().ok_or("there is no output")?;
+        let mut out = Target::open(&devices, &id, Arc::default(), false)?;
+        let mut at = 0;
+        let mut looked = Instant::now();
+        while alive() {
+            if looked.elapsed() > Duration::from_millis(500) {
+                looked = Instant::now();
+                if devices.main_id().as_ref() != Some(&id) {
+                    break;
+                }
+            }
+            let waiting = unsafe { out.stream.0.number(6) }.ok_or("the output is gone")? as i64;
+            if waiting < frames(60) {
+                out.ready.clear();
+                out.ready
+                    .extend((0..frames(20)).map(|i| Self::sound(at + i as u32)));
+                at = (at + frames(20) as u32) % frames(Self::EVERY) as u32;
+                out.put()?;
+                if !std::mem::replace(&mut out.running, true) {
+                    out.stream.start()?;
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        out.rest()
+    }
+
+    /// Short and with a hard start, as two of those are easy to tell apart.
+    fn sound(frame: u32) -> Frame {
+        let t = frame as f32 / RATE as f32;
+        [(t * 1800.0 * std::f32::consts::TAU).sin() * (-t * 220.0).exp() * 0.5; 2]
+    }
+}
+
+impl Drop for Ticks {
+    fn drop(&mut self) {
+        if let Ok(mut k) = self.kept.lock() {
+            *k = None;
+        }
+    }
 }
 
 /// Lets Windows run this thread in time, as it does for other sound.
@@ -720,8 +916,13 @@ struct Target {
 }
 
 impl Target {
-    fn open(devices: &Devices, id: &str, delay: Arc<AtomicU32>) -> Result<Self, String> {
-        let stream = Stream::open(devices, id, 0, 600)?;
+    fn open(
+        devices: &Devices,
+        id: &str,
+        delay: Arc<AtomicU32>,
+        direct: bool,
+    ) -> Result<Self, String> {
+        let stream = Stream::open(devices, id, 0, 600, direct)?;
         let render = stream.service(&I_RENDER_CLIENT)?;
         let size = unsafe { stream.0.number(4) }.ok_or("an output has no room")?;
         Ok(Self {
@@ -744,8 +945,9 @@ impl Target {
         self.last = Instant::now();
         let delay = self.delay.load(Ordering::Relaxed);
         self.ready.clear();
-        match self.pace.next(waiting, delay, paused) {
+        match self.pace.next(waiting, delay, paused, sound.len() as i64) {
             Step::Skip => return Ok(()),
+            Step::Cut(n) => self.stretch.run(&sound[n as usize..], 1.0, &mut self.ready),
             Step::Fill(n) => {
                 self.ready.resize(n as usize, [0.0; 2]);
                 self.stretch.run(sound, 1.0, &mut self.ready);
@@ -792,6 +994,8 @@ enum Step {
     Fill(i64),
     /// Too much is waiting, so this is left out.
     Skip,
+    /// Without this many frames at the start, as the delay became shorter.
+    Cut(i64),
     /// At this speed, which is very close to 1.
     Play(f64),
 }
@@ -800,6 +1004,12 @@ enum Step {
 struct Pace {
     ahead: u32,
     off: f64,
+    delay: u32,
+    /// What a new delay adds, or leaves out if it is negative. Small steps count at once
+    /// too, so that they can be heard.
+    owed: i64,
+    /// It just started, and Windows took a piece at once.
+    fresh: bool,
 }
 
 impl Default for Pace {
@@ -807,18 +1017,36 @@ impl Default for Pace {
         Self {
             ahead: AHEAD,
             off: 0.0,
+            delay: 0,
+            owed: 0,
+            fresh: false,
         }
     }
 }
 
 impl Pace {
-    fn next(&mut self, waiting: i64, delay: u32, paused: bool) -> Step {
+    fn next(&mut self, waiting: i64, delay: u32, paused: bool, len: i64) -> Step {
+        self.owed += frames(delay) - frames(self.delay);
+        self.delay = delay;
         if waiting == 0 && !paused {
             self.ahead = (self.ahead + 5).min(MOST_AHEAD);
         }
         let want = frames(self.ahead + delay);
         let off = waiting - want;
-        if waiting == 0 || off < -JUMP {
+        if std::mem::replace(&mut self.fresh, waiting == 0) {
+            self.owed = -off;
+        }
+        if waiting == 0 || self.owed > 0 {
+            let fill = if waiting == 0 { want } else { self.owed };
+            self.owed = 0;
+            return Step::Fill(fill);
+        }
+        if self.owed < 0 {
+            let cut = len.min(-self.owed);
+            self.owed += cut;
+            return Step::Cut(cut);
+        }
+        if off < -JUMP {
             self.off = 0.0;
             return Step::Fill(-off);
         }
@@ -949,14 +1177,16 @@ mod tests {
             // Ten minutes.
             for i in 0..60_000 {
                 let mut out = Vec::new();
-                match pace.next(waiting as i64, 40, i == 0) {
+                match pace.next(waiting as i64, 40, i == 0, 480) {
                     Step::Fill(n) => {
-                        assert_eq!(i, 0, "it ran out");
+                        // The second piece makes up for the start.
+                        assert!(i == 0 || (i == 1 && waiting > 0.0), "it ran out");
                         waiting += n as f64;
                         s.run(&sound, 1.0, &mut out);
                     }
                     Step::Play(speed) => s.run(&sound, speed, &mut out),
-                    Step::Skip => panic!("sound was left out"),
+                    Step::Cut(n) if i == 1 => s.run(&sound[n as usize..], 1.0, &mut out),
+                    _ => panic!("sound was left out"),
                 }
                 waiting += out.len() as f64 - 480.0 * (1.0 + drift);
             }
@@ -969,8 +1199,21 @@ mod tests {
     fn a_new_delay_counts_at_once() {
         let mut pace = Pace::default();
         let now = frames(AHEAD);
-        assert_eq!(pace.next(now, 100, false), Step::Fill(frames(100)));
-        assert_eq!(pace.next(now + frames(100), 0, false), Step::Skip);
+        assert_eq!(pace.next(now, 1, false, 480), Step::Fill(frames(1)));
+        assert_eq!(pace.next(now + frames(1), 1, false, 480), Step::Play(1.0));
+        assert_eq!(pace.next(now + frames(1), 0, false, 480), Step::Cut(48));
+        assert_eq!(pace.next(now, 0, false, 480), Step::Play(1.0));
+        // What Windows took at the start is made up for at once.
+        let mut fresh = Pace::default();
+        assert_eq!(fresh.next(0, 7, true, 480), Step::Fill(now + frames(7)));
+        let short = now + frames(7) - 480;
+        assert_eq!(fresh.next(short, 7, false, 480), Step::Fill(480));
+        assert_eq!(fresh.next(now + frames(7), 7, false, 480), Step::Play(1.0));
+        // More than there is in one piece is left out over several.
+        assert_eq!(pace.next(now, 15, false, 480), Step::Fill(frames(15)));
+        assert_eq!(pace.next(now + frames(15), 0, false, 480), Step::Cut(480));
+        assert_eq!(pace.next(now + frames(5), 0, false, 480), Step::Cut(240));
+        assert_eq!(pace.next(now, 0, false, 480), Step::Play(1.0));
     }
 
     /// Plays a soft tone through the main output and measures the others, so it is heard.
@@ -1003,7 +1246,7 @@ mod tests {
 
         sync(&cfg);
         std::thread::sleep(Duration::from_millis(800));
-        let mut tone = Target::open(&devices, &main.id, Arc::default()).unwrap();
+        let mut tone = Target::open(&devices, &main.id, Arc::default(), false).unwrap();
         let (mut i, mut loud) = (0u32, vec![0f32; rest.len()]);
         let (mut waits, start) = (Vec::new(), Instant::now());
         while start.elapsed() < Duration::from_secs(4) {
@@ -1030,5 +1273,141 @@ mod tests {
         for (a, b) in after.iter().zip(&before) {
             assert!((a.0 - b.0).abs() < 0.01 && a.1 == b.1, "{after:?}");
         }
+    }
+
+    /// How much later the others play than the main one, as Windows sees it. What the
+    /// monitors add themselves can't be seen here.
+    #[test]
+    #[ignore]
+    fn zz_how_late_the_others_are() {
+        let _com = Apartment::enter();
+        let devices = Devices::open().unwrap();
+        let all = devices.outputs();
+        let mut cfg = AppConfig::default();
+        cfg.speakers_together = true;
+        let (main, rest) = group(&cfg, &all).expect("nothing to play together");
+        sync(&cfg);
+        let ticks = Ticks::start();
+        std::thread::sleep(Duration::from_millis(1500));
+        let listen = |id: String| {
+            std::thread::spawn(move || {
+                let _com = Apartment::enter();
+                let devices = Devices::open().unwrap();
+                let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+                let event = Event(event);
+                let c = Capture::open(&devices, &id, &event).unwrap();
+                c.stream.start().unwrap();
+                let (mut sound, mut found, start) = (Vec::new(), Vec::new(), Instant::now());
+                let mut quiet = 0;
+                while start.elapsed() < Duration::from_secs(12) {
+                    unsafe { WaitForSingleObject(event.0, 100) };
+                    while let Some(at) = c.read(&mut sound).unwrap() {
+                        for (i, f) in sound.iter().enumerate() {
+                            if f[0].abs() > 0.02 {
+                                if quiet > 4800 {
+                                    found.push(at as f64 / 10_000.0 + i as f64 / 48.0);
+                                }
+                                quiet = 0;
+                            } else {
+                                quiet += 1;
+                            }
+                        }
+                    }
+                }
+                found
+            })
+        };
+        let first = listen(main.id.clone());
+        let others: Vec<_> = rest.iter().map(|o| listen(o.id.clone())).collect();
+        while !first.is_finished() {
+            ticks.keep();
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let first = first.join().unwrap();
+        for (o, t) in rest.iter().zip(others) {
+            let late: Vec<f64> = t
+                .join()
+                .unwrap()
+                .iter()
+                .filter_map(|t| {
+                    let near = first.iter().map(|f| t - f);
+                    near.min_by(|a, b| a.abs().total_cmp(&b.abs()))
+                })
+                .collect();
+            println!("{} after {}: {late:.1?} ms", o.name, main.name);
+            assert!(late.len() > 8);
+            let (least, most) = late
+                .iter()
+                .fold((f64::MAX, f64::MIN), |(a, b), t| (a.min(*t), b.max(*t)));
+            assert!(most < 40.0 && most - least < 3.0, "it moves, or is late");
+        }
+        drop(ticks);
+        stop();
+    }
+
+    /// The sound goes on, and the one that was the main one follows now.
+    #[test]
+    #[ignore]
+    fn zz_the_main_output_changes_while_they_play() {
+        const I_METER: GUID = GUID::from_u128(0xc02216f6_8c67_4b5b_9d00_d008e73e0064);
+        let _com = Apartment::enter();
+        let devices = Devices::open().unwrap();
+        let before = devices.outputs();
+        let main = before.iter().find(|o| o.main).unwrap().id.clone();
+        let other = before.iter().find(|o| !o.main && o.monitor).unwrap();
+        let other = other.id.clone();
+        let dial = |id: &str| devices.activate(id, &I_ENDPOINT_VOLUME).unwrap();
+        let were = [&main, &other].map(|id| read_volume(&dial(id)).unwrap());
+        let mut cfg = AppConfig::default();
+        cfg.speakers_together = true;
+        sync(&cfg);
+        let ticks = Ticks::start();
+        let peak = |id: &str| {
+            let meter = devices.activate(id, &I_METER).unwrap();
+            let mut most = 0.0f32;
+            for _ in 0..100 {
+                assert!(ticks.keep());
+                let mut now = 0.0f32;
+                unsafe {
+                    let get: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 =
+                        meter.method(3);
+                    get(meter.0, &mut now);
+                }
+                most = most.max(now);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            most
+        };
+        std::thread::sleep(Duration::from_millis(1200));
+        let mut heard = vec![(peak(&main), peak(&other))];
+        for id in [&other, &main] {
+            make_main(id).unwrap();
+            // What the settings do after it.
+            sync(&cfg);
+            std::thread::sleep(Duration::from_millis(1500));
+            heard.push((peak(&main), peak(&other)));
+        }
+        drop(ticks);
+        stop();
+        for (id, was) in [&main, &other].into_iter().zip(were) {
+            write_volume(&dial(id), was);
+        }
+        println!("{heard:.3?}");
+        assert!(heard.iter().all(|h| h.0 > 0.01 && h.1 > 0.01));
+    }
+
+    /// Changes the output Windows plays to for a moment.
+    #[test]
+    #[ignore]
+    fn zz_another_output_becomes_the_main_one() {
+        let before = outputs();
+        let main = before.iter().find(|o| o.main).unwrap();
+        let other = before.iter().find(|o| !o.main && o.monitor).unwrap();
+        let done = make_main(&other.id);
+        let now = outputs().into_iter().find(|o| o.main).unwrap();
+        make_main(&main.id).unwrap();
+        done.unwrap();
+        assert_eq!(now.id, other.id);
+        assert_eq!(outputs().into_iter().find(|o| o.main).unwrap().id, main.id);
     }
 }

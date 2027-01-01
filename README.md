@@ -109,7 +109,7 @@ Under <b>Videos</b> in the main window, or <b>Download video</b> in the quick co
 <h3>Tools</h3>
 Keep Awake, keyboard cleaning, turning off the screens and what is in use right now are together under <b>Tools</b> in the main window. The brightness of your monitors is under <b>Monitors</b>. Ctrl + Alt + Del and the power keys can't be blocked while you clean, and the keys come back by themselves when the time is up.
 <h3>Combine sound</h3>
-Windows plays sound on one output at a time. Tick the ones that are to play together under <b>Settings</b>, and switch it with the speaker next to the moon or in the quick controls. They follow the volume keys. Nothing is installed for it. When Windows plays to an output without a tick, such as your headphones, the others stay quiet. If you hear an echo, move the delay.
+Windows plays sound on one output at a time. Tick the ones that are to play together under <b>Settings</b>, and switch it with the speaker next to the moon or in the quick controls. They follow the volume keys. <b>Use as main</b> picks the one Windows plays to, and <b>Play ticks</b> helps you match the delay by ear. Nothing is installed for it. When Windows plays to an output without a tick, such as your headphones, the others stay quiet. If you hear an echo, move the delay.
 <h3>Privacy lights</h3>
 Dots under the tray icon light up while an app uses the microphone (left, green), the camera (middle, orange) or the screen (right, blue). Point at it, or right-click it, to see which app it is. You can turn this off under Settings.
 </td>
