@@ -8,9 +8,11 @@ pub mod color_card;
 mod note_text;
 pub mod panel;
 pub mod slider;
+mod speakers;
 pub mod startup;
 pub mod theme;
 mod video;
+pub mod widgets;
 
 use crate::config::AppConfig;
 use crate::core::{key_block, launcher};
@@ -123,8 +125,12 @@ pub fn close_windows() {
 
 /// Starts Keystone once more for one of its other windows.
 fn open_window(arg: &str) -> std::io::Result<()> {
+    open_with(&[arg])
+}
+
+fn open_with(args: &[&str]) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
-    let child = std::process::Command::new(exe).arg(arg).spawn()?;
+    let child = std::process::Command::new(exe).args(args).spawn()?;
     unsafe { AllowSetForegroundWindow(child.id()) };
     Ok(())
 }
@@ -232,7 +238,12 @@ pub fn run_clean(seconds: u32) -> eframe::Result<()> {
 }
 
 /// With the video downloads open if there is a link for them, which can be empty.
-pub fn run_panel(msgs: Messages, controls: bool, video: Option<String>) -> eframe::Result<()> {
+pub fn run_panel(
+    msgs: Messages,
+    controls: bool,
+    video: Option<String>,
+    edit: bool,
+) -> eframe::Result<()> {
     let Some(_mutex) = single_instance(if controls {
         "Local\\KeystoneRs_Controls_SingleInstance_v1"
     } else {
@@ -261,6 +272,9 @@ pub fn run_panel(msgs: Messages, controls: bool, video: Option<String>) -> efram
             let mut panel = panel::Panel::new(&cc.egui_ctx, msgs, controls);
             if let Some(link) = video {
                 panel.open_videos(&link);
+            }
+            if edit {
+                panel.edit();
             }
             Ok(Box::new(panel))
         }),

@@ -4,6 +4,7 @@ use crate::config::{
 };
 use crate::core::autostart;
 use crate::core::display::{self, MonitorInfo};
+use crate::core::features::Feature;
 use crate::core::hotkeys::{self, HotkeyAction};
 use crate::core::keep_awake::KeepAwakeMode;
 use crate::core::launcher::{self, RunningProcess};
@@ -14,6 +15,7 @@ use crate::note_files;
 use crate::ui::awake_monitors;
 use crate::ui::brightness::Brightness;
 use crate::ui::color_card::ColorCard;
+use crate::ui::speakers::Speakers;
 use crate::ui::startup::StartupPage;
 use crate::ui::theme::{self, glyph};
 use crate::ui::video::Videos;
@@ -31,6 +33,23 @@ enum Tab {
     Tools,
     Startup,
     Settings,
+}
+
+impl Tab {
+    /// Only with something on it that is turned on.
+    fn shown(self, cfg: &AppConfig) -> bool {
+        let any = |list: &[Feature]| list.iter().any(|f| cfg.has(*f));
+        match self {
+            Self::Monitors => any(&[Feature::Presets, Feature::Brightness, Feature::Colors]),
+            Self::HyperKey => any(&[Feature::HyperKey]),
+            Self::Apps => any(&[Feature::Apps]),
+            Self::Notes => any(&[Feature::Notes]),
+            Self::Videos => any(&[Feature::Videos]),
+            Self::Startup => any(&[Feature::Startup]),
+            // What is in use can always be seen.
+            Self::Tools | Self::Settings => true,
+        }
+    }
 }
 
 const COMMON_GAMES: &[(&str, &str)] = &[
@@ -62,6 +81,7 @@ pub struct KeystoneUi {
     /// From the first look at the monitors on. It leaves them alone until a slider moves.
     brightness: Option<Brightness>,
     videos: Option<Videos>,
+    speakers: Speakers,
 
     // Modals
     show_proc_picker: bool,
@@ -92,12 +112,16 @@ impl KeystoneUi {
     pub fn new(ctx: &egui::Context, mut cfg: AppConfig, msgs: Messages) -> Self {
         let monitors = display::get_monitors(&mut cfg, false);
         let autostart_on = autostart::is_enabled();
+        let tab = match Tab::Monitors.shown(&cfg) {
+            true => Tab::Monitors,
+            false => Tab::Settings,
+        };
         Self {
             logo: theme::logo(ctx),
             ask_notes_folder: false,
             cfg,
             msgs,
-            tab: Tab::Monitors,
+            tab,
             status: String::new(),
             undo: None,
             cfg_seen: AppConfig::saved_at(),
@@ -108,6 +132,7 @@ impl KeystoneUi {
             startup: StartupPage::default(),
             brightness: None,
             videos: None,
+            speakers: Speakers::default(),
             show_proc_picker: false,
             pick_target: false,
             renaming: None,
@@ -208,7 +233,7 @@ impl KeystoneUi {
             return Some(format!("Already used for {}. Try another.", b.label));
         }
         // The Hyper Key works even where another app has the same keys.
-        let hyper = mods == self.cfg.hyper_modifier_flags() && self.cfg.hyper_key_enabled;
+        let hyper = mods == self.cfg.hyper_modifier_flags() && self.cfg.hyper_on();
         if !hyper && self.cfg.hyper_name(mods).is_none() && !hotkeys::is_free(mods, vk) {
             return Some("Windows or another app already uses that. Try another.".into());
         }
@@ -363,6 +388,9 @@ impl eframe::App for KeystoneUi {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.refresh_config();
         self.capture_hotkey(ctx);
+        if !self.tab.shown(&self.cfg) {
+            self.tab = Tab::Settings;
+        }
         if self.cfg.keep_awake_until > unix_now() {
             ctx.request_repaint_after(Duration::from_secs(5)); // The time left is shown.
         }
@@ -412,6 +440,9 @@ impl eframe::App for KeystoneUi {
                     (Tab::Startup, glyph::POWER, "Startup"),
                     (Tab::Settings, glyph::SETTINGS, "Settings"),
                 ] {
+                    if !tab.shown(&self.cfg) {
+                        continue;
+                    }
                     if theme::nav_item(ui, icon, label, self.tab == tab).clicked() {
                         if tab == Tab::Startup && self.tab != tab {
                             self.startup.refresh();
@@ -518,12 +549,11 @@ impl KeystoneUi {
     fn draw_monitors_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                theme::page_title(
-                    ui,
-                    "Monitors",
-                    "Switch between layouts and match the colors.",
-                );
+                theme::page_title(ui, "Monitors", "Layouts, brightness and colors.");
             });
+            if !self.cfg.has(Feature::Presets) {
+                return;
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Refresh").clicked() {
                     self.refresh_monitors();
@@ -536,8 +566,29 @@ impl KeystoneUi {
         });
 
         ui.add_space(12.0);
+        if self.cfg.has(Feature::Presets) {
+            self.presets_card(ui);
+            ui.add_space(12.0);
+            self.monitors_card(ui);
+            ui.add_space(12.0);
+        }
+        if self.cfg.has(Feature::Brightness) {
+            self.brightness_card(ui);
+            ui.add_space(12.0);
+        }
+        if self.cfg.has(Feature::Colors) {
+            if let Some(m) = self.color.draw(ui, &self.cfg, &self.monitors) {
+                self.status = m;
+                self.undo = None;
+            }
+            ui.add_space(12.0);
+        }
+        if self.cfg.has(Feature::Presets) {
+            self.preset_shortcuts(ui);
+        }
+    }
 
-        // Presets card
+    fn presets_card(&mut self, ui: &mut egui::Ui) {
         theme::card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 theme::section(ui, "Presets");
@@ -643,10 +694,9 @@ impl KeystoneUi {
                 }
             }
         });
+    }
 
-        ui.add_space(12.0);
-
-        // Monitors card
+    fn monitors_card(&mut self, ui: &mut egui::Ui) {
         theme::card_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 theme::section(ui, "Your monitors");
@@ -724,17 +774,9 @@ impl KeystoneUi {
                 self.monitors = display::get_monitors(&mut self.cfg, false);
             }
         });
+    }
 
-        ui.add_space(12.0);
-        self.brightness_card(ui);
-
-        ui.add_space(12.0);
-        if let Some(m) = self.color.draw(ui, &self.cfg, &self.monitors) {
-            self.status = m;
-            self.undo = None;
-        }
-
-        ui.add_space(12.0);
+    fn preset_shortcuts(&mut self, ui: &mut egui::Ui) {
         theme::card_frame().show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
             theme::section(ui, "Shortcuts and startup");
@@ -1106,8 +1148,16 @@ impl KeystoneUi {
             let list = monitors::connected(|id, own| cfg.get_display_label(id, own));
             Brightness::new(&ctx, list, &levels::load())
         });
-        if theme::card_frame().show(ui, |ui| b.show(ui)).inner {
+        let sound = self.speakers.button(&self.cfg);
+        let moon = self.cfg.has(Feature::ScreensOff);
+        let card = theme::card_frame().show(ui, |ui| b.show(ui, moon, sound));
+        let clicked = card.inner;
+        if clicked.screens_off {
             self.start_window("--screens-off");
+        }
+        if clicked.sound {
+            self.cfg.speakers_together = !self.cfg.speakers_together;
+            self.save_and_reload("Saved");
         }
     }
 
@@ -1121,32 +1171,38 @@ impl KeystoneUi {
         theme::page_title(
             ui,
             "Tools",
-            "Keep the PC awake, clean the keyboard, turn off the screens and see what uses your mic.",
+            "Small helpers, and what uses your microphone, camera and screen right now.",
         );
         ui.add_space(12.0);
-        self.awake_card(ui);
-        ui.add_space(12.0);
-        theme::card_frame().show(ui, |ui| {
-            theme::section(ui, "Clean the keyboard");
-            let text =
+        if self.cfg.has(Feature::KeepAwake) {
+            self.awake_card(ui);
+            ui.add_space(12.0);
+        }
+        if self.cfg.has(Feature::Clean) {
+            theme::card_frame().show(ui, |ui| {
+                theme::section(ui, "Clean the keyboard");
+                let text =
                 "Turns the keyboard off for a while, so you can wipe it. The mouse still works.";
-            ui.label(RichText::new(text).size(12.0).color(theme::TEXT_MUTED));
-            if let Some(seconds) = super::clean::choices(ui) {
-                if let Err(e) = super::clean_keyboard(seconds) {
-                    self.status = format!("Couldn't start: {e}");
-                }
-            }
-        });
-        ui.add_space(12.0);
-        theme::card_frame().show(ui, |ui| {
-            let detail = "Until you move the mouse or press a key. The PC keeps running";
-            theme::setting_row(ui, "Turn off the screens", detail, |ui| {
-                if ui.button("Turn off").clicked() {
-                    self.start_window("--screens-off");
+                ui.label(RichText::new(text).size(12.0).color(theme::TEXT_MUTED));
+                if let Some(seconds) = super::clean::choices(ui) {
+                    if let Err(e) = super::clean_keyboard(seconds) {
+                        self.status = format!("Couldn't start: {e}");
+                    }
                 }
             });
-        });
-        ui.add_space(12.0);
+            ui.add_space(12.0);
+        }
+        if self.cfg.has(Feature::ScreensOff) {
+            theme::card_frame().show(ui, |ui| {
+                let detail = "Until you move the mouse or press a key. The PC keeps running";
+                theme::setting_row(ui, "Turn off the screens", detail, |ui| {
+                    if ui.button("Turn off").clicked() {
+                        self.start_window("--screens-off");
+                    }
+                });
+            });
+            ui.add_space(12.0);
+        }
         theme::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             theme::section(ui, "In use right now");
@@ -1216,7 +1272,7 @@ impl KeystoneUi {
     }
 
     fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
-        theme::page_title(ui, "Settings", "Startup, notifications and privacy.");
+        theme::page_title(ui, "Settings", "What Keystone does, its menus, and sound.");
         ui.add_space(12.0);
 
         theme::card_frame().show(ui, |ui| {
@@ -1238,14 +1294,6 @@ impl KeystoneUi {
             ) {
                 self.save_and_reload("Saved");
             }
-            if theme::toggle_row(
-                ui,
-                "Privacy lights",
-                "Dots under the tray icon: green for the microphone, orange for the camera, blue for the screen. Looks once a second in the background. A right-click on the icon also tells without this",
-                &mut self.cfg.privacy_lights,
-            ) {
-                self.save_and_reload("Saved");
-            }
             let dir = AppConfig::config_dir();
             theme::setting_row(ui, "Settings folder", &dir.display().to_string(), |ui| {
                 if ui.button("Open").clicked() {
@@ -1262,6 +1310,61 @@ impl KeystoneUi {
                 }
             });
         });
+        ui.add_space(12.0);
+        self.menus_card(ui);
+        ui.add_space(12.0);
+        if self.cfg.has(Feature::Sound) {
+            if self.speakers.card(ui, &mut self.cfg) {
+                self.save_and_reload("Saved");
+            }
+            ui.add_space(12.0);
+        }
+        self.features_card(ui);
+        // What is plugged in shows up by itself.
+        ui.ctx().request_repaint_after(Duration::from_secs(2));
+    }
+
+    /// The menus are arranged where they are used.
+    fn menus_card(&mut self, ui: &mut egui::Ui) {
+        theme::card_frame().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 14.0;
+            theme::section(ui, "Tray menus");
+            let detail = "Choose what it shows, where and how big. The pencil in it does the same";
+            for (title, arg) in [("Left click", "--panel"), ("Right click", "--controls")] {
+                theme::setting_row(ui, title, detail, |ui| {
+                    if ui.button("Edit").clicked() {
+                        if let Err(e) = super::open_with(&[arg, "--edit-menu"]) {
+                            self.status = format!("Couldn't open it: {e}");
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    fn features_card(&mut self, ui: &mut egui::Ui) {
+        let mut change = None;
+        theme::card_frame().show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 14.0;
+            theme::section(ui, "Features");
+            let text = "Turn off what you don't need. It doesn't run then and isn't shown \
+                        anywhere, and everything is as it was when you turn it on again.";
+            ui.label(RichText::new(text).size(12.0).color(theme::TEXT_MUTED));
+            for f in Feature::ALL {
+                let mut on = self.cfg.has(f);
+                if theme::toggle_row(ui, f.name(), f.detail(), &mut on) {
+                    change = Some((f, on));
+                }
+            }
+        });
+        if let Some((f, on)) = change {
+            if f == Feature::Brightness && !on {
+                self.keep_brightness();
+            }
+            self.cfg.set_feature(f, on);
+            let state = if on { "on" } else { "off" };
+            self.save_and_reload(format!("{} is {state}", f.name()));
+        }
     }
 
     fn draw_modals(&mut self, ctx: &egui::Context) {

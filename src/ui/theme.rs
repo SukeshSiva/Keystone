@@ -69,6 +69,8 @@ pub mod glyph {
     pub const DELETE: &str = "\u{E74D}";
     pub const CLEAN: &str = "\u{EA99}";
     pub const TOOLS: &str = "\u{E90F}";
+    pub const EDIT: &str = "\u{E70F}";
+    pub const SPEAKER: &str = "\u{E767}";
     pub const COLOR: &str = "\u{E790}";
 }
 
@@ -236,16 +238,36 @@ pub fn icon_button(ui: &mut egui::Ui, g: &str, tip: &str) -> egui::Response {
 }
 
 pub fn sized_icon_button(ui: &mut egui::Ui, g: &str, tip: &str, size: f32) -> egui::Response {
+    let resp = icon_in(ui, g, tip, size, TEXT_SECONDARY, TEXT_PRIMARY);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+    resp
+}
+
+/// An icon that is green while what it switches is on.
+pub fn icon_switch(ui: &mut egui::Ui, g: &str, name: &str, tip: &str, size: f32, on: bool) -> bool {
+    let (color, hover) = match on {
+        true => (GREEN, GREEN),
+        false => (TEXT_SECONDARY, TEXT_PRIMARY),
+    };
+    let resp = icon_in(ui, g, tip, size, color, hover);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, name));
+    resp.clicked()
+}
+
+fn icon_in(
+    ui: &mut egui::Ui,
+    g: &str,
+    tip: &str,
+    size: f32,
+    color: Color32,
+    hover: Color32,
+) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
     if resp.hovered() || resp.has_focus() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(8), CARD_HOVER);
     }
-    let color = if resp.hovered() {
-        TEXT_PRIMARY
-    } else {
-        TEXT_SECONDARY
-    };
+    let color = if resp.hovered() { hover } else { color };
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -253,7 +275,6 @@ pub fn sized_icon_button(ui: &mut egui::Ui, g: &str, tip: &str, size: f32) -> eg
         FontId::new((size * 0.47).round(), icons()),
         color,
     );
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
     resp.on_hover_text(tip)
 }
 

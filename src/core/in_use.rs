@@ -121,8 +121,9 @@ impl Watcher {
     }
 }
 
-const DEVICE_ENUMERATOR: GUID = GUID::from_u128(0xbcde0395_e52f_467c_8e3d_c4579291692e);
-const I_DEVICE_ENUMERATOR: GUID = GUID::from_u128(0xa95664d2_9614_4f35_a746_de8db63617e6);
+pub(super) const DEVICE_ENUMERATOR: GUID = GUID::from_u128(0xbcde0395_e52f_467c_8e3d_c4579291692e);
+pub(super) const I_DEVICE_ENUMERATOR: GUID =
+    GUID::from_u128(0xa95664d2_9614_4f35_a746_de8db63617e6);
 const I_SESSION_MANAGER: GUID = GUID::from_u128(0x77aa99a0_1bd6_484f_8bc7_2c654c9a9b6f);
 const I_SESSION_CONTROL: GUID = GUID::from_u128(0xbfb7ff88_7239_4fc9_8fa2_07c950be9c6d);
 

@@ -1,9 +1,10 @@
-//! The two flyouts of the tray icon: sticky notes and brightness on a left click,
-//! controls on a right click. They share one size and place.
+//! The two flyouts of the tray icon, for a left and a right click. Each shows the widgets
+//! that were chosen for it. They share one size and place.
 
 use super::note_text;
 use crate::color::{levels, monitors};
 use crate::config::{unix_now, AppConfig};
+use crate::core::features::Feature;
 use crate::core::in_use::InUse;
 use crate::core::keep_awake::KeepAwakeMode;
 use crate::core::{display, launcher, screen_timer};
@@ -16,8 +17,10 @@ use crate::notes::{self, Note};
 use crate::ui::awake_monitors;
 use crate::ui::brightness::Brightness;
 use crate::ui::clean;
+use crate::ui::speakers::Speakers;
 use crate::ui::theme::{self, glyph};
 use crate::ui::video::Videos;
+use crate::ui::widgets::{self, Cells, Edit, Item, Widget, GAP, ROW};
 use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, RichText, Sense, Vec2};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -64,12 +67,18 @@ pub struct Panel {
     show_archive: bool,
     search: String,
     undo: Option<Undo>,
-    /// Only next to the notes, so that the controls leave the monitors alone.
+    /// From the first time they are shown. They leave the monitors alone until then.
     brightness: Option<Brightness>,
     /// The times to clean the keyboard are shown.
     cleaning: bool,
     /// The video downloads, while they fill the controls.
     videos: Option<Videos>,
+    speakers: Speakers,
+    items: Vec<Item>,
+    /// The menu is being arranged.
+    editing: bool,
+    /// How high everything but the notes is, which get the rest.
+    others: f32,
 }
 
 struct Undo {
@@ -91,10 +100,7 @@ enum Action {
 impl Panel {
     pub fn new(ctx: &egui::Context, msgs: Messages, controls: bool) -> Self {
         let (cfg, _) = AppConfig::load();
-        let brightness = (!controls).then(|| {
-            let list = monitors::connected(|id, own| cfg.get_display_label(id, own));
-            Brightness::new(ctx, list, &levels::load())
-        });
+        let items = widgets::load(&cfg, controls);
         let mut panel = Self {
             controls,
             cfg,
@@ -116,12 +122,21 @@ impl Panel {
             show_archive: false,
             search: String::new(),
             undo: None,
-            brightness,
+            brightness: None,
             cleaning: false,
             videos: None,
+            speakers: Speakers::default(),
+            items,
+            editing: false,
+            others: 0.0,
         };
         panel.refresh_notes();
         panel
+    }
+
+    /// Starts arranging the menu.
+    pub fn edit(&mut self) {
+        self.editing = true;
     }
 
     pub fn open_videos(&mut self, link: &str) {
@@ -151,6 +166,9 @@ impl Panel {
             if let Ok(Some(cfg)) = AppConfig::read() {
                 self.cfg = cfg;
                 self.cfg_seen = saved;
+                if !self.editing {
+                    self.items = widgets::load(&self.cfg, self.controls);
+                }
             }
         }
     }
@@ -331,72 +349,6 @@ pub(super) fn in_use(ui: &mut egui::Ui, found: &[InUse]) {
     ui.add_space(2.0);
 }
 
-fn tile(ui: &mut egui::Ui, width: f32, g: &str, title: &str, detail: &str, on: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 78.0), Sense::click());
-    let (bg, fg, sub) = if on {
-        (
-            theme::ACCENT,
-            theme::ON_ACCENT,
-            Color32::from_rgb(92, 92, 98),
-        )
-    } else if resp.hovered() || resp.has_focus() {
-        (
-            theme::CARD_HOVER,
-            theme::TEXT_PRIMARY,
-            theme::TEXT_SECONDARY,
-        )
-    } else {
-        (theme::CARD_BG, theme::TEXT_PRIMARY, theme::TEXT_MUTED)
-    };
-    let p = ui.painter_at(rect);
-    p.rect_filled(rect, CornerRadius::same(12), bg);
-    let left = rect.left() + 14.0;
-    let text = |y: f32, s: &str, font: FontId, c: Color32| {
-        p.text(
-            egui::pos2(left, rect.top() + y),
-            egui::Align2::LEFT_CENTER,
-            s,
-            font,
-            c,
-        );
-    };
-    text(
-        20.0,
-        g,
-        FontId::new(16.0, egui::FontFamily::Name("icons".into())),
-        fg,
-    );
-    text(
-        44.0,
-        title,
-        FontId::new(13.5, egui::FontFamily::Name("semibold".into())),
-        fg,
-    );
-    text(61.0, detail, FontId::proportional(12.0), sub);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, title));
-    resp.clicked()
-}
-
-/// A smaller tile for something that is done once, with its icon next to its name.
-fn tool(ui: &mut egui::Ui, width: f32, g: &str, title: &str, open: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 42.0), Sense::click());
-    let bg = match open || resp.hovered() || resp.has_focus() {
-        true => theme::CARD_HOVER,
-        false => theme::CARD_BG,
-    };
-    let p = ui.painter_at(rect);
-    p.rect_filled(rect, CornerRadius::same(10), bg);
-    let at = |x: f32| egui::pos2(rect.left() + x, rect.center().y);
-    let left = egui::Align2::LEFT_CENTER;
-    let icon = FontId::new(15.0, theme::icons());
-    p.text(at(12.0), left, g, icon, theme::TEXT_SECONDARY);
-    let font = FontId::new(13.0, theme::semibold());
-    p.text(at(36.0), left, title, font, theme::TEXT_PRIMARY);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
-    resp
-}
-
-/// Like `note_colors`, for formatted text.
 fn note_look(note: &Note, size: f32) -> note_text::Look {
     let (_, _, [r, g, b]) = notes::PALETTE[note.color % notes::PALETTE.len()];
     note_text::Look {
@@ -666,6 +618,7 @@ impl eframe::App for Panel {
                 if !v.back() {
                     self.videos = None;
                 }
+            } else if std::mem::take(&mut self.editing) {
             } else if self.reading.is_some() {
                 self.stop_reading();
             } else if !self.search.is_empty() {
@@ -689,12 +642,11 @@ impl eframe::App for Panel {
         {
             self.save_draft();
         }
-        if self.controls {
-            // Looks while this window is open. There is no window to tell: it draws anyway.
-            // So it also works for those who don't want the lights in the tray all the time.
-            lights::set_on(true, std::ptr::null_mut(), 0);
-            self.refresh_config();
-        } else {
+        self.refresh_config();
+        // Looks while this window is open. There is no window to tell: it draws anyway.
+        // So it also works for those who don't want the lights in the tray all the time.
+        lights::set_on(self.shows(Widget::InUse), std::ptr::null_mut(), 0);
+        if self.shows(Widget::Notes) {
             self.refresh_notes();
         }
         ctx.request_repaint_after(Duration::from_millis(200));
@@ -702,12 +654,7 @@ impl eframe::App for Panel {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(Margin::same(16)))
             .show(ctx, |ui| {
-                if self.controls {
-                    self.draw_controls(ui);
-                } else {
-                    self.brightness_row(ui);
-                    self.sticky_notes(ui);
-                }
+                self.draw(ui);
             });
     }
 
@@ -726,41 +673,223 @@ impl eframe::App for Panel {
 }
 
 impl Panel {
-    fn draw_controls(&mut self, ui: &mut egui::Ui) {
+    fn shows(&self, w: Widget) -> bool {
+        self.items.iter().any(|i| i.widget == w) && w.available(&self.cfg)
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
         if let Some(v) = &mut self.videos {
             if v.show(ui) {
                 self.videos = None;
             }
             return;
         }
+        if self.editing {
+            return self.arrange(ui);
+        }
+        // An open note gets all the room.
+        if self.reading.is_some() {
+            return self.sticky_notes(ui);
+        }
         ui.horizontal(|ui| {
             ui.image((self.logo.id(), Vec2::splat(24.0)));
             ui.label(theme::bold("Keystone", 15.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::danger_button(ui, "Quit").clicked() {
+                if self.controls && theme::danger_button(ui, "Quit").clicked() {
                     ipc::notify_daemon(self.msgs.quit, 0, 0);
                     self.close(ui.ctx());
                 }
-                if theme::primary_button(ui, "Open Keystone").clicked() {
+                if self.controls && theme::primary_button(ui, "Open Keystone").clicked() {
                     self.open_app(ui.ctx());
+                }
+                if theme::icon_button(ui, glyph::EDIT, "Edit this menu").clicked() {
+                    self.edit();
                 }
             });
         });
         ui.add_space(8.0);
-        // There can be more presets and shortcuts than fit.
+        // There can be more than fits.
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| self.quick_controls(ui));
     }
 
+    fn arrange(&mut self, ui: &mut egui::Ui) {
+        let result = widgets::edit(ui, &mut self.items, &self.cfg);
+        let controls = self.controls;
+        match result {
+            Edit::Nothing => {}
+            Edit::Done => self.editing = false,
+            Edit::Save => {
+                let items = self.items.clone();
+                self.change_config(|c| widgets::store(c, controls, Some(&items)));
+            }
+            Edit::Reset => {
+                self.change_config(|c| widgets::store(c, controls, None));
+                self.items = widgets::default_items(controls);
+            }
+        }
+    }
+
+    /// The widgets, in rows that are filled from the left.
     fn quick_controls(&mut self, ui: &mut egui::Ui) {
-        in_use(ui, &lights::found());
-        self.tiles(ui);
-        self.awake_card(ui);
-        self.tools(ui);
-        self.shortcuts(ui);
-        if let Some(e) = &self.error {
+        if let Some(e) = self.error.as_ref().filter(|_| !self.shows(Widget::Notes)) {
             ui.label(RichText::new(e).size(12.0).color(theme::RED));
+        }
+        let room = ui.available_height().min(ui.clip_rect().height());
+        let top = ui.cursor().top();
+        let mut notes_height = 0.0;
+        let shown = |i: &&Item| i.widget.available(&self.cfg);
+        let items: Vec<Item> = self.items.iter().filter(shown).copied().collect();
+        if items.is_empty() {
+            let text = "Nothing here. Click the pencil to add something.";
+            ui.label(RichText::new(text).color(theme::TEXT_MUTED));
+        }
+        ui.spacing_mut().item_spacing.y = GAP;
+        let own = |i: &Item| i.widget.cells(i.size).own_height;
+        for part in items.chunk_by(|a, b| !own(a) && !own(b)) {
+            if own(&part[0]) {
+                if part[0].widget == Widget::Notes {
+                    notes_height = (room - self.others).max(240.0);
+                    let size = Vec2::new(ui.available_width(), notes_height);
+                    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                    self.inside(ui, rect, part[0].widget);
+                } else {
+                    self.content(ui, part[0].widget);
+                }
+                continue;
+            }
+            let cells: Vec<Cells> = part.iter().map(|i| i.widget.cells(i.size)).collect();
+            let (places, rows) = widgets::pack(&cells);
+            let width = ui.available_width();
+            let size = Vec2::new(width, rows as f32 * (ROW + GAP) - GAP);
+            let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+            for ((i, c), at) in part.iter().zip(cells).zip(places) {
+                let rect = widgets::place(c, at, width, ROW).translate(area.min.to_vec2());
+                match i.widget {
+                    Widget::Notes | Widget::Displays | Widget::Apps => {
+                        self.inside(ui, rect, i.widget)
+                    }
+                    _ => self.button(ui, rect, *i),
+                }
+            }
+            if self.cleaning && part.iter().any(|i| i.widget == Widget::Clean) {
+                self.clean_times(ui);
+            }
+        }
+        // Not the size of the page, which is never less than the window.
+        let others = ui.cursor().top() - GAP - top - notes_height;
+        if notes_height > 0.0 && (others - self.others).abs() > 0.5 {
+            self.others = others;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// A widget with more in it than a button, in a place of a fixed size.
+    fn inside(&mut self, ui: &mut egui::Ui, rect: egui::Rect, w: Widget) {
+        // A child that takes no room itself, or what follows would move up to its end.
+        let child = |ui: &mut egui::Ui, rect: egui::Rect| {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(w.key()));
+            child.set_clip_rect(rect.expand(1.0).intersect(ui.clip_rect()));
+            child
+        };
+        if w == Widget::Notes {
+            return self.sticky_notes(&mut child(ui, rect));
+        }
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(12), theme::CARD_BG);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(&mut child(ui, rect.shrink(10.0)), |ui| self.content(ui, w));
+    }
+
+    /// A widget that is as high as it needs to be.
+    fn content(&mut self, ui: &mut egui::Ui, w: Widget) {
+        match w {
+            Widget::InUse => in_use(ui, &lights::found()),
+            Widget::AwakeTimes => self.awake_card(ui),
+            Widget::Displays => self.displays(ui),
+            Widget::Apps => self.apps(ui),
+            Widget::Brightness => self.brightness_row(ui),
+            _ => {}
+        }
+    }
+
+    fn button(&mut self, ui: &mut egui::Ui, rect: egui::Rect, i: Item) {
+        let on_off = |on: bool| if on { "On" } else { "Off" };
+        let awake = KeepAwakeMode::from_config(&self.cfg);
+        let (detail, on) = match i.widget {
+            Widget::Hyper => {
+                let on = self.cfg.hyper_key_enabled;
+                (on_off(on).to_owned(), Some(on))
+            }
+            Widget::Awake => (awake.status_text(), Some(awake != KeepAwakeMode::Off)),
+            Widget::Sound => {
+                self.speakers.refresh();
+                let on = self.cfg.speakers_together;
+                (self.speakers.status(&self.cfg), Some(on))
+            }
+            Widget::Video => ("Instagram, YouTube and more".to_owned(), None),
+            Widget::Clean => ("Keys off for a while".to_owned(), None),
+            Widget::ScreensOff => ("Until you move the mouse".to_owned(), None),
+            Widget::Colors => ("Make monitors look alike".to_owned(), None),
+            Widget::NewNote => ("On the desktop".to_owned(), None),
+            _ => return,
+        };
+        if !widgets::tile(ui, rect, i, &detail, on).clicked() {
+            return;
+        }
+        match i.widget {
+            Widget::Hyper => {
+                if self.change_config(|c| c.hyper_key_enabled = !c.hyper_key_enabled) {
+                    ipc::notify_daemon(self.msgs.hyper_toggle, 0, 0);
+                }
+            }
+            Widget::Awake => {
+                let change = |c: &mut AppConfig| {
+                    c.keep_awake_always_on = awake == KeepAwakeMode::Off;
+                    c.keep_awake_until = 0;
+                };
+                if self.change_config(change) {
+                    ipc::notify_daemon(self.msgs.awake_toggle, 0, 0);
+                }
+            }
+            Widget::Sound => self.switch_sound(),
+            Widget::Video => self.open_videos(""),
+            Widget::Clean => self.cleaning = !self.cleaning,
+            Widget::ScreensOff => self.screens_off(ui.ctx()),
+            Widget::Colors => match super::open_window("--color") {
+                Ok(()) => self.close(ui.ctx()),
+                Err(e) => self.error = Some(format!("Couldn't open it: {e}")),
+            },
+            Widget::NewNote => self.note_request(ui.ctx(), self.msgs.note_new, 0),
+            _ => {}
+        }
+    }
+
+    fn clean_times(&mut self, ui: &mut egui::Ui) {
+        if let Some(seconds) = clean::choices(ui) {
+            match super::clean_keyboard(seconds) {
+                Ok(()) => self.close(ui.ctx()),
+                Err(e) => self.error = Some(format!("Couldn't start: {e}")),
+            }
+        }
+    }
+
+    fn brightness_row(&mut self, ui: &mut egui::Ui) {
+        let (cfg, ctx) = (&self.cfg, ui.ctx().clone());
+        let b = self.brightness.get_or_insert_with(|| {
+            let list = monitors::connected(|id, own| cfg.get_display_label(id, own));
+            Brightness::new(&ctx, list, &levels::load())
+        });
+        let sound = self.speakers.button(&self.cfg);
+        let moon = self.cfg.has(Feature::ScreensOff);
+        let clicked = ui.scope(|ui| b.show(ui, moon, sound)).inner;
+        if clicked.screens_off {
+            self.screens_off(ui.ctx());
+        }
+        if clicked.sound {
+            self.switch_sound();
         }
     }
 
@@ -805,52 +934,6 @@ impl Panel {
         }
     }
 
-    /// Each runs only from the click until it is done.
-    fn tools(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
-        ui.label(theme::bold("Tools", 13.5));
-        let width = (ui.available_width() - 8.0) / 2.0;
-        ui.horizontal(|ui| {
-            if tool(ui, width, glyph::DOWNLOAD, "Download video", false)
-                .on_hover_text("Instagram, YouTube, Facebook and more")
-                .clicked()
-            {
-                self.open_videos("");
-            }
-            if tool(ui, width, glyph::CLEAN, "Clean keyboard", self.cleaning)
-                .on_hover_text("Turns the keyboard off for a while, so you can wipe it")
-                .clicked()
-            {
-                self.cleaning = !self.cleaning;
-            }
-        });
-        if self.cleaning {
-            if let Some(seconds) = clean::choices(ui) {
-                match super::clean_keyboard(seconds) {
-                    Ok(()) => self.close(ui.ctx()),
-                    Err(e) => self.error = Some(format!("Couldn't start: {e}")),
-                }
-            }
-        }
-        ui.horizontal(|ui| {
-            if tool(ui, width, glyph::MOON, "Screens off", false)
-                .on_hover_text("Until you move the mouse or press a key. The PC keeps running")
-                .clicked()
-            {
-                self.screens_off(ui.ctx());
-            }
-            if tool(ui, width, glyph::COLOR, "Match colors", false)
-                .on_hover_text("Makes your monitors look alike")
-                .clicked()
-            {
-                match super::open_window("--color") {
-                    Ok(()) => self.close(ui.ctx()),
-                    Err(e) => self.error = Some(format!("Couldn't open it: {e}")),
-                }
-            }
-        });
-    }
-
     fn open_app(&mut self, ctx: &egui::Context) {
         let started = std::env::current_exe()
             .and_then(|exe| std::process::Command::new(exe).arg("--ui").spawn());
@@ -863,78 +946,62 @@ impl Panel {
         }
     }
 
-    fn tiles(&mut self, ui: &mut egui::Ui) {
-        let width = (ui.available_width() - 8.0) / 2.0;
-        ui.horizontal(|ui| {
-            let on = self.cfg.hyper_key_enabled;
-            let detail = if on { "On" } else { "Off" };
-            if tile(ui, width, glyph::KEYBOARD, "Hyper Key", detail, on)
-                && self.change_config(|c| c.hyper_key_enabled = !on)
-            {
-                ipc::notify_daemon(self.msgs.hyper_toggle, !on as usize, 0);
-            }
-
-            let mode = KeepAwakeMode::from_config(&self.cfg);
-            let on = mode != KeepAwakeMode::Off;
-            if tile(
-                ui,
-                width,
-                glyph::AWAKE,
-                "Keep Awake",
-                &mode.status_text(),
-                on,
-            ) && self.change_config(|c| {
-                c.keep_awake_always_on = !on;
-                c.keep_awake_until = 0;
-            }) {
-                ipc::notify_daemon(self.msgs.awake_toggle, 0, 0);
-            }
-        });
+    fn switch_sound(&mut self) {
+        if self.change_config(|c| c.speakers_together = !c.speakers_together) {
+            ipc::notify_daemon(self.msgs.reload, 0, 0);
+        }
     }
 
-    fn shortcuts(&mut self, ui: &mut egui::Ui) {
-        let mut launch = None;
-        let mut preset = None;
-        let mut toggle = false;
-        if !self.cfg.presets.is_empty() || !self.cfg.selected_monitor_ids.is_empty() {
-            ui.add_space(8.0);
-            ui.label(theme::bold("Displays", 13.5));
-            ui.horizontal_wrapped(|ui| {
-                for p in self.cfg.presets.iter().take(6) {
-                    if ui.button(&p.name).clicked() {
-                        preset = Some(p.clone());
-                    }
-                }
-                if !self.cfg.selected_monitor_ids.is_empty() {
-                    toggle = ui.button("Toggle selected").clicked();
-                }
-            });
+    fn displays(&mut self, ui: &mut egui::Ui) {
+        ui.label(theme::bold("Displays", 13.5));
+        let any = !self.cfg.selected_monitor_ids.is_empty();
+        if self.cfg.presets.is_empty() && !any {
+            let text = "Save a layout under Monitors first.";
+            ui.label(RichText::new(text).size(12.0).color(theme::TEXT_MUTED));
+            return;
         }
-        if !self.cfg.app_shortcuts.is_empty() {
-            ui.add_space(8.0);
-            ui.label(theme::bold("App shortcuts", 13.5));
-            ui.horizontal_wrapped(|ui| {
-                for a in self.cfg.app_shortcuts.iter().take(8) {
-                    if ui.button(&a.name).clicked() {
-                        launch = Some(a.clone());
-                    }
+        let (mut preset, mut toggle) = (None, false);
+        ui.horizontal_wrapped(|ui| {
+            for p in self.cfg.presets.iter().take(6) {
+                if ui.button(&p.name).clicked() {
+                    preset = Some(p.clone());
                 }
-            });
-        }
+            }
+            if any {
+                toggle = ui.button("Toggle selected").clicked();
+            }
+        });
         if toggle {
             let ids = self.cfg.selected_monitor_ids.clone();
             let r = display::toggle_monitors(&mut self.cfg, &ids);
             self.display_done(ui.ctx(), r);
         }
+        if let Some(p) = preset {
+            let r = display::apply_preset(&mut self.cfg, &p);
+            self.display_done(ui.ctx(), r);
+        }
+    }
+
+    fn apps(&mut self, ui: &mut egui::Ui) {
+        ui.label(theme::bold("App shortcuts", 13.5));
+        if self.cfg.app_shortcuts.is_empty() {
+            let text = "Add apps under App shortcuts first.";
+            ui.label(RichText::new(text).size(12.0).color(theme::TEXT_MUTED));
+            return;
+        }
+        let mut launch = None;
+        ui.horizontal_wrapped(|ui| {
+            for a in self.cfg.app_shortcuts.iter().take(8) {
+                if ui.button(&a.name).clicked() {
+                    launch = Some(a.clone());
+                }
+            }
+        });
         if let Some(a) = launch {
             match launcher::execute_shortcut(&a) {
                 Ok(_) => self.close(ui.ctx()),
                 Err(e) => self.error = Some(e),
             }
-        }
-        if let Some(p) = preset {
-            let r = display::apply_preset(&mut self.cfg, &p);
-            self.display_done(ui.ctx(), r);
         }
     }
 
@@ -961,24 +1028,6 @@ impl Panel {
             }
         });
         ui.add_space(4.0);
-    }
-
-    /// Stays at the bottom, below the notes. An open note gets all the room.
-    fn brightness_row(&mut self, ui: &mut egui::Ui) {
-        let Some(b) = self.brightness.as_mut().filter(|_| self.reading.is_none()) else {
-            return;
-        };
-        let screens_off = egui::TopBottomPanel::bottom("brightness")
-            .frame(egui::Frame::new().inner_margin(Margin {
-                top: 8,
-                ..Margin::ZERO
-            }))
-            .show_separator_line(false)
-            .show_inside(ui, |ui| b.show(ui))
-            .inner;
-        if screens_off {
-            self.screens_off(ui.ctx());
-        }
     }
 
     /// Leaves it to a process that stays until the screens are on again.
@@ -1274,6 +1323,7 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::widgets::Size;
     use egui::{pos2, Event, PointerButton, Pos2};
 
     struct Screen {
@@ -1421,10 +1471,23 @@ mod tests {
         panel.cfg.keep_awake_always_on = true;
         panel.cfg.keep_awake_keep_screen_on = false;
         panel.cleaning = true;
+        panel.cfg.features_off.clear();
+        panel.items = widgets::default_items(true);
+        let last = panel.items.len() - 2;
+        panel.items.insert(
+            last,
+            Item {
+                widget: Widget::Colors,
+                size: Size::Medium,
+            },
+        );
         let mut texts = Vec::new();
         for _ in 0..3 {
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, SIZE.into())),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(SIZE[0], 900.0),
+                )),
                 ..Default::default()
             };
             let out = ctx.run(input, |ctx| {
@@ -1446,14 +1509,17 @@ mod tests {
         let mut last = 0.0;
         for label in [
             "Keep Awake",
+            "Combine sound",
+            "Clean",
+            "5 min",
             "Stay awake for",
             "4 hours",
             "Monitors",
             "Sleep after",
-            "Tools",
-            "Clean keyboard",
-            "5 min",
+            "Download video",
             "Match colors",
+            "Displays",
+            "App shortcuts",
         ] {
             let place = texts.iter().find(|t| t.0 == label);
             let rect = place.unwrap_or_else(|| panic!("no {label} in {texts:?}")).1;
@@ -1464,6 +1530,58 @@ mod tests {
             );
             last = rect.top();
         }
+    }
+
+    #[test]
+    fn the_notes_get_the_room_that_is_left() {
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let mut panel = Panel::new(&ctx, Messages::register(), false);
+        panel.cfg.features_off.clear();
+        panel.notes.clear();
+        // A button is added below the notes, and then the notes are made smaller.
+        let button = Item {
+            widget: Widget::ScreensOff,
+            size: Size::Medium,
+        };
+        let notes = |size| Item {
+            widget: Widget::Notes,
+            size,
+        };
+        let mut bottom = |items: Vec<Item>| {
+            panel.items = items;
+            let mut at = 0.0;
+            for _ in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, SIZE.into())),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| {
+                    let frame = egui::Frame::new().inner_margin(Margin::same(16));
+                    let all = egui::CentralPanel::default().frame(frame);
+                    all.show(ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| panel.quick_controls(ui));
+                    });
+                });
+                let found = out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Screens off" => {
+                        Some(t.visual_bounding_rect().center().y)
+                    }
+                    _ => None,
+                });
+                at = found.expect("the button is shown");
+            }
+            at
+        };
+        // The name is 43 points into the button, which ends at the bottom margin.
+        let want = SIZE[1] - 16.0 - ROW + 43.0;
+        let at = bottom(vec![notes(Size::Large), button]);
+        assert!((at - want).abs() < 4.0, "{at} is not {want}");
+        let at = bottom(vec![notes(Size::Medium), button]);
+        let want = 16.0 + 3.0 * (ROW + GAP) + 43.0;
+        assert!((at - want).abs() < 4.0, "{at} is not {want}");
     }
 
     /// Saves settings and changes the screen timer of Windows for a moment, so give it an

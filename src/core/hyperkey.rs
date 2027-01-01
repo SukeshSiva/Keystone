@@ -60,7 +60,7 @@ impl HyperSettings {
             .filter(|s| !s.is_empty())
             .collect();
         Self {
-            enabled: cfg.hyper_key_enabled,
+            enabled: cfg.hyper_on(),
             tap_timeout_ms: cfg.hyper_key_tap_timeout_ms.clamp(80, 800),
             pause_in_fullscreen: cfg.hyper_key_pause_in_fullscreen,
             mod_ctrl: cfg.hyper_key_mod_ctrl,

@@ -106,6 +106,8 @@ struct Store {
     deleted: Option<Note>,
     dirty: bool,
     folder: Option<PathBuf>,
+    /// Turned off in the settings: nothing is on the desktop.
+    off: bool,
 }
 
 thread_local! {
@@ -167,7 +169,7 @@ fn dp(hwnd: HWND, v: i32) -> i32 {
 }
 
 /// Loads the notes and reopens those that were on the desktop.
-pub fn init() {
+pub fn init(on: bool) {
     unsafe {
         let class = wide(CLASS);
         let wc = WNDCLASSW {
@@ -193,10 +195,29 @@ pub fn init() {
     with(|s| {
         s.notes = notes;
         s.folder = note_files::folder();
+        s.off = !on;
     });
     sync_all();
     for id in open {
         show(id, false);
+    }
+}
+
+/// Takes all notes off the desktop, or puts those back that were there.
+pub fn set_on(on: bool) {
+    if with(|s| std::mem::replace(&mut s.off, !on)) != on {
+        return;
+    }
+    if on {
+        let open = |s: &mut Store| -> Vec<u32> {
+            let open = s.notes.iter().filter(|n| n.open);
+            open.map(|n| n.id).collect()
+        };
+        with(open).into_iter().for_each(|id| show(id, false));
+    } else {
+        sync_all();
+        let shown: Vec<u32> = with(|s| s.wins.keys().copied().collect());
+        shown.into_iter().for_each(close_window);
     }
 }
 
@@ -386,6 +407,9 @@ fn mark_dirty() {
 }
 
 pub fn create() {
+    if with(|s| s.off) {
+        return;
+    }
     let id = with(|s| {
         let id = next_id(&s.notes);
         s.notes.push(Note {
@@ -444,6 +468,9 @@ pub fn toggle_all() {
 }
 
 fn show(id: u32, activate: bool) {
+    if with(|s| s.off) {
+        return;
+    }
     unsafe {
         if let Some(hwnd) = with(|s| s.wins.get(&id).map(|w| w.hwnd as HWND)) {
             if activate {
@@ -1330,7 +1357,7 @@ mod tests {
             windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
                 windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
             );
-            init();
+            init(true);
             create();
             pump(300);
             let (id, edit) = with(|s| {

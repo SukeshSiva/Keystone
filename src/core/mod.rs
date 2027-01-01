@@ -1,6 +1,7 @@
 pub mod autostart;
 pub mod com;
 pub mod display;
+pub mod features;
 pub mod hotkeys;
 pub mod hyperkey;
 pub mod in_use;
@@ -11,6 +12,7 @@ pub mod launcher;
 pub mod screen_timer;
 pub mod screens_off;
 pub mod signature;
+pub mod speakers;
 pub mod startup;
 pub mod startup_list;
 pub mod startup_tree;

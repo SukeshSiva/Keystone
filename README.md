@@ -36,6 +36,9 @@
 | 🟢 **Privacy lights** | A dot under the tray icon lights up when an app uses your microphone, camera or screen. Hover or right-click to see which one. |
 | 🎬 **Video downloads** | Paste a link from Instagram, YouTube, Facebook and many more, pick a video or audio format, and find it again in the history. |
 | 🧽 **Keyboard cleaning** | Turns every key off for 30 seconds to 5 minutes, with a countdown, so you can wipe the keyboard. |
+| 🎛️ **Your own tray menus** | Two menus like a control center, for a left and a right click. Drag the widgets, change their size, and choose what each menu shows. |
+| 🧩 **Only what you need** | Every feature can be turned off in the settings. It doesn't run then and isn't shown anywhere. |
+| 🔊 **Combine sound** | Plays on as many outputs at once as you tick, such as both monitors and your headphones, with one volume, and a balance and delay for each. |
 | ☕ **Keep Awake** | Always, or for 30 minutes to 4 hours, and you choose whether the monitors stay on or sleep, and after how long. |
 
 ## Make your monitors match
@@ -100,11 +103,13 @@ Hold Caps Lock for shortcuts that no other app uses. A quick tap can still be Ca
 <h3>Sticky notes</h3>
 <b>Left-click</b> the tray icon. Search, color, archive and undo. Put notes on the desktop, keep them on top, and make task lists with Ctrl + L. Markdown is shown as you type, like in Obsidian: headings, bold, italic, highlights, lists, tasks, quotes, code, links and tags. The marks hide until the caret is in their line. Right-click the text to cut, copy, paste, or make headings, lists, checklists and more. Ctrl + B and Ctrl + I work too, a click ticks a task, and Ctrl + click opens a web link. Edits made to the <code>.md</code> files elsewhere are picked up. The brightness of your monitors is at the bottom, together or one by one. Keystone only talks to a monitor when you move its slider. The moon above it turns off the screens until you move the mouse or press a key, while the PC keeps running.
 <h3>Quick controls</h3>
-<b>Right-click</b> the tray icon to see which apps use your microphone, camera or screen, and for the Hyper Key, Keep Awake, the tools, your presets and your apps.
+The pencil at the top of either menu lets you arrange it: drag to move, the arrows change the size, and what isn't shown can be added at the bottom. Any widget can go in either menu. <b>Right-click</b> the tray icon to see which apps use your microphone, camera or screen, and for the Hyper Key, Keep Awake, the tools, your presets and your apps.
 <h3>Video downloads</h3>
 Under <b>Videos</b> in the main window, or <b>Download video</b> in the quick controls. The first time, one click gets the two free tools it needs, <a href="https://github.com/yt-dlp/yt-dlp">yt-dlp</a> and <a href="https://ffmpeg.org">ffmpeg</a> (about 230 MB to download, 370 MB on disk). Keystone checks for a newer yt-dlp once a day, but only when you open the downloads. A link you copied is filled in already. Downloads go on when you close the window, and nothing keeps running after them. Only download what you are allowed to.
 <h3>Tools</h3>
 Keep Awake, keyboard cleaning, turning off the screens and what is in use right now are together under <b>Tools</b> in the main window. The brightness of your monitors is under <b>Monitors</b>. Ctrl + Alt + Del and the power keys can't be blocked while you clean, and the keys come back by themselves when the time is up.
+<h3>Combine sound</h3>
+Windows plays sound on one output at a time. Tick the ones that are to play together under <b>Settings</b>, and switch it with the speaker next to the moon or in the quick controls. They follow the volume keys. Nothing is installed for it. When Windows plays to an output without a tick, such as your headphones, the others stay quiet. If you hear an echo, move the delay.
 <h3>Privacy lights</h3>
 Dots under the tray icon light up while an app uses the microphone (left, green), the camera (middle, orange) or the screen (right, blue). Point at it, or right-click it, to see which app it is. You can turn this off under Settings.
 </td>
@@ -140,6 +145,7 @@ Everything can be scripted, for example from a Stream Deck or Task Scheduler.
 | `--awake-for MINUTES` | Stays awake for a while |
 | `--awake-on`, `--awake-off`, `--awake-toggle` | Controls Keep Awake |
 | `--hyper-on`, `--hyper-off`, `--hyper-toggle` | Controls the Hyper Key |
+| `--speakers-on`, `--speakers-off`, `--speakers-toggle` | Plays on all the sound outputs you ticked |
 
 ```powershell
 .\keystone-rs.exe --preset "Movie night"
@@ -173,6 +179,8 @@ Colors are previewed live with the graphics card's color curves, and saved as an
 | `src/markdown.rs` | Reads the formatting in a note |
 | `src/note_format.rs`, `src/note_menu.rs` | The right-click menu of a note and what it does |
 | `src/lights.rs`, `src/core/in_use.rs` | Privacy lights, and finding out who uses the microphone, camera and screen |
+| `src/core/features.rs`, `src/ui/widgets.rs` | What can be turned off, and the grid of widgets in the menus |
+| `src/core/speakers.rs` | Combining sound outputs |
 | `src/core/` | Hyper Key, displays, launcher, keep-awake, autostart |
 | `src/color/` | Color math, profiles, test screens and the guided match |
 | `src/ui/` | Panels, main window and theme |

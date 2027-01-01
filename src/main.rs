@@ -34,6 +34,11 @@ fn main() {
         std::process::exit(core::startup::run_change(change));
     }
     if args.startup_check {
+        // Turned off as a whole, so it changes nothing.
+        let off = |c: AppConfig| !c.has(core::features::Feature::Startup);
+        if AppConfig::read().ok().flatten().is_some_and(off) {
+            std::process::exit(0);
+        }
         std::process::exit(core::keep_off::run_check());
     }
     if let Some(id) = &args.video_job {
@@ -76,7 +81,7 @@ fn main() {
 
     if args.panel || args.controls || args.video.is_some() {
         let controls = !args.panel;
-        if let Err(e) = ui::run_panel(msgs, controls, args.video) {
+        if let Err(e) = ui::run_panel(msgs, controls, args.video, args.edit_menu) {
             AppConfig::log(&format!("Panel error: {e}"));
         }
         return;

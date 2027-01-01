@@ -1,3 +1,4 @@
+use crate::core::speakers::{Output, LEAST_SHARE, MOST_DELAY, MOST_SHARE};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -135,6 +136,38 @@ impl Default for AppShortcut {
     }
 }
 
+/// A widget in one of the menus of the tray icon.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Placed {
+    pub widget: String,
+    pub size: String,
+}
+
+/// How a sound output takes part when several play together.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Speaker {
+    pub id: String,
+    pub name: String,
+    pub on: bool,
+    /// In percent of the output Windows plays to.
+    pub volume: u32,
+    pub delay_ms: u32,
+}
+
+impl Default for Speaker {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            on: true,
+            volume: 100,
+            delay_ms: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -177,6 +210,17 @@ pub struct AppConfig {
     /// End of a timed session in seconds since 1970, or 0.
     pub keep_awake_until: u64,
 
+    // Sound on several outputs at once
+    pub speakers_together: bool,
+    /// Only those that were changed. Monitors take part without.
+    pub speakers: Vec<Speaker>,
+
+    /// What was turned off, by `Feature::key`.
+    pub features_off: Vec<String>,
+    /// The widgets in the menus of a left and a right click, once they were changed.
+    pub left_menu: Option<Vec<Placed>>,
+    pub right_menu: Option<Vec<Placed>>,
+
     // Sticky notes
     pub note_hotkey_modifiers: u32,
     pub note_hotkey_vk: u32,
@@ -216,6 +260,11 @@ impl Default for AppConfig {
             keep_awake_always_on: false,
             keep_awake_keep_screen_on: true,
             keep_awake_until: 0,
+            speakers_together: false,
+            speakers: Vec::new(),
+            features_off: Vec::new(),
+            left_menu: None,
+            right_menu: None,
             note_hotkey_modifiers: 0,
             note_hotkey_vk: 0,
             notes_toggle_hotkey_modifiers: 0,
@@ -360,6 +409,10 @@ impl AppConfig {
         if self.hyper_key_tap_action.is_empty() {
             self.hyper_key_tap_action = "CapsLock".to_string();
         }
+        for s in &mut self.speakers {
+            s.volume = s.volume.clamp(LEAST_SHARE, MOST_SHARE);
+            s.delay_ms = s.delay_ms.min(MOST_DELAY);
+        }
         if self.window_width < 760.0 {
             self.window_width = 960.0;
         }
@@ -392,6 +445,29 @@ impl AppConfig {
         saved
     }
 
+    /// The settings of a sound output. Windows can give it a new id when it is plugged in
+    /// elsewhere, so its name counts too.
+    pub fn speaker(&self, o: &Output) -> Speaker {
+        let by_id = self.speakers.iter().find(|s| s.id == o.id);
+        let found = by_id.or_else(|| self.speakers.iter().find(|s| s.name == o.name));
+        let mut speaker = found.cloned().unwrap_or(Speaker {
+            on: o.monitor,
+            ..Speaker::default()
+        });
+        speaker.id.clone_from(&o.id);
+        speaker.name.clone_from(&o.name);
+        speaker
+    }
+
+    pub fn change_speaker(&mut self, o: &Output, change: impl FnOnce(&mut Speaker)) {
+        let mut speaker = self.speaker(o);
+        change(&mut speaker);
+        match self.speakers.iter_mut().find(|s| s.id == o.id) {
+            Some(s) => *s = speaker,
+            None => self.speakers.push(speaker),
+        }
+    }
+
     pub fn hyper_modifier_flags(&self) -> u32 {
         let mut m = 0u32;
         if self.hyper_key_mod_alt {
@@ -413,7 +489,7 @@ impl AppConfig {
     /// "Hyper + Shift".
     pub fn hyper_name(&self, mods: u32) -> Option<&'static str> {
         let hyper = self.hyper_modifier_flags();
-        if !self.hyper_key_enabled || mods.count_ones() < 2 {
+        if !self.hyper_on() || mods.count_ones() < 2 {
             return None;
         }
         let names = [

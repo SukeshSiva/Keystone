@@ -1,3 +1,4 @@
+use super::features::Feature;
 use crate::config::{unix_now, AppConfig};
 use windows_sys::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
@@ -13,7 +14,9 @@ pub enum KeepAwakeMode {
 
 impl KeepAwakeMode {
     pub fn from_config(cfg: &AppConfig) -> Self {
-        if cfg.keep_awake_always_on {
+        if !cfg.has(Feature::KeepAwake) {
+            Self::Off
+        } else if cfg.keep_awake_always_on {
             Self::Indefinite
         } else if cfg.keep_awake_until > unix_now() {
             Self::Until(cfg.keep_awake_until)

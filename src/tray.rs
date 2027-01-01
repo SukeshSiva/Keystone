@@ -1,10 +1,12 @@
 use crate::config::AppConfig;
 use crate::core::display;
+use crate::core::features::Feature;
 use crate::core::hotkeys::{self, HotkeyAction, HotkeyManager};
 use crate::core::hyperkey::HyperKeyEngine;
 use crate::core::in_use::InUse;
 use crate::core::keep_awake::{KeepAwakeEngine, KeepAwakeMode};
 use crate::core::launcher;
+use crate::core::speakers;
 use crate::icon;
 use crate::ipc::{wide, Messages, DAEMON_WINDOW_CLASS};
 use crate::lights;
@@ -140,8 +142,9 @@ pub fn run_daemon(cfg: AppConfig, msgs: Messages, open_ui_on_start: bool) {
                 apply_startup_preset(st);
             }
         });
-        notes::init();
+        notes::init(with_state(|st| st.cfg.has(Feature::Notes)) != Some(false));
         with_state(|st| lights::set_on(st.cfg.privacy_lights, st.hwnd, WM_LIGHTS));
+        with_state(|st| speakers::sync(&st.cfg));
 
         AppConfig::log("Keystone daemon started (headless tray mode)");
         if open_ui_on_start {
@@ -154,6 +157,7 @@ pub fn run_daemon(cfg: AppConfig, msgs: Messages, open_ui_on_start: bool) {
             DispatchMessageW(&msg);
         }
 
+        speakers::stop();
         notes::sync_all();
         DAEMON.with(|slot| {
             if let Some(mut st) = slot.borrow_mut().take() {
@@ -200,7 +204,7 @@ fn refresh_config(st: &mut DaemonState) {
 }
 
 fn apply_startup_preset(st: &mut DaemonState) {
-    if st.cfg.startup_preset_id.is_empty() {
+    if st.cfg.startup_preset_id.is_empty() || !st.cfg.has(Feature::Presets) {
         return;
     }
     if let Some(p) = st.cfg.find_preset(&st.cfg.startup_preset_id).cloned() {
@@ -342,6 +346,9 @@ unsafe extern "system" fn daemon_wnd_proc(
         notes::sync_all(); // Saves what was typed in the panel to its file.
     }
     if msg == WM_ENDSESSION {
+        if wparam != 0 {
+            speakers::stop(); // Puts the volumes back.
+        }
         notes::sync_all();
     }
     if msg == WM_TRAY_ICON && lparam as u32 == WM_LBUTTONUP {
@@ -493,6 +500,11 @@ unsafe extern "system" fn daemon_wnd_proc(
     })
     .unwrap_or(false);
 
+    // Opens or closes windows, so the state has to be free.
+    if let Some((true, on)) = with_state(|st| (msg == st.msgs.reload, st.cfg.has(Feature::Notes))) {
+        notes::set_on(on);
+    }
+
     if handled {
         0
     } else {
@@ -506,6 +518,7 @@ fn reload_daemon_config(st: &mut DaemonState) {
     set_shortcuts(st, true);
     st.hyper.sync_config(&st.cfg);
     lights::set_on(st.cfg.privacy_lights, st.hwnd, WM_LIGHTS);
+    speakers::sync(&st.cfg);
     unsafe { update_tray_icon(st) };
     update_timer(st);
 }
@@ -548,10 +561,16 @@ fn tip_text(st: &DaemonState) -> String {
         true => "on",
         false => "off",
     };
-    let mut more = vec![format!("\nHyper Key: {hyper}")];
+    let mut more = Vec::new();
+    if st.cfg.has(Feature::HyperKey) {
+        more.push(format!("\nHyper Key: {hyper}"));
+    }
     if st.awake.mode() != KeepAwakeMode::Off {
         let left = st.awake.mode().status_text().to_lowercase();
         more.push(format!("\nKeep Awake: {left}"));
+    }
+    if st.cfg.speakers_together && st.cfg.has(Feature::Sound) {
+        more.push("\nCombine sound: on".into());
     }
     let mut tip = format!("Keystone{}", lights::lines(&st.in_use));
     for line in more {
@@ -579,7 +598,7 @@ unsafe fn icon_data(st: &DaemonState) -> NOTIFYICONDATAW {
     nid.hWnd = st.hwnd;
     nid.uID = 1;
     nid.uFlags = NIF_ICON | NIF_TIP;
-    nid.hIcon = if st.cfg.hyper_key_enabled {
+    nid.hIcon = if st.cfg.hyper_key_enabled || !st.cfg.has(Feature::HyperKey) {
         st.icon_active
     } else {
         st.icon_paused

@@ -1,4 +1,5 @@
 use crate::config::AppConfig;
+use crate::core::features::Feature;
 use crate::core::keep_awake::KeepAwakeMode;
 use crate::core::{display, launcher};
 use crate::ipc::{self, Messages};
@@ -20,7 +21,9 @@ Keystone
   --screens-off          Turn off the screens until the mouse or a key wakes them
   --awake-on, --awake-off, --awake-toggle
   --awake-for MINUTES    Stay awake for a while
-  --hyper-on, --hyper-off, --hyper-toggle";
+  --hyper-on, --hyper-off, --hyper-toggle
+  --speakers-on, --speakers-off, --speakers-toggle
+                         Combine the sound outputs ticked in the settings";
 
 #[derive(Debug, Default)]
 pub struct CliArgs {
@@ -29,6 +32,8 @@ pub struct CliArgs {
     pub color: bool,
     pub panel: bool,
     pub controls: bool,
+    /// Opens one of the menus to arrange it.
+    pub edit_menu: bool,
     pub screens_off: bool,
     pub list: bool,
     pub list_presets: bool,
@@ -42,6 +47,9 @@ pub struct CliArgs {
     pub awake_on: bool,
     pub awake_off: bool,
     pub awake_toggle: bool,
+    pub speakers_on: bool,
+    pub speakers_off: bool,
+    pub speakers_toggle: bool,
     pub new_note: bool,
     pub awake_for: Option<u64>,
     pub help: bool,
@@ -71,6 +79,7 @@ impl CliArgs {
                 "--ui" | "-ui" => out.ui = true,
                 "--color" => out.color = true,
                 "--panel" => out.panel = true,
+                "--edit-menu" => out.edit_menu = true,
                 "--controls" => out.controls = true,
                 "--screens-off" => out.screens_off = true,
                 "--list" => out.list = true,
@@ -85,6 +94,9 @@ impl CliArgs {
                 "--awake" | "--awake-on" => out.awake_on = true,
                 "--awake-off" => out.awake_off = true,
                 "--awake-toggle" => out.awake_toggle = true,
+                "--speakers-on" => out.speakers_on = true,
+                "--speakers-off" => out.speakers_off = true,
+                "--speakers-toggle" => out.speakers_toggle = true,
                 "--new-note" => out.new_note = true,
                 "--awake-for" => out.awake_for = it.next().and_then(|m| m.parse().ok()),
                 "--help" | "-h" | "/?" => out.help = true,
@@ -130,6 +142,9 @@ impl CliArgs {
             || self.awake_on
             || self.awake_off
             || self.awake_toggle
+            || self.speakers_on
+            || self.speakers_off
+            || self.speakers_toggle
             || self.new_note
             || self.awake_for.is_some()
             || self.help
@@ -152,6 +167,27 @@ pub fn run_cli(args: &CliArgs, cfg: &mut AppConfig, msgs: &Messages) -> i32 {
     if args.help {
         println!("{HELP}");
         return 0;
+    }
+
+    let needed = [
+        (args.new_note, Feature::Notes),
+        (args.launch.is_some(), Feature::Apps),
+        (
+            args.preset.is_some() || args.cycle || args.toggle || args.on || args.off,
+            Feature::Presets,
+        ),
+        (
+            args.awake_on || args.awake_toggle || args.awake_for.is_some(),
+            Feature::KeepAwake,
+        ),
+        (args.hyper_on || args.hyper_toggle, Feature::HyperKey),
+        (args.speakers_on || args.speakers_toggle, Feature::Sound),
+    ];
+    for (asked, feature) in needed {
+        if asked && !cfg.has(feature) {
+            eprintln!("{} is turned off in the settings.", feature.name());
+            return 1;
+        }
     }
 
     if args.new_note {
@@ -257,6 +293,16 @@ pub fn run_cli(args: &CliArgs, cfg: &mut AppConfig, msgs: &Messages) -> i32 {
         ipc::notify_daemon(msgs.awake_toggle, cfg.keep_awake_always_on as usize, 0);
         let mode = KeepAwakeMode::from_config(cfg);
         println!("Keep Awake: {}", mode.status_text());
+        return 0;
+    }
+
+    if args.speakers_on || args.speakers_off || args.speakers_toggle {
+        cfg.speakers_together =
+            args.speakers_on || (args.speakers_toggle && !cfg.speakers_together);
+        let _ = cfg.save();
+        ipc::notify_daemon(msgs.reload, 0, 0);
+        let state = if cfg.speakers_together { "On" } else { "Off" };
+        println!("Combine sound: {state}");
         return 0;
     }
 

@@ -1,3 +1,4 @@
+use super::features::Feature;
 use crate::config::AppConfig;
 use std::collections::HashMap;
 use windows_sys::Win32::Foundation::HWND;
@@ -38,37 +39,43 @@ pub fn bindings(cfg: &AppConfig) -> Vec<Binding> {
             });
         }
     };
-    add(
-        HotkeyAction::CyclePreset,
-        cfg.cycle_hotkey_modifiers,
-        cfg.cycle_hotkey_vk,
-        "Next preset",
-    );
-    add(
-        HotkeyAction::QuickToggle,
-        cfg.hotkey_modifiers,
-        cfg.hotkey_vk,
-        "Toggle selected monitors",
-    );
-    add(
-        HotkeyAction::NewNote,
-        cfg.note_hotkey_modifiers,
-        cfg.note_hotkey_vk,
-        "New note",
-    );
-    add(
-        HotkeyAction::ToggleNotes,
-        cfg.notes_toggle_hotkey_modifiers,
-        cfg.notes_toggle_hotkey_vk,
-        "Show or hide notes",
-    );
-    for p in &cfg.presets {
-        let action = HotkeyAction::ApplyPreset(p.id.clone());
-        add(action, p.hotkey_modifiers, p.hotkey_vk, &p.name);
+    if cfg.has(Feature::Presets) {
+        add(
+            HotkeyAction::CyclePreset,
+            cfg.cycle_hotkey_modifiers,
+            cfg.cycle_hotkey_vk,
+            "Next preset",
+        );
+        add(
+            HotkeyAction::QuickToggle,
+            cfg.hotkey_modifiers,
+            cfg.hotkey_vk,
+            "Toggle selected monitors",
+        );
+        for p in &cfg.presets {
+            let action = HotkeyAction::ApplyPreset(p.id.clone());
+            add(action, p.hotkey_modifiers, p.hotkey_vk, &p.name);
+        }
     }
-    for a in &cfg.app_shortcuts {
-        let action = HotkeyAction::LaunchApp(a.id.clone());
-        add(action, a.hotkey_modifiers, a.hotkey_vk, &a.name);
+    if cfg.has(Feature::Notes) {
+        add(
+            HotkeyAction::NewNote,
+            cfg.note_hotkey_modifiers,
+            cfg.note_hotkey_vk,
+            "New note",
+        );
+        add(
+            HotkeyAction::ToggleNotes,
+            cfg.notes_toggle_hotkey_modifiers,
+            cfg.notes_toggle_hotkey_vk,
+            "Show or hide notes",
+        );
+    }
+    if cfg.has(Feature::Apps) {
+        for a in &cfg.app_shortcuts {
+            let action = HotkeyAction::LaunchApp(a.id.clone());
+            add(action, a.hotkey_modifiers, a.hotkey_vk, &a.name);
+        }
     }
     list
 }

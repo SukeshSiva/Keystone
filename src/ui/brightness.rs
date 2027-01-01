@@ -193,20 +193,32 @@ impl Brightness {
         }
     }
 
-    /// Returns whether the screens are to be turned off.
-    pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
+    /// `moon` is whether the screens can be turned off.
+    /// `sound` tells whether sound outputs are combined, and which, if that can be switched.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        moon: bool,
+        sound: Option<(bool, String)>,
+    ) -> Clicked {
         self.listen();
-        let screens_off = ui.horizontal(|ui| {
+        let clicked = ui.horizontal(|ui| {
             ui.label(theme::bold("Brightness", 13.5));
             let right = egui::Layout::right_to_left(egui::Align::Center);
             ui.with_layout(right, |ui| {
                 let tip = "Turn off the screens until you move the mouse or press a key. The PC keeps running.";
-                theme::sized_icon_button(ui, glyph::MOON, tip, UNFOLD).clicked()
+                let screens_off = moon && theme::sized_icon_button(ui, glyph::MOON, tip, UNFOLD).clicked();
+                let sound = sound.is_some_and(|(on, status)| {
+                    let name = "Combine sound";
+                    let tip = format!("{name}: {status}");
+                    theme::icon_switch(ui, glyph::SPEAKER, name, &tip, UNFOLD, on)
+                });
+                Clicked { screens_off, sound }
             })
             .inner
         });
         self.sliders(ui);
-        screens_off.inner
+        clicked.inner
     }
 
     fn sliders(&mut self, ui: &mut egui::Ui) {
@@ -371,6 +383,13 @@ fn together(start: &[f64], to: f64) -> Vec<f64> {
     start.iter().map(moved).collect()
 }
 
+/// The buttons above the sliders.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Clicked {
+    pub screens_off: bool,
+    pub sound: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,13 +444,13 @@ mod tests {
     }
 
     /// Runs a frame per step: where the pointer is, and whether its button is down.
-    /// Returns whether the screens were to be turned off.
+    /// Returns which buttons were clicked.
     fn drive(
         ctx: &egui::Context,
         b: &mut Brightness,
         steps: &[(egui::Pos2, Option<bool>)],
-    ) -> bool {
-        let mut off = false;
+    ) -> Clicked {
+        let mut all = Clicked::default();
         for (at, button) in steps {
             let mut events = vec![egui::Event::PointerMoved(*at)];
             events.extend(button.map(|pressed| egui::Event::PointerButton {
@@ -449,10 +468,14 @@ mod tests {
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| off |= b.show(ui));
+                    .show(ctx, |ui| {
+                        let c = b.show(ui, true, Some((true, "On".into())));
+                        all.screens_off |= c.screens_off;
+                        all.sound |= c.sound;
+                    });
             });
         }
-        off
+        all
     }
 
     /// Drags a slider by its id, and returns what each monitor was told.
@@ -510,13 +533,24 @@ mod tests {
             (at, Some(false)),
             (away, None),
         ];
-        assert!(!drive(&ctx, &mut b, &click));
+        assert_eq!(drive(&ctx, &mut b, &click), Clicked::default());
         assert!(b.unfolded);
 
         let at = egui::pos2(right, UNFOLD / 2.0);
         let click = [(at, None), (at, Some(true)), (at, Some(false))];
-        assert!(drive(&ctx, &mut b, &click), "the moon was clicked");
-        assert!(!drive(&ctx, &mut b, &[(away, None)]), "once");
+        let clicked = drive(&ctx, &mut b, &click);
+        assert!(
+            clicked.screens_off && !clicked.sound,
+            "the moon was clicked"
+        );
+        assert_eq!(drive(&ctx, &mut b, &[(away, None)]), Clicked::default());
+        let at = at - Vec2::new(UNFOLD + ctx.style().spacing.item_spacing.x, 0.0);
+        let click = [(at, None), (at, Some(true)), (at, Some(false))];
+        let clicked = drive(&ctx, &mut b, &click);
+        assert!(
+            clicked.sound && !clicked.screens_off,
+            "the speaker was clicked"
+        );
         assert!(b.unfolded && b.rows.iter().all(|r| wish(r).is_none()));
 
         let before = b.rows[1].level;
