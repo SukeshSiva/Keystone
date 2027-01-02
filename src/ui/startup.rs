@@ -19,8 +19,6 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
 
-/// From here on there is room for the date of the list next to the buttons.
-const DATE_WIDTH: f32 = 600.0;
 /// From here on the favorites are on the right, and above the list before that.
 const SIDE_WIDTH: f32 = 860.0;
 const STRIP: f32 = 44.0;
@@ -416,11 +414,12 @@ impl StartupPage {
         self.start(false, || None);
     }
 
-    /// Waits for a change that is still going on.
-    pub fn finish(&mut self) {
-        if let Some(work) = self.work.take().filter(|_| self.changing) {
+    /// What is being changed right now. It goes on without the page.
+    pub fn finish(&mut self) -> Option<impl FnOnce()> {
+        let work = self.work.take().filter(|_| self.changing)?;
+        Some(move || {
             let _ = work.join();
-        }
+        })
     }
 
     fn start(&mut self, changing: bool, what: impl FnOnce() -> Option<String> + Send + 'static) {
@@ -574,7 +573,7 @@ impl StartupPage {
     }
 
     /// Returns something to say to the user.
-    pub fn draw(&mut self, ui: &mut egui::Ui, address: &str) -> Option<String> {
+    pub fn draw(&mut self, ui: &mut egui::Ui) -> Option<String> {
         let mut message = None;
         if self.work.as_ref().is_some_and(|w| w.is_finished()) {
             self.changing = false;
@@ -603,9 +602,7 @@ impl StartupPage {
         ui.spacing_mut().button_padding = Vec2::new(10.0, 4.0);
         ui.spacing_mut().interact_size.y = 26.0;
 
-        if let Some(m) = self.draw_top(ui, busy, address) {
-            message = Some(m);
-        }
+        self.draw_top(ui);
         ui.add_space(6.0);
         let mut act = None;
         let stars = self.stars();
@@ -657,9 +654,7 @@ impl StartupPage {
             };
         }
         ui.add_space(8.0);
-        if ui.available_width() < DATE_WIDTH {
-            muted(ui, self.list_date().trim());
-        }
+        muted(ui, self.list_date().trim());
         muted(
             ui,
             "At startup is what happens from the next start of Windows on. Memory and CPU show \
@@ -687,34 +682,28 @@ impl StartupPage {
         }
     }
 
-    fn draw_top(&mut self, ui: &mut egui::Ui, busy: bool, address: &str) -> Option<String> {
+    /// Next to the title.
+    pub fn buttons(&mut self, ui: &mut egui::Ui, address: &str) -> Option<String> {
+        let busy = self.work.is_some();
         let mut message = None;
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                let mut text = "Choose what starts with Windows.".to_owned();
-                if ui.available_width() >= DATE_WIDTH {
-                    text += &self.list_date();
-                }
-                theme::page_title(ui, "Startup", &text);
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled_ui(!busy, |ui| {
-                    if ui.button("Refresh").clicked() {
-                        self.refresh();
-                    }
-                    let r = ui.button("Update service list").on_hover_text(
-                        "Downloads Keystone's newest descriptions and hints. Nothing about this \
-                         PC is sent, and nothing is turned on or off.",
-                    );
-                    if r.clicked() {
-                        let address = address.to_owned();
-                        self.start(false, move || Some(startup_list::update(&address)));
-                        message = Some("Updating the list...".into());
-                    }
-                });
-            });
+        ui.add_enabled_ui(!busy, |ui| {
+            if ui.button("Refresh").clicked() {
+                self.refresh();
+            }
+            let r = ui.button("Update service list").on_hover_text(
+                "Downloads Keystone's newest descriptions and hints. Nothing about this \
+                 PC is sent, and nothing is turned on or off.",
+            );
+            if r.clicked() {
+                let address = address.to_owned();
+                self.start(false, move || Some(startup_list::update(&address)));
+                message = Some("Updating the list...".into());
+            }
         });
-        ui.add_space(6.0);
+        message
+    }
+
+    fn draw_top(&mut self, ui: &mut egui::Ui) {
         let list = &self.found.list;
         let suggested = list.iter().filter(|e| is_suggested(e)).count();
         let edited = list.iter().filter(|e| self.is_edited(e)).count() + self.found.gone.len();
@@ -748,7 +737,6 @@ impl StartupPage {
                 );
             });
         });
-        message
     }
 
     /// The heads of the columns, which also sort.
@@ -2350,7 +2338,7 @@ mod tests {
             let page = &mut self.page;
             let out = self.ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    page.draw(ui, "");
+                    page.draw(ui);
                 });
             });
             out.shapes.into_iter().map(|s| s.shape).collect()

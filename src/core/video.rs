@@ -2,26 +2,20 @@
 //! A download has a process of its own, so that it goes on when the window closes, and that
 //! ends with the download. Each one is a small file, which is the history too.
 
+use super::leash::run_leashed;
 use super::video_tools;
 use crate::config::{new_id, unix_now, AppConfig};
 use crate::ipc::wide;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
-use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-};
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, OpenMutexW, CREATE_NO_WINDOW, SYNCHRONIZATION_SYNCHRONIZE,
+    CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath};
 
@@ -214,44 +208,6 @@ pub fn is_working(id: &str) -> bool {
             CloseHandle(h);
         }
         !h.is_null()
-    }
-}
-
-/// A program without a window. It and what it started end when this is dropped, or when
-/// this process ends in any way.
-pub struct Leashed {
-    pub child: Child,
-    job: HANDLE,
-}
-
-// The handle works from any thread.
-unsafe impl Send for Leashed {}
-
-impl Drop for Leashed {
-    fn drop(&mut self) {
-        unsafe { CloseHandle(self.job) };
-    }
-}
-
-pub fn run_leashed(command: &mut Command) -> std::io::Result<Leashed> {
-    let child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()?;
-    unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as _,
-            std::mem::size_of_val(&info) as u32,
-        );
-        AssignProcessToJobObject(job, child.as_raw_handle());
-        Ok(Leashed { child, job })
     }
 }
 

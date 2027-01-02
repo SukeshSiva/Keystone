@@ -145,6 +145,22 @@ pub fn send_note_text(id: u32, text: &str) -> bool {
     ask_daemon(WM_COPYDATA, 0, &data as *const _ as isize) == Some(1)
 }
 
+/// What else can be sent this way. No note has a number this high.
+pub const NOTIFY: usize = 0x4B53_0000_0001;
+pub const RUN_PLUGIN: usize = 0x4B53_0000_0002;
+
+/// Has the tray process show a notification, or run an action of a plugin. The two parts are
+/// the title and the text, or the plugin and the action.
+pub fn send_pair(what: usize, first: &str, second: &str) -> bool {
+    let text = format!("{}\n{second}", first.replace('\n', " "));
+    let data = COPYDATASTRUCT {
+        dwData: what,
+        cbData: text.len() as u32,
+        lpData: text.as_ptr() as *mut _,
+    };
+    ask_daemon(WM_COPYDATA, 0, &data as *const _ as isize) == Some(1)
+}
+
 const UNICODE_TEXT: u32 = 13;
 
 /// Whether there is text to paste.

@@ -1,6 +1,6 @@
-use super::features::Feature;
 use crate::config::AppConfig;
-use std::collections::HashMap;
+use crate::tools;
+use std::collections::{HashMap, HashSet};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT,
@@ -16,6 +16,8 @@ pub enum HotkeyAction {
     ToggleNotes,
     ApplyPreset(String),
     LaunchApp(String),
+    /// The plugin, and which of its actions.
+    Plugin(String, String),
 }
 
 pub struct Binding {
@@ -28,7 +30,7 @@ pub struct Binding {
 /// Every shortcut that is set.
 pub fn bindings(cfg: &AppConfig) -> Vec<Binding> {
     let mut list = Vec::new();
-    let mut add = |action, mods, vk, label: &str| {
+    let mut add = |action: HotkeyAction, mods: u32, vk: u32, label: &str| {
         if vk != 0 {
             let label = label.to_owned();
             list.push(Binding {
@@ -39,42 +41,14 @@ pub fn bindings(cfg: &AppConfig) -> Vec<Binding> {
             });
         }
     };
-    if cfg.has(Feature::Presets) {
-        add(
-            HotkeyAction::CyclePreset,
-            cfg.cycle_hotkey_modifiers,
-            cfg.cycle_hotkey_vk,
-            "Next preset",
-        );
-        add(
-            HotkeyAction::QuickToggle,
-            cfg.hotkey_modifiers,
-            cfg.hotkey_vk,
-            "Toggle selected monitors",
-        );
-        for p in &cfg.presets {
-            let action = HotkeyAction::ApplyPreset(p.id.clone());
-            add(action, p.hotkey_modifiers, p.hotkey_vk, &p.name);
-        }
+    for t in tools::ALL.iter().filter(|t| cfg.has(t.id)) {
+        (t.shortcuts)(cfg, &mut add);
     }
-    if cfg.has(Feature::Notes) {
-        add(
-            HotkeyAction::NewNote,
-            cfg.note_hotkey_modifiers,
-            cfg.note_hotkey_vk,
-            "New note",
-        );
-        add(
-            HotkeyAction::ToggleNotes,
-            cfg.notes_toggle_hotkey_modifiers,
-            cfg.notes_toggle_hotkey_vk,
-            "Show or hide notes",
-        );
-    }
-    if cfg.has(Feature::Apps) {
-        for a in &cfg.app_shortcuts {
-            let action = HotkeyAction::LaunchApp(a.id.clone());
-            add(action, a.hotkey_modifiers, a.hotkey_vk, &a.name);
+    for s in &cfg.plugin_shortcuts {
+        if cfg.has_plugin(&s.plugin) {
+            let action = HotkeyAction::Plugin(s.plugin.clone(), s.action.clone());
+            let label = format!("{} ({})", s.action, s.plugin);
+            add(action, s.modifiers, s.vk, &label);
         }
     }
     list
@@ -99,6 +73,8 @@ pub fn is_free(mods: u32, vk: u32) -> bool {
 pub struct HotkeyManager {
     by_id: HashMap<i32, HotkeyAction>,
     by_chord: HashMap<u32, HotkeyAction>,
+    /// What the log was told about, so that it isn't told each time something is saved.
+    taken: HashSet<u32>,
 }
 
 impl HotkeyManager {
@@ -119,7 +95,9 @@ impl HotkeyManager {
                 .or_insert_with(|| b.action.clone());
             if unsafe { RegisterHotKey(hwnd, id, b.mods | MOD_NOREPEAT, b.vk) } != 0 {
                 self.by_id.insert(id, b.action);
-            } else {
+                self.taken.remove(&chord);
+            } else if cfg.hyper_name(b.mods).is_none() && self.taken.insert(chord) {
+                // The Hyper Key has its own way to these, so then it works all the same.
                 AppConfig::log(&format!("Shortcut for '{}' is taken", b.label));
             }
         }

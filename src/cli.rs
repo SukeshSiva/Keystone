@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::core::features::Feature;
 use crate::core::keep_awake::KeepAwakeMode;
-use crate::core::{display, launcher};
+use crate::core::{display, launcher, plugins};
 use crate::ipc::{self, Messages};
 
 const HELP: &str = "\
@@ -23,7 +23,10 @@ Keystone
   --awake-for MINUTES    Stay awake for a while
   --hyper-on, --hyper-off, --hyper-toggle
   --speakers-on, --speakers-off, --speakers-toggle
-                         Combine the sound outputs ticked in the settings";
+                         Combine the sound outputs ticked under Combine sound
+  --plugins              List the plugins and what they can do
+  --plugin ID ACTION     Run an action of a plugin that is on
+  --notify TITLE TEXT    Show a notification";
 
 #[derive(Debug, Default)]
 pub struct CliArgs {
@@ -52,6 +55,11 @@ pub struct CliArgs {
     pub speakers_toggle: bool,
     pub new_note: bool,
     pub awake_for: Option<u64>,
+    pub plugins: bool,
+    /// A plugin and one of its actions.
+    pub plugin: Option<(String, String)>,
+    /// The title and the text of a notification.
+    pub notify: Option<(String, String)>,
     pub help: bool,
     pub preset: Option<String>,
     pub launch: Option<String>,
@@ -102,6 +110,15 @@ impl CliArgs {
                 "--help" | "-h" | "/?" => out.help = true,
                 "--preset" => out.preset = it.next(),
                 "--launch" => out.launch = it.next(),
+                "--plugins" => out.plugins = true,
+                "--plugin" => {
+                    let id = it.next().unwrap_or_default();
+                    out.plugin = Some((id, it.next().unwrap_or_default()));
+                }
+                "--notify" => {
+                    let title = it.next().unwrap_or_default();
+                    out.notify = Some((title, it.next().unwrap_or_default()));
+                }
                 "--video-job" => out.video_job = it.next(),
                 "--video" => {
                     let link = it.next_if(|a| !a.starts_with("--"));
@@ -150,6 +167,9 @@ impl CliArgs {
             || self.help
             || self.preset.is_some()
             || self.launch.is_some()
+            || self.plugins
+            || self.plugin.is_some()
+            || self.notify.is_some()
     }
 }
 
@@ -185,9 +205,51 @@ pub fn run_cli(args: &CliArgs, cfg: &mut AppConfig, msgs: &Messages) -> i32 {
     ];
     for (asked, feature) in needed {
         if asked && !cfg.has(feature) {
-            eprintln!("{} is turned off in the settings.", feature.name());
+            eprintln!("{} is turned off in Keystone.", feature.name());
             return 1;
         }
+    }
+
+    if let Some((title, text)) = &args.notify {
+        return match ipc::send_pair(ipc::NOTIFY, title, text) {
+            true => 0,
+            false => {
+                eprintln!("Keystone isn't running in the tray.");
+                1
+            }
+        };
+    }
+
+    if args.plugins {
+        for p in plugins::all() {
+            let state = match (&p.problem, cfg.has_plugin(&p.id)) {
+                (Some(problem), _) => problem,
+                (None, true) => "On",
+                (None, false) => "Off",
+            };
+            println!("{}: {} [{state}]", p.id, p.name());
+            for a in &p.about.actions {
+                println!("  {}: {}", a.id, a.name);
+            }
+        }
+        return 0;
+    }
+
+    if let Some((id, action)) = &args.plugin {
+        let found = plugins::find(id).filter(|_| cfg.has_plugin(id));
+        let done = found
+            .ok_or_else(|| format!("There is no plugin \"{id}\" that is on"))
+            .and_then(|p| p.act(action));
+        return match done {
+            Ok(text) => {
+                println!("{text}");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        };
     }
 
     if args.new_note {

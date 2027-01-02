@@ -1,0 +1,17 @@
+{
+  "api": 1,
+  "name": "Clean link",
+  "description": "Takes the tracking parts out of a link you copied",
+  "author": "Keystone",
+  "version": "1.0.0",
+  "website": "https://github.com/SukeshSiva/Keystone",
+  "icon": "E71B",
+  "keywords": ["url", "clipboard", "utm", "privacy"],
+  "run": ["main.ps1"],
+  "actions": [
+    { "id": "clean", "name": "Clean the copied link", "description": "Copy a link first. The clean one takes its place" }
+  ],
+  "settings": [
+    { "key": "extra", "name": "Also remove", "description": "More names, with commas between them", "type": "text", "default": "" }
+  ]
+}

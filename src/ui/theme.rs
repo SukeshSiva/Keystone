@@ -1,6 +1,6 @@
 use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, RichText,
-    Stroke, Vec2,
+    self, text::LayoutJob, text::TextWrapping, Color32, CornerRadius, FontData, FontDefinitions,
+    FontFamily, FontId, Margin, RichText, Stroke, Vec2,
 };
 use std::sync::Arc;
 
@@ -72,6 +72,8 @@ pub mod glyph {
     pub const EDIT: &str = "\u{E70F}";
     pub const SPEAKER: &str = "\u{E767}";
     pub const COLOR: &str = "\u{E790}";
+    pub const COFFEE: &str = "\u{EC32}";
+    pub const PLUGIN: &str = "\u{EA86}";
 }
 
 pub fn semibold() -> FontFamily {
@@ -184,11 +186,6 @@ pub fn bold(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text)
         .font(FontId::new(size, semibold()))
         .color(TEXT_PRIMARY)
-}
-
-pub fn page_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    ui.label(bold(title, 24.0));
-    ui.label(RichText::new(subtitle).color(TEXT_SECONDARY));
 }
 
 pub fn section(ui: &mut egui::Ui, title: &str) {
@@ -397,8 +394,9 @@ pub fn equal_buttons<T: Copy>(ui: &mut egui::Ui, options: &[(T, &str)]) -> Optio
     picked
 }
 
-pub fn nav_item(ui: &mut egui::Ui, g: &str, label: &str, active: bool) -> egui::Response {
-    let size = Vec2::new(ui.available_width(), 38.0);
+/// A line of the sidebar. `on` is false for what is turned off.
+pub fn nav_item(ui: &mut egui::Ui, g: &str, label: &str, active: bool, on: bool) -> egui::Response {
+    let size = Vec2::new(ui.available_width(), 30.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     if active {
         ui.painter()
@@ -407,11 +405,22 @@ pub fn nav_item(ui: &mut egui::Ui, g: &str, label: &str, active: bool) -> egui::
         ui.painter()
             .rect_filled(rect, CornerRadius::same(9), CARD_BG);
     }
-    let color = if active || resp.hovered() {
-        TEXT_PRIMARY
-    } else {
-        TEXT_SECONDARY
+    let color = match (active || resp.hovered(), on) {
+        (true, _) => TEXT_PRIMARY,
+        (false, true) => TEXT_SECONDARY,
+        (false, false) => TEXT_MUTED.gamma_multiply(0.75),
     };
+    let mut room = size.x - 46.0;
+    if !on {
+        room -= 24.0;
+        ui.painter().text(
+            rect.right_center() - Vec2::new(10.0, 0.0),
+            egui::Align2::RIGHT_CENTER,
+            "Off",
+            FontId::proportional(11.5),
+            TEXT_MUTED,
+        );
+    }
     ui.painter().text(
         rect.left_center() + Vec2::new(20.0, 0.0),
         egui::Align2::CENTER_CENTER,
@@ -419,13 +428,12 @@ pub fn nav_item(ui: &mut egui::Ui, g: &str, label: &str, active: bool) -> egui::
         FontId::new(15.0, icons()),
         color,
     );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(40.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(13.5),
-        color,
-    );
+    // A plugin can have any name.
+    let mut job = LayoutJob::simple_singleline(label.into(), FontId::proportional(13.5), color);
+    job.wrap = TextWrapping::truncate_at_width(room);
+    let text = ui.painter().layout_job(job);
+    let at = rect.left_center() + Vec2::new(40.0, -text.size().y / 2.0);
+    ui.painter().galley(at, text, color);
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label)
     });

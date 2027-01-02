@@ -58,7 +58,7 @@ impl Speakers {
         }
         match self.all.iter().find(|o| o.main) {
             Some(o) if !cfg.speaker(o).on => format!("Waiting, sound goes to {}", o.name),
-            _ => "Tick another output in the settings".into(),
+            _ => "Tick another output in Keystone".into(),
         }
     }
 
@@ -80,7 +80,7 @@ impl Speakers {
             ui.spacing_mut().item_spacing.y = 12.0;
             save = theme::toggle_row(
                 ui,
-                "Combine sound",
+                "Play on all ticked outputs",
                 &match cfg.speakers_together {
                     true => self.status(cfg),
                     false => "Off, so only the output chosen in Windows plays. The speaker button next to the moon switches it too".into(),
@@ -145,7 +145,7 @@ impl Speakers {
         let detail = match (&self.ticks, ready) {
             (Some(_), _) => "Low tick, bright tick. Move the delay until neither is doubled",
             (None, true) => "Plays ticks, to match the delay by ear",
-            (None, false) => "Turn on Combine sound and tick two outputs first",
+            (None, false) => "Turn that on and tick two outputs first",
         };
         theme::setting_row(ui, "Test the delay", detail, |ui| {
             ui.add_enabled_ui(ready, |ui| {
@@ -357,7 +357,7 @@ mod tests {
             (save, texts.collect::<Vec<_>>())
         };
         let (_, texts) = frame(&mut s, &mut cfg, vec![]);
-        let title = texts.iter().find(|t| t.0 == "Combine sound");
+        let title = texts.iter().find(|t| t.0 == "Play on all ticked outputs");
         // The switch is at the right end of the card: 8 and 18 points of margin, 40 wide.
         let at = pos2(560.0 - 46.0, title.unwrap().1.center().y + 8.0);
         let mut saved = false;
@@ -379,7 +379,7 @@ mod tests {
             frame(&mut s, &mut cfg, vec![event]);
         }
         assert!(!cfg.speaker(&s.all[1]).on);
-        assert_eq!(s.status(&cfg), "Tick another output in the settings");
+        assert_eq!(s.status(&cfg), "Tick another output in Keystone");
         cfg.change_speaker(&s.all[1], |s| s.on = true);
 
         let (_, texts) = (0..4)

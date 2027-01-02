@@ -14,6 +14,7 @@ mod note_files;
 mod note_format;
 mod note_menu;
 mod notes;
+mod tools;
 mod tray;
 mod ui;
 
@@ -28,6 +29,7 @@ fn main() {
         );
     }
 
+    core::crash::watch();
     let args = CliArgs::parse();
     // With admin rights, so it does this and nothing else.
     if let Some(change) = &args.startup_change {

@@ -7,6 +7,7 @@ use crate::config::{unix_now, AppConfig};
 use crate::core::features::Feature;
 use crate::core::in_use::InUse;
 use crate::core::keep_awake::KeepAwakeMode;
+use crate::core::plugins::{self, Plugin};
 use crate::core::{display, launcher, screen_timer};
 use crate::glass;
 use crate::ipc::{self, Messages};
@@ -74,6 +75,8 @@ pub struct Panel {
     /// The video downloads, while they fill the controls.
     videos: Option<Videos>,
     speakers: Speakers,
+    /// Those that are on, once they are shown.
+    plugins: Option<(Vec<String>, Vec<Plugin>)>,
     items: Vec<Item>,
     /// The menu is being arranged.
     editing: bool,
@@ -126,6 +129,7 @@ impl Panel {
             cleaning: false,
             videos: None,
             speakers: Speakers::default(),
+            plugins: None,
             items,
             editing: false,
             others: 0.0,
@@ -325,7 +329,7 @@ fn place_window(title: &str) {
 }
 
 /// Which apps use the microphone, the camera or the screen, in the colors of the tray icon.
-pub(super) fn in_use(ui: &mut egui::Ui, found: &[InUse]) {
+pub fn in_use(ui: &mut egui::Ui, found: &[InUse]) {
     let small = |text: &str, color| RichText::new(text).size(12.0).color(color);
     if found.is_empty() {
         let text = "No app is using your mic, camera or screen";
@@ -767,7 +771,7 @@ impl Panel {
             for ((i, c), at) in part.iter().zip(cells).zip(places) {
                 let rect = widgets::place(c, at, width, ROW).translate(area.min.to_vec2());
                 match i.widget {
-                    Widget::Notes | Widget::Displays | Widget::Apps => {
+                    Widget::Notes | Widget::Displays | Widget::Apps | Widget::Plugins => {
                         self.inside(ui, rect, i.widget)
                     }
                     _ => self.button(ui, rect, *i),
@@ -810,6 +814,7 @@ impl Panel {
             Widget::AwakeTimes => self.awake_card(ui),
             Widget::Displays => self.displays(ui),
             Widget::Apps => self.apps(ui),
+            Widget::Plugins => self.plugins(ui),
             Widget::Brightness => self.brightness_row(ui),
             _ => {}
         }
@@ -956,7 +961,7 @@ impl Panel {
         ui.label(theme::bold("Displays", 13.5));
         let any = !self.cfg.selected_monitor_ids.is_empty();
         if self.cfg.presets.is_empty() && !any {
-            let text = "Save a layout under Monitors first.";
+            let text = "Save a layout under Display presets first.";
             ui.label(RichText::new(text).size(12.0).color(theme::TEXT_MUTED));
             return;
         }
@@ -1001,6 +1006,44 @@ impl Panel {
             match launcher::execute_shortcut(&a) {
                 Ok(_) => self.close(ui.ctx()),
                 Err(e) => self.error = Some(e),
+            }
+        }
+    }
+
+    /// What the plugins that are on can do.
+    fn plugins(&mut self, ui: &mut egui::Ui) {
+        ui.label(theme::bold("Plugins", 13.5));
+        if self
+            .plugins
+            .as_ref()
+            .is_none_or(|(on, _)| *on != self.cfg.plugins_on)
+        {
+            let found = plugins::on(&self.cfg);
+            self.plugins = Some((self.cfg.plugins_on.clone(), found));
+        }
+        let Some((_, list)) = &self.plugins else {
+            return;
+        };
+        let mut run = None;
+        ui.horizontal_wrapped(|ui| {
+            for p in list {
+                for a in &p.about.actions {
+                    if ui.button(&a.name).on_hover_text(p.name()).clicked() {
+                        run = Some((p.id.clone(), a.id.clone()));
+                    }
+                }
+            }
+        });
+        if list.iter().all(|p| p.about.actions.is_empty()) {
+            let text = "Those that are on work by themselves.";
+            ui.label(RichText::new(text).size(12.0).color(theme::TEXT_MUTED));
+        }
+        // The tray process runs it, so that this menu can close.
+        if let Some((id, action)) = run {
+            if ipc::send_pair(ipc::RUN_PLUGIN, &id, &action) {
+                self.close(ui.ctx());
+            } else {
+                self.error = Some("Keystone isn't running in the tray.".into());
             }
         }
     }

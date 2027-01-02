@@ -1,7 +1,9 @@
 //! What Keystone can do, and which of it is wanted. Whatever is off isn't shown anywhere
-//! and doesn't run. Its settings stay for when it is turned on again.
+//! and doesn't run. Its settings stay for when it is turned on again. What each one is called
+//! and does is in its own file, in `crate::tools`.
 
 use crate::config::AppConfig;
+use crate::tools::tool;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feature {
@@ -21,6 +23,7 @@ pub enum Feature {
 }
 
 impl Feature {
+    #[cfg(test)]
     pub const ALL: [Self; 13] = [
         Self::Notes,
         Self::HyperKey,
@@ -39,59 +42,15 @@ impl Feature {
 
     /// Its name in the settings file.
     fn key(self) -> &'static str {
-        match self {
-            Self::Notes => "notes",
-            Self::HyperKey => "hyper_key",
-            Self::Apps => "apps",
-            Self::Presets => "presets",
-            Self::Brightness => "brightness",
-            Self::Colors => "colors",
-            Self::Sound => "sound",
-            Self::KeepAwake => "keep_awake",
-            Self::ScreensOff => "screens_off",
-            Self::Clean => "clean",
-            Self::Videos => "videos",
-            Self::Startup => "startup",
-            Self::PrivacyLights => "privacy_lights",
-        }
+        tool(self).key
     }
 
     pub fn name(self) -> &'static str {
-        match self {
-            Self::Notes => "Sticky notes",
-            Self::HyperKey => "Hyper Key",
-            Self::Apps => "App shortcuts",
-            Self::Presets => "Display presets",
-            Self::Brightness => "Brightness",
-            Self::Colors => "Color matching",
-            Self::Sound => "Combine sound",
-            Self::KeepAwake => "Keep Awake",
-            Self::ScreensOff => "Turn off the screens",
-            Self::Clean => "Keyboard cleaning",
-            Self::Videos => "Video downloads",
-            Self::Startup => "Startup",
-            Self::PrivacyLights => "Privacy lights",
-        }
+        tool(self).name
     }
 
     pub fn detail(self) -> &'static str {
-        match self {
-            Self::Notes => "Notes on the desktop and in the tray menu",
-            Self::HyperKey => "Caps Lock as an extra modifier key",
-            Self::Apps => "Open apps, folders and links with a shortcut",
-            Self::Presets => "Save monitor layouts and switch between them",
-            Self::Brightness => "Sliders for the brightness of your monitors",
-            Self::Colors => "Make your monitors look alike",
-            Self::Sound => "Play on several sound outputs at once",
-            Self::KeepAwake => "Stop the PC from going to sleep",
-            Self::ScreensOff => "Dark screens while the PC keeps running",
-            Self::Clean => "Turn the keys off for a moment to wipe them",
-            Self::Videos => "Save videos from a link",
-            Self::Startup => "See and change what starts with Windows",
-            Self::PrivacyLights => {
-                "Dots under the tray icon while an app uses the microphone, camera or screen"
-            }
-        }
+        tool(self).detail
     }
 }
 

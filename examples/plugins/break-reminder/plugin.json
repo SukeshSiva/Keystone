@@ -1,0 +1,16 @@
+{
+  "api": 1,
+  "name": "Break reminder",
+  "description": "Tells you to look away from the screen now and then",
+  "author": "Keystone",
+  "version": "1.0.0",
+  "website": "https://github.com/SukeshSiva/Keystone",
+  "icon": "E823",
+  "keywords": ["eyes", "pause", "timer", "health"],
+  "run": ["main.ps1"],
+  "background": true,
+  "settings": [
+    { "key": "minutes", "name": "Minutes between breaks", "type": "number", "min": 5, "max": 180, "default": 45 },
+    { "key": "text", "name": "What it says", "type": "text", "default": "Look at something far away for a moment." }
+  ]
+}

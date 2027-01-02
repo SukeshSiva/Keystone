@@ -74,7 +74,7 @@ pub fn execute_shortcut(item: &AppShortcut) -> Result<String, String> {
         Ok(format!("Launched {}", item.name))
     } else {
         Err(format!(
-            "Couldn't open {}. Check its path under Apps.",
+            "Couldn't open {}. Check its path under App shortcuts.",
             item.name
         ))
     }
@@ -82,6 +82,41 @@ pub fn execute_shortcut(item: &AppShortcut) -> Result<String, String> {
 
 pub fn open_folder(path: &Path) {
     let _ = std::process::Command::new("explorer").arg(path).spawn();
+}
+
+/// Opens a page in the browser.
+pub fn open_link(address: &str) {
+    let to = crate::ipc::wide(address);
+    let none = std::ptr::null();
+    unsafe {
+        let window = std::ptr::null_mut();
+        let open = crate::ipc::wide("open");
+        ShellExecuteW(
+            window,
+            open.as_ptr(),
+            to.as_ptr(),
+            none,
+            none,
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// Puts a folder in the Recycle Bin. Returns whether it is gone.
+pub fn recycle(path: &Path) -> bool {
+    use windows_sys::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
+    };
+    // A list, which ends with an empty name.
+    let mut from = crate::ipc::wide(&path.to_string_lossy());
+    from.push(0);
+    unsafe {
+        let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
+        op.wFunc = FO_DELETE;
+        op.pFrom = from.as_ptr();
+        op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT) as u16;
+        SHFileOperationW(&mut op) == 0 && !path.exists()
+    }
 }
 
 /// Adds https:// to addresses typed without it, like github.com/me.

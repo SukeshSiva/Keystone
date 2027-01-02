@@ -2,7 +2,8 @@
 //! ffmpeg, which joins picture and sound. They come from their own pages on GitHub, on
 //! request, and are kept up to date from then on, but only while downloads are used.
 
-use super::video::{self, begin_work, run_leashed, told_to_stop, write_json};
+use super::leash::run_leashed;
+use super::video::{self, begin_work, told_to_stop, write_json};
 use crate::config::{unix_now, AppConfig};
 use serde::{Deserialize, Serialize};
 use std::io::Read;

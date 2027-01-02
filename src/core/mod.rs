@@ -1,5 +1,6 @@
 pub mod autostart;
 pub mod com;
+pub mod crash;
 pub mod display;
 pub mod features;
 pub mod hotkeys;
@@ -9,6 +10,8 @@ pub mod keep_awake;
 pub mod keep_off;
 pub mod key_block;
 pub mod launcher;
+pub mod leash;
+pub mod plugins;
 pub mod screen_timer;
 pub mod screens_off;
 pub mod signature;

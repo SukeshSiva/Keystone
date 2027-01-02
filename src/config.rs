@@ -169,6 +169,16 @@ impl Default for Speaker {
     }
 }
 
+/// A shortcut for something a plugin can do.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginShortcut {
+    pub plugin: String,
+    pub action: String,
+    pub modifiers: u32,
+    pub vk: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -218,6 +228,9 @@ pub struct AppConfig {
 
     /// What was turned off, by `Feature::key`.
     pub features_off: Vec<String>,
+    /// The plugins that are on, by the name of their folder.
+    pub plugins_on: Vec<String>,
+    pub plugin_shortcuts: Vec<PluginShortcut>,
     /// The widgets in the menus of a left and a right click, once they were changed.
     pub left_menu: Option<Vec<Placed>>,
     pub right_menu: Option<Vec<Placed>>,
@@ -264,6 +277,8 @@ impl Default for AppConfig {
             speakers_together: false,
             speakers: Vec::new(),
             features_off: Vec::new(),
+            plugins_on: Vec::new(),
+            plugin_shortcuts: Vec::new(),
             left_menu: None,
             right_menu: None,
             note_hotkey_modifiers: 0,

@@ -1,17 +1,19 @@
 pub mod app;
 pub mod app_icon;
-mod awake_monitors;
+pub mod awake_monitors;
 pub mod brightness;
-mod clean;
+pub mod clean;
 pub mod color;
 pub mod color_card;
 mod note_text;
+mod pages;
 pub mod panel;
+pub mod shell;
 pub mod slider;
-mod speakers;
+pub mod speakers;
 pub mod startup;
 pub mod theme;
-mod video;
+pub mod video;
 pub mod widgets;
 
 use crate::config::AppConfig;
@@ -136,7 +138,7 @@ fn open_with(args: &[&str]) -> std::io::Result<()> {
 }
 
 /// Turns the keyboard off for a while, to clean it.
-fn clean_keyboard(seconds: u32) -> std::io::Result<()> {
+pub fn clean_keyboard(seconds: u32) -> std::io::Result<()> {
     open_window(&format!("--clean-keyboard={seconds}"))
 }
 

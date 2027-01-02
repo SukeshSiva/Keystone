@@ -1,0 +1,15 @@
+{
+  "api": 1,
+  "name": "My plugin",
+  "description": "Says hello. Change it into something of your own",
+  "author": "",
+  "version": "1.0.0",
+  "icon": "E76E",
+  "run": ["main.ps1"],
+  "actions": [
+    { "id": "hello", "name": "Say hello", "description": "Shows a line of text" }
+  ],
+  "settings": [
+    { "key": "who", "name": "Who to greet", "type": "text", "default": "world" }
+  ]
+}

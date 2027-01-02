@@ -5,15 +5,15 @@ use crate::core::hotkeys::{self, HotkeyAction, HotkeyManager};
 use crate::core::hyperkey::HyperKeyEngine;
 use crate::core::in_use::InUse;
 use crate::core::keep_awake::{KeepAwakeEngine, KeepAwakeMode};
-use crate::core::launcher;
-use crate::core::speakers;
+use crate::core::{launcher, plugins, speakers};
 use crate::icon;
-use crate::ipc::{wide, Messages, DAEMON_WINDOW_CLASS};
+use crate::ipc::{wide, Messages, DAEMON_WINDOW_CLASS, NOTIFY, RUN_PLUGIN};
 use crate::lights;
 use crate::notes;
+use crate::tools;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::CreateBitmap;
@@ -41,20 +41,27 @@ const PBT_APMRESUMESUSPEND: usize = 0x0007;
 /// The Hyper Key shortcut pressed while one is being recorded.
 static RECORDED: AtomicU32 = AtomicU32::new(0);
 
+/// Notifications from other threads, with a title and a text.
+static TO_SAY: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
 /// Ends a shortcut recording whose window went away.
 const TIMER_RECORDING: usize = 2;
 const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
 const WTS_SESSION_UNLOCK: usize = 8;
 
 const WM_DIRECT_CHORD: u32 = WM_APP + 43;
+/// Something in `TO_SAY` is to be shown.
+const WM_SAY: u32 = WM_APP + 45;
 /// What uses the microphone, the camera or the screen changed.
-const WM_LIGHTS: u32 = WM_APP + 44;
+pub const WM_LIGHTS: u32 = WM_APP + 44;
 
-struct DaemonState {
-    hwnd: HWND,
-    cfg: AppConfig,
-    hyper: HyperKeyEngine,
-    awake: KeepAwakeEngine,
+/// The process that is always there. The tools in `crate::tools` get to it when something
+/// was changed.
+pub struct Tray {
+    pub hwnd: HWND,
+    pub cfg: AppConfig,
+    pub hyper: HyperKeyEngine,
+    pub awake: KeepAwakeEngine,
     hotkeys: HotkeyManager,
     msgs: Messages,
     icon_active: HICON,
@@ -70,7 +77,7 @@ struct DaemonState {
 }
 
 thread_local! {
-    static DAEMON: RefCell<Option<DaemonState>> = const { RefCell::new(None) };
+    static DAEMON: RefCell<Option<Tray>> = const { RefCell::new(None) };
 }
 
 pub fn run_daemon(cfg: AppConfig, msgs: Messages, open_ui_on_start: bool) {
@@ -116,7 +123,7 @@ pub fn run_daemon(cfg: AppConfig, msgs: Messages, open_ui_on_start: bool) {
         WTSRegisterSessionNotification(hwnd, 0);
 
         DAEMON.with(|slot| {
-            *slot.borrow_mut() = Some(DaemonState {
+            *slot.borrow_mut() = Some(Tray {
                 hwnd,
                 cfg,
                 hyper,
@@ -136,15 +143,13 @@ pub fn run_daemon(cfg: AppConfig, msgs: Messages, open_ui_on_start: bool) {
         });
         with_state(|st| {
             set_shortcuts(st, true);
-            st.hyper.sync_config(&st.cfg);
             ensure_tray_icon(st);
             if !open_ui_on_start {
                 apply_startup_preset(st);
             }
         });
         notes::init(with_state(|st| st.cfg.has(Feature::Notes)) != Some(false));
-        with_state(|st| lights::set_on(st.cfg.privacy_lights, st.hwnd, WM_LIGHTS));
-        with_state(|st| speakers::sync(&st.cfg));
+        with_state(sync_tools);
 
         AppConfig::log("Keystone daemon started (headless tray mode)");
         if open_ui_on_start {
@@ -157,6 +162,7 @@ pub fn run_daemon(cfg: AppConfig, msgs: Messages, open_ui_on_start: bool) {
             DispatchMessageW(&msg);
         }
 
+        plugins::stop();
         speakers::stop();
         notes::sync_all();
         DAEMON.with(|slot| {
@@ -176,7 +182,7 @@ pub fn run_daemon(cfg: AppConfig, msgs: Messages, open_ui_on_start: bool) {
 }
 
 /// Turns all shortcuts on, or off while a new one is being recorded.
-fn set_shortcuts(st: &mut DaemonState, on: bool) {
+fn set_shortcuts(st: &mut Tray, on: bool) {
     let mut direct = std::collections::HashSet::new();
     if on {
         st.hotkeys.register_all(st.hwnd, &st.cfg);
@@ -195,7 +201,7 @@ fn set_shortcuts(st: &mut DaemonState, on: bool) {
 }
 
 /// Takes over what other Keystone processes saved.
-fn refresh_config(st: &mut DaemonState) {
+fn refresh_config(st: &mut Tray) {
     match AppConfig::read() {
         Ok(Some(cfg)) => st.cfg = cfg,
         Ok(None) => {}
@@ -203,7 +209,7 @@ fn refresh_config(st: &mut DaemonState) {
     }
 }
 
-fn apply_startup_preset(st: &mut DaemonState) {
+fn apply_startup_preset(st: &mut Tray) {
     if st.cfg.startup_preset_id.is_empty() || !st.cfg.has(Feature::Presets) {
         return;
     }
@@ -213,7 +219,7 @@ fn apply_startup_preset(st: &mut DaemonState) {
     }
 }
 
-fn report(st: &DaemonState, r: display::DisplayResult) {
+fn report(st: &Tray, r: display::DisplayResult) {
     AppConfig::log(&r.message);
     if !r.ok {
         notify(st, "Displays", &r.message);
@@ -221,7 +227,7 @@ fn report(st: &DaemonState, r: display::DisplayResult) {
 }
 
 /// Shows a Windows notification.
-fn notify(st: &DaemonState, title: &str, text: &str) {
+fn notify(st: &Tray, title: &str, text: &str) {
     if !st.cfg.show_notifications {
         return;
     }
@@ -243,7 +249,7 @@ fn copy_text(to: &mut [u16], text: &str) {
 }
 
 /// The timer only runs while there is something to wait for.
-fn update_timer(st: &DaemonState) {
+fn update_timer(st: &Tray) {
     let needed = !st.icon_added || matches!(st.awake.mode(), KeepAwakeMode::Until(_));
     unsafe {
         if needed {
@@ -264,7 +270,7 @@ fn spawn_ui_process() {
 
 /// Opens the sticky notes or the controls next to the tray, or leaves that panel
 /// closed if this click is what closed it.
-fn toggle_panel(st: &mut DaemonState, controls: bool) {
+fn toggle_panel(st: &mut Tray, controls: bool) {
     let just_closed = st
         .panel_closed_at
         .take()
@@ -303,7 +309,7 @@ fn toggle_panel(st: &mut DaemonState, controls: bool) {
 /// Runs `f` with the daemon state. Windows can call back into `daemon_wnd_proc`
 /// while the state is in use (shell calls pump messages); such nested
 /// calls get `None` instead of a panic.
-fn with_state<R>(f: impl FnOnce(&mut DaemonState) -> R) -> Option<R> {
+fn with_state<R>(f: impl FnOnce(&mut Tray) -> R) -> Option<R> {
     DAEMON.with(|slot| slot.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
@@ -334,7 +340,19 @@ unsafe extern "system" fn daemon_wnd_proc(
             return notes::set_text(data.dwData as u32, String::new()) as LRESULT;
         }
         let bytes = std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize);
-        return match std::str::from_utf8(bytes) {
+        let text = std::str::from_utf8(bytes);
+        if data.dwData == NOTIFY || data.dwData == RUN_PLUGIN {
+            let Some((a, b)) = text.ok().and_then(|t| t.split_once('\n')) else {
+                return 0;
+            };
+            if data.dwData == NOTIFY {
+                say(hwnd as usize, a, b);
+            } else {
+                with_state(|st| run_plugin(st, a.to_owned(), b.to_owned()));
+            }
+            return 1;
+        }
+        return match text {
             Ok(text) => notes::set_text(data.dwData as u32, text.to_owned()) as LRESULT,
             Err(_) => 0,
         };
@@ -404,6 +422,13 @@ unsafe extern "system" fn daemon_wnd_proc(
                 redraw_icon(st);
             }
             update_tray_icon(st);
+            return true;
+        }
+        if msg == WM_SAY {
+            let list = TO_SAY.lock().map(|mut l| std::mem::take(&mut *l));
+            for (title, text) in list.unwrap_or_default() {
+                notify(st, &title, &text);
+            }
             return true;
         }
         if msg == WM_SETTINGCHANGE {
@@ -512,18 +537,26 @@ unsafe extern "system" fn daemon_wnd_proc(
     }
 }
 
-fn reload_daemon_config(st: &mut DaemonState) {
+fn reload_daemon_config(st: &mut Tray) {
     refresh_config(st);
-    st.awake.sync(&st.cfg);
     set_shortcuts(st, true);
-    st.hyper.sync_config(&st.cfg);
-    lights::set_on(st.cfg.privacy_lights, st.hwnd, WM_LIGHTS);
-    speakers::sync(&st.cfg);
+    sync_tools(st);
     unsafe { update_tray_icon(st) };
     update_timer(st);
 }
 
-fn execute_action(st: &mut DaemonState, act: HotkeyAction) {
+/// Starts, changes or ends what each tool does here, and the plugins.
+fn sync_tools(st: &mut Tray) {
+    for t in tools::ALL {
+        if let Some(sync) = t.tray {
+            let on = st.cfg.has(t.id);
+            sync(st, on);
+        }
+    }
+    plugins::sync(&st.cfg);
+}
+
+fn execute_action(st: &mut Tray, act: HotkeyAction) {
     refresh_config(st);
     match act {
         HotkeyAction::NewNote | HotkeyAction::ToggleNotes => {}
@@ -542,6 +575,7 @@ fn execute_action(st: &mut DaemonState, act: HotkeyAction) {
                 report(st, r);
             }
         }
+        HotkeyAction::Plugin(id, action) => run_plugin(st, id, action),
         HotkeyAction::LaunchApp(id) => {
             if let Some(a) = st.cfg.find_app(&id).cloned() {
                 match launcher::execute_shortcut(&a) {
@@ -556,7 +590,33 @@ fn execute_action(st: &mut DaemonState, act: HotkeyAction) {
     }
 }
 
-fn tip_text(st: &DaemonState) -> String {
+/// On a thread, as it can take a while. What it says is shown as a notification.
+fn run_plugin(st: &Tray, id: String, action: String) {
+    if !st.cfg.has_plugin(&id) {
+        return;
+    }
+    let hwnd = st.hwnd as usize;
+    std::thread::spawn(move || {
+        let Some(p) = plugins::find(&id) else { return };
+        let text = p.act(&action).unwrap_or_else(|e| {
+            AppConfig::log(&format!("Plugin {id}, {action}: {e}"));
+            e
+        });
+        if !text.is_empty() {
+            say(hwnd, p.name(), &text);
+        }
+    });
+}
+
+/// Shows a notification from any thread.
+fn say(hwnd: usize, title: &str, text: &str) {
+    if let Ok(mut list) = TO_SAY.lock() {
+        list.push((title.to_owned(), text.to_owned()));
+    }
+    unsafe { PostMessageW(hwnd as HWND, WM_SAY, 0, 0) };
+}
+
+fn tip_text(st: &Tray) -> String {
     let hyper = match st.cfg.hyper_key_enabled {
         true => "on",
         false => "off",
@@ -582,7 +642,7 @@ fn tip_text(st: &DaemonState) -> String {
     tip
 }
 
-unsafe fn ensure_tray_icon(st: &mut DaemonState) {
+unsafe fn ensure_tray_icon(st: &mut Tray) {
     let mut nid = icon_data(st);
     nid.uFlags |= NIF_MESSAGE;
     nid.uCallbackMessage = WM_TRAY_ICON;
@@ -592,7 +652,7 @@ unsafe fn ensure_tray_icon(st: &mut DaemonState) {
     update_timer(st);
 }
 
-unsafe fn icon_data(st: &DaemonState) -> NOTIFYICONDATAW {
+unsafe fn icon_data(st: &Tray) -> NOTIFYICONDATAW {
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = st.hwnd;
@@ -607,7 +667,7 @@ unsafe fn icon_data(st: &DaemonState) -> NOTIFYICONDATAW {
     nid
 }
 
-unsafe fn update_tray_icon(st: &mut DaemonState) {
+unsafe fn update_tray_icon(st: &mut Tray) {
     let tip = tip_text(st);
     if tip != st.tip {
         st.tip = tip;
@@ -616,7 +676,7 @@ unsafe fn update_tray_icon(st: &mut DaemonState) {
 }
 
 /// Switches between the white and the dark mark when the taskbar theme changes.
-unsafe fn refresh_icon_theme(st: &mut DaemonState) {
+unsafe fn refresh_icon_theme(st: &mut Tray) {
     let light_mark = !taskbar_is_light();
     if light_mark == st.light_mark {
         return;
@@ -625,7 +685,7 @@ unsafe fn refresh_icon_theme(st: &mut DaemonState) {
     redraw_icon(st);
 }
 
-unsafe fn redraw_icon(st: &mut DaemonState) {
+unsafe fn redraw_icon(st: &mut Tray) {
     let old = (st.icon_active, st.icon_paused);
     let colors = lights::colors(&st.in_use);
     (st.icon_active, st.icon_paused) = create_icons(st.light_mark, &colors);

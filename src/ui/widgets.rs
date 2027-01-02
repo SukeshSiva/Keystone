@@ -31,6 +31,7 @@ pub enum Widget {
     Brightness,
     Notes,
     NewNote,
+    Plugins,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +67,7 @@ impl Size {
 }
 
 impl Widget {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Notes,
         Self::NewNote,
         Self::Brightness,
@@ -80,6 +81,7 @@ impl Widget {
         Self::Colors,
         Self::Displays,
         Self::Apps,
+        Self::Plugins,
         Self::InUse,
     ];
 
@@ -99,6 +101,7 @@ impl Widget {
             Self::Brightness => "brightness",
             Self::Notes => "notes",
             Self::NewNote => "new_note",
+            Self::Plugins => "plugins",
         }
     }
 
@@ -118,6 +121,7 @@ impl Widget {
             Self::Brightness => "Brightness",
             Self::Notes => "Sticky notes",
             Self::NewNote => "New note",
+            Self::Plugins => "Plugins",
         }
     }
 
@@ -149,13 +153,14 @@ impl Widget {
             Self::Apps => glyph::APPS,
             Self::Notes => glyph::NOTE,
             Self::NewNote => glyph::ADD,
+            Self::Plugins => glyph::PLUGIN,
         }
     }
 
     /// What has to be on for it. Seeing what is in use works without the lights.
     pub fn feature(self) -> Option<Feature> {
         Some(match self {
-            Self::InUse => return None,
+            Self::InUse | Self::Plugins => return None,
             Self::Hyper => Feature::HyperKey,
             Self::Awake | Self::AwakeTimes => Feature::KeepAwake,
             Self::Sound => Feature::Sound,
@@ -171,14 +176,19 @@ impl Widget {
     }
 
     pub fn available(self, cfg: &AppConfig) -> bool {
-        self.feature().is_none_or(|f| cfg.has(f))
+        match self {
+            Self::Plugins => !cfg.plugins_on.is_empty(),
+            _ => self.feature().is_none_or(|f| cfg.has(f)),
+        }
     }
 
     /// The sizes that suit it. The first one is used when it is added.
     pub fn sizes(self) -> &'static [Size] {
         match self {
             Self::InUse | Self::AwakeTimes | Self::Brightness => &[Size::Large],
-            Self::Displays | Self::Apps | Self::Notes => &[Size::Large, Size::Medium],
+            Self::Displays | Self::Apps | Self::Plugins | Self::Notes => {
+                &[Size::Large, Size::Medium]
+            }
             _ => &[Size::Medium, Size::Large, Size::Small],
         }
     }
@@ -197,8 +207,8 @@ impl Widget {
         match (self, size) {
             (Self::Notes, Size::Medium) => fixed(4, 3),
             (Self::Notes, _) => own(3),
-            (Self::Displays | Self::Apps, Size::Medium) => fixed(2, 2),
-            (Self::Displays | Self::Apps, _) => own(1),
+            (Self::Displays | Self::Apps | Self::Plugins, Size::Medium) => fixed(2, 2),
+            (Self::Displays | Self::Apps | Self::Plugins, _) => own(1),
             (Self::InUse | Self::AwakeTimes | Self::Brightness, _) => own(1),
             (_, Size::Small) => fixed(1, 1),
             (_, Size::Medium) => fixed(2, 1),

@@ -103,26 +103,19 @@ impl Videos {
         self.looking.take().is_some() | self.found.take().is_some()
     }
 
-    /// As a page of the full app, which has its own way to leave.
+    /// Next to the title, as a page of the full app.
+    pub fn page_buttons(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Open folder").clicked() {
+            open_downloads();
+        }
+        let further = self.looking.is_some() || self.found.is_some();
+        if further && ui.button("Back to the history").clicked() {
+            self.back();
+        }
+    }
+
     pub fn page(&mut self, ui: &mut egui::Ui) {
         self.update();
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                let about =
-                    "From Instagram, YouTube, Facebook and more. Saved in your Downloads folder.";
-                theme::page_title(ui, "Videos", about);
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Open folder").clicked() {
-                    open_downloads();
-                }
-                let further = self.looking.is_some() || self.found.is_some();
-                if further && ui.button("Back to the history").clicked() {
-                    self.back();
-                }
-            });
-        });
-        ui.add_space(12.0);
         self.body(ui);
         // For the progress of a download.
         ui.ctx().request_repaint_after(Duration::from_millis(400));
