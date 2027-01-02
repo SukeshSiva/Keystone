@@ -112,17 +112,13 @@ impl Speakers {
             if let Some(e) = &self.error {
                 ui.label(RichText::new(e).size(12.0).color(theme::RED));
             }
-            let hint = "Headphones and speakers show up here once they are connected. Below 0 ms \
-                        an output plays before the one above it. The first to play has to be \
-                        the main one, so that changes by itself.";
+            let hint = "Headphones and speakers show up here once they are connected. The delay \
+                        counts from the main one.";
             ui.label(RichText::new(hint).size(12.0).color(theme::TEXT_MUTED));
         });
         if self.moved && !ui.input(|i| i.pointer.any_down()) {
             self.moved = false;
             save = true;
-            if let Some(o) = speakers::earlier(cfg, &self.all).cloned() {
-                self.choose(cfg, &o);
-            }
         }
         save
     }
@@ -147,7 +143,7 @@ impl Speakers {
             self.ticks = None;
         }
         let detail = match (&self.ticks, ready) {
-            (Some(_), _) => "Move the delay until two ticks become one",
+            (Some(_), _) => "Low tick, bright tick. Move the delay until neither is doubled",
             (None, true) => "Plays ticks, to match the delay by ear",
             (None, false) => "Turn on Combine sound and tick two outputs first",
         };
@@ -238,8 +234,8 @@ fn output(
         cfg.change_speaker(o, |s| s.volume = volume.round() as u32);
         done.moved = true;
     }
-    // The first is what the others are compared with.
-    if speakers::reference(cfg, all).is_none_or(|r| r.id == o.id) {
+    // The others are compared with the main one.
+    if o.main {
         return done;
     }
     let most = MOST_DELAY as f64;
@@ -260,6 +256,11 @@ fn output(
     if moved {
         speakers::set_delay(cfg, all, o, delay.round() as i32);
         done.moved = true;
+    }
+    if speakers::delay(cfg, all, o) < 0 && speakers::group(cfg, all).is_some() {
+        let text = "Plays at 0 ms for now. Only the main one can play first, so press \
+                    Use as main to go below 0";
+        ui.label(RichText::new(text).size(12.0).color(theme::AMBER));
     }
     done
 }
@@ -427,7 +428,13 @@ mod tests {
             }
             assert!(saved);
             assert_eq!(cfg.speaker(&s.all[1]).delay_ms, delay);
+            // Only the button changes the main output.
+            assert!(s.error.is_none() && s.chosen.is_none());
         }
+        let (_, texts) = frame(&mut s, &mut cfg, vec![]);
+        assert!(texts
+            .iter()
+            .any(|t| t.0.starts_with("Plays at 0 ms for now")));
         // Switched off, there is nothing to compare.
         cfg.speakers_together = false;
         frame(&mut s, &mut cfg, vec![]);

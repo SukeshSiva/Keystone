@@ -86,16 +86,10 @@ pub fn own_share(all: &[Output], o: &Output) -> u32 {
     }
 }
 
-/// The output whose delay the others are shown against. It stays the same one when another
-/// becomes the main one, so that the sliders don't jump to other outputs.
-pub fn reference<'a>(cfg: &AppConfig, all: &'a [Output]) -> Option<&'a Output> {
-    all.iter().find(|o| cfg.speaker(o).on)
-}
-
-/// How much later than the reference an output plays.
+/// How much later than the main one an output is to play.
 pub fn delay(cfg: &AppConfig, all: &[Output], o: &Output) -> i32 {
-    let base = reference(cfg, all).map_or(0, |r| cfg.speaker(r).delay_ms);
-    cfg.speaker(o).delay_ms - base
+    let main = all.iter().find(|m| m.main);
+    cfg.speaker(o).delay_ms - main.map_or(0, |m| cfg.speaker(m).delay_ms)
 }
 
 pub fn set_delay(cfg: &mut AppConfig, all: &[Output], o: &Output, ms: i32) {
@@ -110,14 +104,6 @@ pub fn set_delay(cfg: &mut AppConfig, all: &[Output], o: &Output, ms: i32) {
 /// What has to wait in an output. The main one can't wait, as Windows plays there itself.
 fn wait(cfg: &AppConfig, main: &Output, o: &Output) -> u32 {
     (cfg.speaker(o).delay_ms - cfg.speaker(main).delay_ms).max(0) as u32
-}
-
-/// The output that is to play before the main one. That works only if it is the main one.
-pub fn earlier<'a>(cfg: &AppConfig, all: &'a [Output]) -> Option<&'a Output> {
-    let (main, rest) = group(cfg, all)?;
-    let of = |o: &Output| cfg.speaker(o).delay_ms;
-    let first = rest.into_iter().min_by_key(|o| of(o))?;
-    (of(first) < of(main)).then_some(first)
 }
 
 /// Makes this the main output. What plays together stays as loud against each other.
@@ -829,15 +815,19 @@ fn play(from: &str, to: &[(String, Arc<AtomicU32>)], shared: &Shared) -> Result<
 
     let mut heard: Option<Instant> = None;
     let mut sound: Vec<Frame> = Vec::new();
+    let mut next = 0;
     while !shared.stop.load(Ordering::SeqCst) {
         unsafe { WaitForSingleObject(shared.event.0, 1000) };
-        while capture.read(&mut sound)?.is_some() {
+        while let Some(at) = capture.read(&mut sound)? {
+            // Nothing was played for a moment, such as when a video is skipped ahead.
+            let gap = at > next + 50_000;
+            next = at + sound.len() as u64 * 10_000_000 / RATE as u64;
             if sound.iter().flatten().any(|s| s.abs() > SILENCE) {
                 heard = Some(Instant::now());
             }
             if heard.is_some() {
                 for t in &mut targets {
-                    t.write(&sound)?;
+                    t.write(&sound, gap)?;
                 }
             }
         }
@@ -848,6 +838,9 @@ fn play(from: &str, to: &[(String, Arc<AtomicU32>)], shared: &Shared) -> Result<
             }
         }
         shared.playing.store(heard.is_some(), Ordering::Relaxed);
+    }
+    for t in &mut targets {
+        t.rest()?;
     }
     Ok(())
 }
@@ -862,6 +855,7 @@ pub struct Ticks {
 
 impl Ticks {
     const EVERY: u32 = 800;
+    const SECOND: u32 = 300;
     const WAIT: Duration = Duration::from_secs(4);
 
     pub fn start() -> Self {
@@ -933,10 +927,19 @@ impl Ticks {
         out.rest()
     }
 
-    /// Short and with a hard start, as two of those are easy to tell apart.
+    /// A steady tick, and a brighter and shorter one between two of them. The low one tells
+    /// whether they are far apart, and the bright one shows the last few milliseconds. They
+    /// aren't evenly spaced, so that a copy of one can't be taken for the other.
     fn sound(frame: u32) -> Frame {
-        let t = frame as f32 / RATE as f32;
-        [(t * 1800.0 * std::f32::consts::TAU).sin() * (-t * 220.0).exp() * 0.5; 2]
+        let tick = |from: u32, pitch: f32, fade: f32| {
+            let t = frame
+                .checked_sub(from)
+                .map_or(0.0, |f| f as f32 / RATE as f32);
+            (t * pitch * std::f32::consts::TAU).sin() * (-t * fade).exp()
+        };
+        let second = frames(Self::SECOND) as u32;
+        let bright = tick(second, 4200.0, 700.0) + 0.5 * tick(second, 6700.0, 900.0);
+        [tick(0, 1300.0, 220.0) * 0.5 + bright * 0.45; 2]
     }
 }
 
@@ -1002,10 +1005,11 @@ impl Target {
         })
     }
 
-    fn write(&mut self, sound: &[Frame]) -> Result<(), String> {
+    /// `gap` is whether the main output was silent right before this.
+    fn write(&mut self, sound: &[Frame], gap: bool) -> Result<(), String> {
         let waiting = unsafe { self.stream.0.number(6) }.ok_or("an output is gone")? as i64;
         // After a pause it is empty because there was nothing to play.
-        let paused = !self.running || self.last.elapsed() > Duration::from_millis(100);
+        let paused = gap || !self.running || self.last.elapsed() > Duration::from_millis(100);
         self.last = Instant::now();
         let delay = self.delay.load(Ordering::Relaxed);
         self.ready.clear();
@@ -1048,6 +1052,11 @@ impl Target {
         if std::mem::take(&mut self.running) {
             self.stream.clear()?;
         }
+        // Only now, as writing to a file could hold up the sound.
+        let missed = std::mem::take(&mut self.pace.missed);
+        if missed > 0 {
+            AppConfig::log(&format!("Speakers: the sound ran out {missed} times"));
+        }
         Ok(())
     }
 }
@@ -1066,7 +1075,12 @@ enum Step {
 
 /// Keeps the same amount of sound waiting, as no two outputs run equally fast.
 struct Pace {
+    /// At least this much waits, in milliseconds. A delay counts towards it, so that running
+    /// out doesn't move a delay that was matched by ear.
     ahead: u32,
+    /// How often it ran out, and how much was played since.
+    missed: u32,
+    since: i64,
     off: f64,
     delay: u32,
     /// What a new delay adds, or leaves out if it is negative. Small steps count at once
@@ -1080,6 +1094,8 @@ impl Default for Pace {
     fn default() -> Self {
         Self {
             ahead: AHEAD,
+            missed: 0,
+            since: 0,
             off: 0.0,
             delay: 0,
             owed: 0,
@@ -1089,15 +1105,26 @@ impl Default for Pace {
 }
 
 impl Pace {
+    /// How long it has to go well until less waits again. Longer each time it ran out.
+    const CALM: i64 = frames(30_000);
+
     fn next(&mut self, waiting: i64, delay: u32, paused: bool, len: i64) -> Step {
         self.owed += frames(delay) - frames(self.delay);
         self.delay = delay;
+        self.since += len;
         if waiting == 0 && !paused {
-            self.ahead = (self.ahead + 5).min(MOST_AHEAD);
+            let had = self.ahead.max(AHEAD + delay);
+            self.ahead = (had + 5).min(MOST_AHEAD).max(self.ahead);
+            self.missed += 1;
+            self.since = 0;
+        } else if self.ahead > AHEAD && self.since > Self::CALM << self.missed.clamp(1, 5) >> 1 {
+            self.ahead -= 1;
+            self.since -= frames(1000);
         }
-        let want = frames(self.ahead + delay);
+        let want = frames(self.ahead.max(AHEAD + delay));
         let off = waiting - want;
-        if std::mem::replace(&mut self.fresh, waiting == 0) {
+        // What was missing at a start or a pause is made up for at once.
+        if std::mem::replace(&mut self.fresh, waiting == 0) || paused {
             self.owed = -off;
         }
         if waiting == 0 || self.owed > 0 {
@@ -1217,29 +1244,23 @@ mod tests {
         let mut cfg = AppConfig::default();
         set_delay(&mut cfg, &all, &all[1], 40);
         cfg.change_speaker(&all[1], |s| s.volume = 50);
-        assert!(earlier(&cfg, &all).is_none());
         assert_eq!(wait(&cfg, &all[0], &all[1]), 40);
 
+        // Until it is the main one, it plays as early as it can.
         set_delay(&mut cfg, &all, &all[1], -30);
-        assert_eq!(earlier(&cfg, &all).unwrap().name, "BenQ");
+        assert_eq!(delay(&cfg, &all, &all[1]), -30);
+        assert_eq!(wait(&cfg, &all[0], &all[1]), 0);
         follow_main(&mut cfg, &all, &all[1].clone());
         (all[0].main, all[1].main) = (false, true);
-        assert!(earlier(&cfg, &all).is_none());
-        // The slider stays where it is, and the other one waits.
-        assert_eq!(delay(&cfg, &all, &all[1]), -30);
+        // Now the other one waits instead.
+        assert_eq!(delay(&cfg, &all, &all[0]), 30);
         assert_eq!(wait(&cfg, &all[1], &all[0]), 30);
         // It was half as loud, so the other is twice as loud now.
         assert_eq!(cfg.speaker(&all[0]).volume, 200);
 
-        // Above 0 it has to go back.
-        set_delay(&mut cfg, &all, &all[1], 5);
-        assert_eq!(earlier(&cfg, &all).unwrap().name, "MSI");
-        // Chosen by hand instead, it stays and the other plays as early as it can.
-        cfg.change_speaker(&all[0], |s| s.on = true);
+        // One that was later can't stay so as the main one. Both start at 0 then.
+        follow_main(&mut cfg, &all, &all[0].clone());
         (all[0].main, all[1].main) = (true, false);
-        follow_main(&mut cfg, &all, &all[1].clone());
-        (all[0].main, all[1].main) = (false, true);
-        assert!(earlier(&cfg, &all).is_none());
         assert_eq!(delay(&cfg, &all, &all[1]), 0);
     }
 
@@ -1312,6 +1333,86 @@ mod tests {
         assert_eq!(pace.next(now, 0, false, 480), Step::Play(1.0));
     }
 
+    #[test]
+    fn a_matched_delay_stays_when_the_sound_stops_for_a_moment() {
+        let (mut pace, want) = (Pace::default(), frames(AHEAD));
+        pace.next(0, 0, true, 480);
+        pace.next(want, 0, false, 480);
+        for _ in 0..20 {
+            // A short pause in what is played, which isn't running out.
+            assert_eq!(pace.next(0, 0, true, 480), Step::Fill(want));
+            assert_eq!(pace.next(want, 0, false, 480), Step::Play(1.0));
+            let half = pace.next(want - 200, 0, true, 480);
+            assert_eq!(half, Step::Fill(200));
+        }
+        assert_eq!((pace.ahead, pace.missed), (AHEAD, 0));
+    }
+
+    #[test]
+    fn running_out_adds_only_what_a_delay_does_not_cover() {
+        let want = |p: &mut Pace, delay| match p.next(0, delay, true, 480) {
+            Step::Fill(n) => n,
+            s => panic!("{s:?}"),
+        };
+        let mut pace = Pace::default();
+        pace.next(0, 0, false, 480);
+        assert_eq!(want(&mut pace, 0), frames(AHEAD + 5));
+        assert_eq!(want(&mut pace, 40), frames(AHEAD + 40));
+        // Once it goes well for a while, it is as early as before.
+        for _ in 0..4000 {
+            let now = frames(pace.ahead);
+            pace.next(now, 0, false, 480);
+        }
+        assert_eq!(pace.ahead, AHEAD);
+    }
+
+    #[test]
+    fn there_are_two_ticks_that_do_not_sound_the_same() {
+        let all: Vec<f32> = (0..frames(Ticks::EVERY) as u32)
+            .map(|i| Ticks::sound(i)[0])
+            .collect();
+        let peak = |from: u32| {
+            let from = frames(from) as usize;
+            all[from..from + 480]
+                .iter()
+                .fold(0f32, |a, s| a.max(s.abs()))
+        };
+        assert!(peak(0) > 0.3 && peak(Ticks::SECOND) > 0.3);
+        assert!(peak(200) < 0.001 && peak(600) < 0.001);
+        assert!(all.iter().all(|s| s.abs() < 0.8));
+    }
+
+    /// A real output without a sound, so nothing is heard. The sound pauses again and again.
+    #[test]
+    #[ignore]
+    fn zz_pauses_do_not_add_up() {
+        let _com = Apartment::enter();
+        let devices = Devices::open().unwrap();
+        let all = devices.outputs();
+        let o = all.iter().find(|o| !o.main && o.monitor).unwrap();
+        let mut t = Target::open(&devices, &o.id, Arc::default(), true).unwrap();
+        let (piece, mut seen) = (vec![[0.0; 2]; 480], Vec::new());
+        for _ in 0..12 {
+            let start = Instant::now();
+            let mut waits = Vec::new();
+            for i in 0..100u32 {
+                let due = Duration::from_millis(10) * i;
+                std::thread::sleep(due.saturating_sub(start.elapsed()));
+                t.write(&piece, i == 0).unwrap();
+                if i > 20 {
+                    waits.push(unsafe { t.stream.0.number(6) }.unwrap() as f64 / 48.0);
+                }
+            }
+            seen.push(waits.iter().sum::<f64>() / waits.len() as f64);
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        println!("waiting {seen:.1?} ms, ran out {}", t.pace.missed);
+        t.pace.missed = 0;
+        t.rest().unwrap();
+        let (least, most) = (seen.iter()).fold((f64::MAX, 0f64), |(a, b), &s| (a.min(s), b.max(s)));
+        assert!(most - least < 6.0);
+    }
+
     /// Plays a soft tone through the main output and measures the others, so it is heard.
     #[test]
     #[ignore]
@@ -1352,7 +1453,7 @@ mod tests {
                     [(i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin() * 0.03; 2]
                 })
                 .collect();
-            tone.write(&sound).unwrap();
+            tone.write(&sound, false).unwrap();
             for (l, o) in loud.iter_mut().zip(&rest) {
                 *l = l.max(peak(o));
             }
@@ -1382,7 +1483,11 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.speakers_together = true;
         let (main, rest) = group(&cfg, &all).expect("nothing to play together");
-        sync(&cfg);
+        // With LIVE, the Keystone that is running is measured instead.
+        let live = std::env::var_os("LIVE").is_some();
+        if !live {
+            sync(&cfg);
+        }
         let ticks = Ticks::start();
         std::thread::sleep(Duration::from_millis(1500));
         let listen = |id: String| {
@@ -1394,10 +1499,14 @@ mod tests {
                 let c = Capture::open(&devices, &id, &event).unwrap();
                 c.stream.start().unwrap();
                 let (mut sound, mut found, start) = (Vec::new(), Vec::new(), Instant::now());
-                let mut quiet = 0;
-                while start.elapsed() < Duration::from_secs(12) {
+                let (mut quiet, mut next, mut apart) = (0, 0u64, 0.0f64);
+                while start.elapsed() < Duration::from_secs(if live { 5 } else { 12 }) {
                     unsafe { WaitForSingleObject(event.0, 100) };
                     while let Some(at) = c.read(&mut sound).unwrap() {
+                        if next > 0 {
+                            apart = apart.max((at as f64 - next as f64).abs() / 10_000.0);
+                        }
+                        next = at + sound.len() as u64 * 10_000_000 / RATE as u64;
                         for (i, f) in sound.iter().enumerate() {
                             if f[0].abs() > 0.02 {
                                 if quiet > 4800 {
@@ -1410,6 +1519,7 @@ mod tests {
                         }
                     }
                 }
+                println!("pieces are up to {apart:.2} ms apart");
                 found
             })
         };
@@ -1431,6 +1541,9 @@ mod tests {
                 })
                 .collect();
             println!("{} after {}: {late:.1?} ms", o.name, main.name);
+            if live {
+                continue;
+            }
             assert!(late.len() > 8);
             let (least, most) = late
                 .iter()
