@@ -47,7 +47,7 @@ const FORM_FACTOR: PropertyKey = PropertyKey {
 };
 
 /// The longest delay that can be chosen, in milliseconds.
-pub const MOST_DELAY: u32 = 400;
+pub const MOST_DELAY: i32 = 500;
 
 /// The volumes that can be chosen, in percent of the main output.
 pub const LEAST_SHARE: u32 = 5;
@@ -86,6 +86,69 @@ pub fn own_share(all: &[Output], o: &Output) -> u32 {
     }
 }
 
+/// The output whose delay the others are shown against. It stays the same one when another
+/// becomes the main one, so that the sliders don't jump to other outputs.
+pub fn reference<'a>(cfg: &AppConfig, all: &'a [Output]) -> Option<&'a Output> {
+    all.iter().find(|o| cfg.speaker(o).on)
+}
+
+/// How much later than the reference an output plays.
+pub fn delay(cfg: &AppConfig, all: &[Output], o: &Output) -> i32 {
+    let base = reference(cfg, all).map_or(0, |r| cfg.speaker(r).delay_ms);
+    cfg.speaker(o).delay_ms - base
+}
+
+pub fn set_delay(cfg: &mut AppConfig, all: &[Output], o: &Output, ms: i32) {
+    let on: Vec<&Output> = all.iter().filter(|o| cfg.speaker(o).on).collect();
+    let delays: Vec<i32> = on.iter().map(|o| delay(cfg, all, o)).collect();
+    for (other, was) in on.into_iter().zip(delays) {
+        let new = if other.id == o.id { ms } else { was };
+        cfg.change_speaker(other, |s| s.delay_ms = new.clamp(-MOST_DELAY, MOST_DELAY));
+    }
+}
+
+/// What has to wait in an output. The main one can't wait, as Windows plays there itself.
+fn wait(cfg: &AppConfig, main: &Output, o: &Output) -> u32 {
+    (cfg.speaker(o).delay_ms - cfg.speaker(main).delay_ms).max(0) as u32
+}
+
+/// The output that is to play before the main one. That works only if it is the main one.
+pub fn earlier<'a>(cfg: &AppConfig, all: &'a [Output]) -> Option<&'a Output> {
+    let (main, rest) = group(cfg, all)?;
+    let of = |o: &Output| cfg.speaker(o).delay_ms;
+    let first = rest.into_iter().min_by_key(|o| of(o))?;
+    (of(first) < of(main)).then_some(first)
+}
+
+/// Makes this the main output. What plays together stays as loud against each other.
+pub fn choose_main(cfg: &mut AppConfig, all: &[Output], o: &Output) -> Result<(), String> {
+    make_main(&o.id)?;
+    follow_main(cfg, all, o);
+    Ok(())
+}
+
+fn follow_main(cfg: &mut AppConfig, all: &[Output], new: &Output) {
+    let (share, first) = (cfg.speaker(new).volume.max(1), cfg.speaker(new).delay_ms);
+    let Some((old, rest)) = group(cfg, all) else {
+        return;
+    };
+    if !cfg.speaker(new).on || old.id == new.id {
+        return;
+    }
+    for o in std::iter::once(old).chain(rest) {
+        let was = if o.id == old.id {
+            100
+        } else {
+            cfg.speaker(o).volume
+        };
+        cfg.change_speaker(o, |s| {
+            s.volume = (was * 100 / share).clamp(LEAST_SHARE, MOST_SHARE);
+            // None can be before the main one.
+            s.delay_ms = s.delay_ms.max(first);
+        });
+    }
+}
+
 /// All sound outputs that are connected. Can be called on any thread.
 pub fn outputs() -> Vec<Output> {
     let look = || {
@@ -100,7 +163,9 @@ pub fn make_main(id: &str) -> Result<(), String> {
     let id = id.to_owned();
     let change = move || {
         let _com = Apartment::enter();
-        Devices::open().ok_or("no list of outputs")?.make_main(&id)
+        // Kept in a name, or it would be let go only after COM has ended, which crashes.
+        let devices = Devices::open().ok_or("no list of outputs")?;
+        devices.make_main(&id)
     };
     let done = std::thread::spawn(change).join();
     done.unwrap_or_else(|_| Err("it ended early".into()))
@@ -375,9 +440,9 @@ fn watch(set: &Mutex<AppConfig>, stop: &AtomicBool) {
             }
             copy = ids.map(|(main, rest)| Mirror::start(&devices, main, rest));
         }
-        if let (Some(c), Some((_, rest))) = (&mut copy, &plan) {
+        if let (Some(c), Some((main, rest))) = (&mut copy, &plan) {
             for (v, o) in c.volumes.iter_mut().zip(rest) {
-                v.apply(&cfg.speaker(o));
+                v.apply(&cfg.speaker(o), wait(&cfg, main, o));
             }
         }
         // The volume keys are followed quickly, but only while something plays.
@@ -532,10 +597,9 @@ impl Volume {
         }
     }
 
-    fn apply(&mut self, set: &Speaker) {
+    fn apply(&mut self, set: &Speaker, wait: u32) {
         self.share = set.volume;
-        self.delay
-            .store(set.delay_ms.min(MOST_DELAY), Ordering::Relaxed);
+        self.delay.store(wait, Ordering::Relaxed);
     }
 
     /// Only after a change, so that it can also be set in Windows.
@@ -922,7 +986,7 @@ impl Target {
         delay: Arc<AtomicU32>,
         direct: bool,
     ) -> Result<Self, String> {
-        let stream = Stream::open(devices, id, 0, 600, direct)?;
+        let stream = Stream::open(devices, id, 0, 1200, direct)?;
         let render = stream.service(&I_RENDER_CLIENT)?;
         let size = unsafe { stream.0.number(4) }.ok_or("an output has no room")?;
         Ok(Self {
@@ -1145,6 +1209,38 @@ mod tests {
         assert_eq!(own_share(&all, &all[2]), 20);
         cfg.change_speaker(&all[2], |s| s.on = true);
         assert_eq!(group(&cfg, &all).unwrap().1.len(), 2);
+    }
+
+    #[test]
+    fn an_output_can_be_before_the_main_one_by_taking_its_place() {
+        let mut all = vec![output("MSI", true, true), output("BenQ", true, false)];
+        let mut cfg = AppConfig::default();
+        set_delay(&mut cfg, &all, &all[1], 40);
+        cfg.change_speaker(&all[1], |s| s.volume = 50);
+        assert!(earlier(&cfg, &all).is_none());
+        assert_eq!(wait(&cfg, &all[0], &all[1]), 40);
+
+        set_delay(&mut cfg, &all, &all[1], -30);
+        assert_eq!(earlier(&cfg, &all).unwrap().name, "BenQ");
+        follow_main(&mut cfg, &all, &all[1].clone());
+        (all[0].main, all[1].main) = (false, true);
+        assert!(earlier(&cfg, &all).is_none());
+        // The slider stays where it is, and the other one waits.
+        assert_eq!(delay(&cfg, &all, &all[1]), -30);
+        assert_eq!(wait(&cfg, &all[1], &all[0]), 30);
+        // It was half as loud, so the other is twice as loud now.
+        assert_eq!(cfg.speaker(&all[0]).volume, 200);
+
+        // Above 0 it has to go back.
+        set_delay(&mut cfg, &all, &all[1], 5);
+        assert_eq!(earlier(&cfg, &all).unwrap().name, "MSI");
+        // Chosen by hand instead, it stays and the other plays as early as it can.
+        cfg.change_speaker(&all[0], |s| s.on = true);
+        (all[0].main, all[1].main) = (true, false);
+        follow_main(&mut cfg, &all, &all[1].clone());
+        (all[0].main, all[1].main) = (false, true);
+        assert!(earlier(&cfg, &all).is_none());
+        assert_eq!(delay(&cfg, &all, &all[1]), 0);
     }
 
     #[test]

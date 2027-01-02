@@ -17,6 +17,8 @@ pub struct Speakers {
     /// While the delay is being matched by ear.
     ticks: Option<Ticks>,
     error: Option<String>,
+    /// What was made the main one. With combined sound the change can't be heard.
+    chosen: Option<String>,
 }
 
 /// What was done with an output.
@@ -95,30 +97,45 @@ impl Speakers {
                     save |= done.save;
                     self.moved |= done.moved;
                     if done.main {
-                        main = Some(o.id.clone());
+                        main = Some(o.clone());
                     }
                 });
             }
-            if let Some(id) = main {
-                let done = speakers::make_main(&id);
-                self.error = done.err().map(|e| format!("Couldn't change it: {e}"));
-                self.looked = None;
-                // The tray follows at once.
+            if let Some(o) = main {
+                self.choose(cfg, &o);
                 save = true;
+            }
+            if let Some(name) = &self.chosen {
+                let text = format!("Done. Windows plays to {name} now, and its volume counts");
+                ui.label(RichText::new(text).size(12.0).color(theme::GREEN));
             }
             if let Some(e) = &self.error {
                 ui.label(RichText::new(e).size(12.0).color(theme::RED));
             }
-            let hint = "Headphones and speakers show up here once they are connected. The main \
-                        one can't be delayed, so if another is still late at 0 ms, use that \
-                        one as main. With Bluetooth, that is usually the headphones.";
+            let hint = "Headphones and speakers show up here once they are connected. Below 0 ms \
+                        an output plays before the one above it. The first to play has to be \
+                        the main one, so that changes by itself.";
             ui.label(RichText::new(hint).size(12.0).color(theme::TEXT_MUTED));
         });
         if self.moved && !ui.input(|i| i.pointer.any_down()) {
             self.moved = false;
             save = true;
+            if let Some(o) = speakers::earlier(cfg, &self.all).cloned() {
+                self.choose(cfg, &o);
+            }
         }
         save
+    }
+
+    fn choose(&mut self, cfg: &mut AppConfig, o: &Output) {
+        let done = speakers::choose_main(cfg, &self.all, o);
+        // The tests press it with made-up outputs, which is nothing for the real log.
+        if !cfg!(test) {
+            AppConfig::log(&format!("Main output {}: {done:?}", o.name));
+        }
+        self.chosen = done.is_ok().then(|| o.name.clone());
+        self.error = done.err().map(|e| format!("Couldn't change it: {e}"));
+        self.looked = None;
     }
 }
 
@@ -155,6 +172,7 @@ impl Speakers {
     /// For when the page is left.
     pub fn leave(&mut self) {
         self.ticks = None;
+        self.chosen = None;
     }
 }
 
@@ -211,14 +229,22 @@ fn output(
             }
         });
     }
-    if !on || o.main {
+    if !on {
         return done;
     }
     let mut volume = set.volume as f64;
-    let mut delay = set.delay_ms as f64;
     let volumes = (LEAST_SHARE as f64, MOST_SHARE as f64, 100.0);
-    let mut moved = row(ui, o, "Volume %", &mut volume, volumes);
-    moved |= row(ui, o, "Delay ms", &mut delay, (0.0, MOST_DELAY as f64, 0.0));
+    if !o.main && row(ui, o, "Volume %", &mut volume, volumes) {
+        cfg.change_speaker(o, |s| s.volume = volume.round() as u32);
+        done.moved = true;
+    }
+    // The first is what the others are compared with.
+    if speakers::reference(cfg, all).is_none_or(|r| r.id == o.id) {
+        return done;
+    }
+    let most = MOST_DELAY as f64;
+    let mut delay = speakers::delay(cfg, all, o) as f64;
+    let mut moved = row(ui, o, "Delay ms", &mut delay, (-most, most, 0.0));
     if testing {
         let steps = [
             (-5.0, "-5 ms"),
@@ -227,17 +253,14 @@ fn output(
             (5.0, "+5 ms"),
         ];
         if let Some(by) = theme::equal_buttons(ui, &steps) {
-            delay = (delay + by).clamp(0.0, MOST_DELAY as f64);
+            delay = (delay + by).clamp(-most, most);
             moved = true;
         }
     }
     if moved {
-        cfg.change_speaker(o, |s| {
-            s.volume = volume.round() as u32;
-            s.delay_ms = delay.round() as u32;
-        });
+        speakers::set_delay(cfg, all, o, delay.round() as i32);
+        done.moved = true;
     }
-    done.moved = moved;
     done
 }
 
@@ -257,7 +280,7 @@ fn row(
         home_name: "",
         decimals: 0,
         track: &[Color32::from_gray(48), Color32::from_gray(210)],
-        signed: false,
+        signed: min < 0.0,
         direct: true,
     };
     ui.horizontal(|ui| {
@@ -371,10 +394,29 @@ mod tests {
         }
         assert!(texts.iter().all(|t| t.1.right() <= 560.0), "{texts:?}");
 
+        // The name isn't one Windows knows, so it says that it couldn't.
+        for ticks in [None, Some(Ticks::silent())] {
+            s.ticks = ticks;
+            s.error = None;
+            frame(&mut s, &mut cfg, vec![]);
+            let (_, texts) = frame(&mut s, &mut cfg, vec![]);
+            let at = texts.iter().find(|t| t.0 == "Use as main").unwrap().1;
+            let old = s.all.clone();
+            for event in click(at.center()) {
+                frame(&mut s, &mut cfg, vec![event]);
+            }
+            s.all = old;
+            s.looked = Some(Instant::now() + Duration::from_secs(600));
+            assert!(s.error.is_some(), "the button did nothing");
+        }
+        s.ticks = None;
+        s.error = None;
+        frame(&mut s, &mut cfg, vec![]);
+
         // While it ticks, the delay can be changed in small steps.
         assert!(!texts.iter().any(|t| t.0 == "+5 ms"));
         s.ticks = Some(Ticks::silent());
-        for (button, delay) in [("+5 ms", 5), ("+1 ms", 6), ("-5 ms", 1), ("-5 ms", 0)] {
+        for (button, delay) in [("+5 ms", 5), ("+1 ms", 6), ("-5 ms", 1), ("-5 ms", -4)] {
             frame(&mut s, &mut cfg, vec![]);
             let (_, texts) = frame(&mut s, &mut cfg, vec![]);
             assert!(texts.iter().all(|t| t.1.right() <= 560.0), "{texts:?}");

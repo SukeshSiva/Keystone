@@ -153,7 +153,8 @@ pub struct Speaker {
     pub on: bool,
     /// In percent of the output Windows plays to.
     pub volume: u32,
-    pub delay_ms: u32,
+    /// Against the other outputs, so it can be below 0. Only the differences count.
+    pub delay_ms: i32,
 }
 
 impl Default for Speaker {
@@ -411,7 +412,7 @@ impl AppConfig {
         }
         for s in &mut self.speakers {
             s.volume = s.volume.clamp(LEAST_SHARE, MOST_SHARE);
-            s.delay_ms = s.delay_ms.min(MOST_DELAY);
+            s.delay_ms = s.delay_ms.clamp(-MOST_DELAY, MOST_DELAY);
         }
         if self.window_width < 760.0 {
             self.window_width = 960.0;
